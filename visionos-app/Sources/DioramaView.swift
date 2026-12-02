@@ -4,6 +4,7 @@ import simd
 
 struct DioramaView: View {
     @EnvironmentObject private var bridge: BridgeClient
+    @EnvironmentObject private var sceneManager: SceneManager
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
@@ -84,8 +85,8 @@ struct DioramaView: View {
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
             HStack(spacing: 12) {
-                Label("\(bridge.sceneManager.activeEntitiesCount) meshes", systemImage: "cube")
-                Label("\(bridge.sceneManager.activeTriangles / 1000)k tris", systemImage: "triangle")
+                Label("\(sceneManager.activeEntitiesCount) meshes", systemImage: "cube")
+                Label("\(sceneManager.activeTriangles / 1000)k tris", systemImage: "triangle")
                 if let t = bridge.telemetry {
                     Label(String(format: "%.1f TPS", t.tps), systemImage: "gauge.high")
                 }
@@ -122,14 +123,20 @@ struct DioramaView: View {
 
                 Divider().frame(height: 28)
 
-                // X-Ray infrastructure layer filters
+                // X-Ray infrastructure layer filters (directly observes sceneManager)
                 ForEach(XRayFilter.allCases) { filter in
-                    Button(filter.rawValue) {
-                        bridge.sceneManager.xrayFilter = filter
+                    let isSelected = sceneManager.xrayFilter == filter
+                    Button {
+                        sceneManager.xrayFilter = filter
+                    } label: {
+                        Text(filter.rawValue)
+                            .font(.subheadline.weight(isSelected ? .bold : .regular))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(bridge.sceneManager.xrayFilter == filter ? Color.cyan : Color.secondary)
-                    .frame(minHeight: 48)
+                    .buttonStyle(.borderedProminent)
+                    .tint(isSelected ? Color.cyan : Color.white.opacity(0.14))
+                    .foregroundStyle(isSelected ? Color.black : Color.primary)
                     .hoverEffect(.highlight)
                 }
 
@@ -173,18 +180,45 @@ struct DioramaView: View {
                 Text("Y-Slice")
                     .font(.caption.bold())
                     .foregroundStyle(Color.secondary)
-                Slider(
-                    value: Binding(
-                        get: { Double(bridge.sceneManager.maxSubchunkY) },
-                        set: { bridge.sceneManager.maxSubchunkY = Int($0.rounded()) }
-                    ),
-                    in: 0...15,
-                    step: 1
-                )
-                .frame(width: 240)
-                Text("Y ≤ \((bridge.sceneManager.maxSubchunkY + 1) * 16)")
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 66, alignment: .trailing)
+
+                Button {
+                    sceneManager.maxSubchunkY = max(0, sceneManager.maxSubchunkY - 1)
+                } label: {
+                    Image(systemName: "minus")
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.bordered)
+                .contentShape(Circle())
+                .hoverEffect(.highlight)
+
+                Text("Y ≤ \((sceneManager.maxSubchunkY + 1) * 16)")
+                    .font(.subheadline.monospacedDigit().bold())
+                    .frame(width: 78, alignment: .center)
+
+                Button {
+                    sceneManager.maxSubchunkY = min(15, sceneManager.maxSubchunkY + 1)
+                } label: {
+                    Image(systemName: "plus")
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.bordered)
+                .contentShape(Circle())
+                .hoverEffect(.highlight)
+
+                Divider().frame(height: 24)
+
+                ForEach([(3, "≤64"), (4, "≤80"), (6, "≤112"), (15, "Full")], id: \.0) { preset in
+                    let active = sceneManager.maxSubchunkY == preset.0
+                    Button(preset.1) {
+                        sceneManager.maxSubchunkY = preset.0
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(active ? Color.indigo : Color.white.opacity(0.14))
+                    .frame(minHeight: 44)
+                    .hoverEffect(.highlight)
+                }
+
+                Divider().frame(height: 24)
 
                 Button("Reset View") {
                     dioramaScale = 0.009
@@ -195,6 +229,7 @@ struct DioramaView: View {
                     dragStartPitch = 0.25
                 }
                 .buttonStyle(.bordered)
+                .frame(minHeight: 44)
                 .hoverEffect(.highlight)
             }
         }

@@ -272,7 +272,7 @@ fn classify_block(block_id: u32, id_to_name: &HashMap<u32, String>, atlas: &Text
     }
 
     let lower = reg_name.to_ascii_lowercase();
-    let tile = atlas.resolve_registry_name(reg_name);
+    let (tile, _matched) = atlas.resolve_registry_name(reg_name);
 
     if lower.contains("water") || lower.contains("glass") || lower.contains("ice") || lower.contains("portal") {
         Some(BlockCell::cube(tile, RenderLayer::Translucent))

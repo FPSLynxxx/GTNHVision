@@ -35,6 +35,22 @@ pub enum TileId {
     OreGold = 21,
     Brick = 22,
     Unknown = 23,
+    Cobblestone = 24,
+    Planks = 25,
+    Sand = 26,
+    Sandstone = 27,
+    Gravel = 28,
+    Bedrock = 29,
+    Clay = 30,
+    Obsidian = 31,
+    Snow = 32,
+    Ice = 33,
+    Chest = 34,
+    Torch = 35,
+    GraniteRed = 36,
+    GraniteBlack = 37,
+    Marble = 38,
+    Basalt = 39,
 }
 
 pub struct TextureAtlas {
@@ -44,6 +60,10 @@ pub struct TextureAtlas {
     pub tiles_per_row: u16,
     pub png_bytes: Vec<u8>,
     pub name_to_tile: HashMap<String, u16>,
+    /// Lowercase `(modid -> Vec<(normalized_path_stem, tile_idx)>)` for fuzzy modded matching
+    mod_textures: HashMap<String, Vec<(String, u16)>>,
+    /// Global `normalized_stem -> tile_idx` fallback across all mods
+    stem_to_tile: HashMap<String, u16>,
 }
 
 impl TextureAtlas {
@@ -52,13 +72,15 @@ impl TextureAtlas {
     pub fn build(mods_dir: Option<&Path>) -> Result<Self> {
         let mut raw_tiles: Vec<RgbaImage> = Vec::new();
         let mut name_to_tile: HashMap<String, u16> = HashMap::new();
+        let mut mod_textures: HashMap<String, Vec<(String, u16)>> = HashMap::new();
+        let mut stem_to_tile: HashMap<String, u16> = HashMap::new();
 
-        // 1. Seed deterministic 16x16 procedural GTNH + vanilla tiles (indices 0..=23)
-        let builtins: [(TileId, &str, RgbaImage); 24] = [
-            (TileId::Stone, "minecraft:stone", make_noisy_tile([126, 128, 132, 255], 14, 1)),
-            (TileId::GrassTop, "minecraft:grass_top", make_noisy_tile([92, 158, 72, 255], 16, 2)),
+        // 1. Seed deterministic 16x16 procedural GTNH + vanilla tiles (indices 0..=39)
+        let builtins: [(TileId, &str, RgbaImage); 40] = [
+            (TileId::Stone, "minecraft:stone", make_noisy_tile([126, 128, 132, 255], 16, 1)),
+            (TileId::GrassTop, "minecraft:grass_top", make_noisy_tile([92, 158, 72, 255], 18, 2)),
             (TileId::GrassSide, "minecraft:grass_side", make_grass_side()),
-            (TileId::Dirt, "minecraft:dirt", make_noisy_tile([134, 96, 67, 255], 16, 3)),
+            (TileId::Dirt, "minecraft:dirt", make_noisy_tile([134, 96, 67, 255], 18, 3)),
             (TileId::LabFloor, "chisel:laboratoryblock", make_bordered_tile([220, 226, 232, 255], [164, 174, 184, 255])),
             (TileId::EbfCasing, "gregtech:gt.blockcasings.11", make_bordered_tile([64, 68, 74, 255], [38, 42, 48, 255])),
             (TileId::KanthalCoil, "gregtech:gt.blockcasings5.1", make_coil_tile([214, 152, 54, 255], [128, 78, 28, 255])),
@@ -78,28 +100,51 @@ impl TextureAtlas {
             (TileId::Leaves, "minecraft:leaves", make_noisy_tile([64, 128, 52, 255], 24, 13)),
             (TileId::OreGold, "gregtech:gt.blockores", make_ore_tile([126, 128, 132, 255], [244, 202, 64, 255])),
             (TileId::Brick, "minecraft:brick_block", make_grid_tile([154, 82, 68, 255], [194, 186, 176, 255])),
-            (TileId::Unknown, "gtnh:unknown", make_bordered_tile([150, 156, 166, 255], [108, 114, 124, 255])),
+            (TileId::Unknown, "gtnh:unknown", make_noisy_tile([146, 142, 136, 255], 14, 23)),
+            (TileId::Cobblestone, "minecraft:cobblestone", make_cobble_tile([124, 124, 124, 255], [84, 84, 84, 255])),
+            (TileId::Planks, "minecraft:planks", make_planks_tile([168, 134, 84, 255], [128, 98, 58, 255])),
+            (TileId::Sand, "minecraft:sand", make_noisy_tile([218, 206, 158, 255], 14, 26)),
+            (TileId::Sandstone, "minecraft:sandstone", make_planks_tile([214, 200, 152, 255], [186, 170, 122, 255])),
+            (TileId::Gravel, "minecraft:gravel", make_noisy_tile([132, 128, 126, 255], 28, 28)),
+            (TileId::Bedrock, "minecraft:bedrock", make_noisy_tile([58, 58, 62, 255], 28, 29)),
+            (TileId::Clay, "minecraft:clay", make_noisy_tile([158, 164, 178, 255], 10, 30)),
+            (TileId::Obsidian, "minecraft:obsidian", make_noisy_tile([34, 24, 52, 255], 16, 31)),
+            (TileId::Snow, "minecraft:snow", make_noisy_tile([240, 246, 250, 255], 8, 32)),
+            (TileId::Ice, "minecraft:ice", make_glass_tile([152, 198, 248, 190])),
+            (TileId::Chest, "minecraft:chest", make_bordered_tile([164, 114, 52, 255], [96, 64, 28, 255])),
+            (TileId::Torch, "minecraft:torch", make_machine_front([255, 220, 96, 255])),
+            (TileId::GraniteRed, "gregtech:gt.blockgranites.red", make_noisy_tile([138, 76, 68, 255], 18, 36)),
+            (TileId::GraniteBlack, "gregtech:gt.blockgranites.black", make_noisy_tile([44, 44, 50, 255], 14, 37)),
+            (TileId::Marble, "chisel:marble", make_noisy_tile([228, 228, 224, 255], 12, 38)),
+            (TileId::Basalt, "chisel:basalt", make_noisy_tile([54, 56, 62, 255], 12, 39)),
         ];
 
         for (id, name, img) in builtins {
             debug_assert_eq!(raw_tiles.len(), id as usize);
             raw_tiles.push(img);
-            name_to_tile.insert(name.to_string(), id as u16);
+            name_to_tile.insert(name.to_ascii_lowercase(), id as u16);
         }
 
-        // 2. Optionally ingest real 16x16 block textures from GTNH 2.9.0 mods/*.jar
+        // 2. Ingest real 16x16 block textures from GTNH 2.9.0 mods/*.jar (up to 2400 tiles)
         if let Some(dir) = mods_dir {
             if dir.is_dir() {
-                ingest_mod_jar_textures(dir, &mut raw_tiles, &mut name_to_tile, 512);
+                ingest_mod_jar_textures(
+                    dir,
+                    &mut raw_tiles,
+                    &mut name_to_tile,
+                    &mut mod_textures,
+                    &mut stem_to_tile,
+                    2400,
+                );
             } else {
                 warn!("Mods directory {:?} not found; using built-in GTNH palette", dir);
             }
         }
 
-        // 3. Pack into a power-of-two grid with 4x nearest-neighbor upscaling (16 -> 64 px)
-        let scale: u32 = 4;
-        let tile_px: u32 = 16 * scale;
+        // 3. Pack into a crisp nearest-neighbor atlas (3x upscale = 48px if >1024 tiles so total stays <= 4096px)
         let count = raw_tiles.len() as u32;
+        let scale: u32 = if count > 1600 { 3 } else { 4 };
+        let tile_px: u32 = 16 * scale;
         let tiles_per_row = (count as f32).sqrt().ceil().max(4.0) as u32;
         let rows = count.div_ceil(tiles_per_row);
         let width = tiles_per_row * tile_px;
@@ -126,7 +171,8 @@ impl TextureAtlas {
         let mut png_bytes = Vec::new();
         atlas.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
         info!(
-            "Baked crisp 4x nearest-neighbor atlas: {}x{} ({} tiles, {:.1} KB PNG)",
+            "Baked crisp {}x nearest-neighbor atlas: {}x{} ({} tiles, {:.1} KB PNG)",
+            scale,
             width,
             height,
             raw_tiles.len(),
@@ -140,6 +186,8 @@ impl TextureAtlas {
             tiles_per_row: tiles_per_row as u16,
             png_bytes,
             name_to_tile,
+            mod_textures,
+            stem_to_tile,
         })
     }
 
@@ -151,7 +199,7 @@ impl TextureAtlas {
         let tp = self.tile_px as f32;
         let w = self.width as f32;
         let h = self.height as f32;
-        let pad = 1.5;
+        let pad = 1.25;
         let u0 = (tx as f32 * tp + pad) / w;
         let u1 = ((tx + 1) as f32 * tp - pad) / w;
         // RealityKit texture coordinates have V=0 at bottom, PNG row 0 at top -> flip V
@@ -160,19 +208,76 @@ impl TextureAtlas {
         (u0, v_bot, u1, v_top)
     }
 
-    pub fn resolve_registry_name(&self, reg_name: &str) -> u16 {
-        if let Some(&id) = self.name_to_tile.get(reg_name) {
-            return id;
-        }
+    pub fn resolve_registry_name(&self, reg_name: &str) -> (u16, bool) {
         let lower = reg_name.to_ascii_lowercase();
-        if lower.contains("grass") {
+        if let Some(&id) = self.name_to_tile.get(&lower) {
+            return (id, true);
+        }
+
+        // Split `modid:blockname` and normalize blockname (strip `tile.`, `block.`, punctuation)
+        let (modid, raw_block) = lower.split_once(':').unwrap_or(("minecraft", &lower));
+        let norm_block = normalize_token(raw_block);
+
+        // 1. Try matching real modded textures from the same modid
+        if let Some(list) = self.mod_textures.get(modid) {
+            // Exact normalized match
+            for (stem, idx) in list {
+                if stem == &norm_block {
+                    return (*idx, true);
+                }
+            }
+            // Substring match (e.g., `factoryblock` matches `factory`, `searedblock` matches `seared`)
+            if norm_block.len() >= 4 {
+                for (stem, idx) in list {
+                    if stem.contains(&norm_block) || norm_block.contains(stem.as_str()) {
+                        return (*idx, true);
+                    }
+                }
+            }
+        }
+
+        // 2. Try global stem match across all ingested mod textures
+        if let Some(&idx) = self.stem_to_tile.get(&norm_block) {
+            return (idx, true);
+        }
+
+        // 3. Rich vanilla + GTNH keyword palette fallback
+        let fallback = if lower.contains("grass") {
             TileId::GrassTop as u16
-        } else if lower.contains("dirt") || lower.contains("podzol") {
+        } else if lower.contains("dirt") || lower.contains("podzol") || lower.contains("mud") || lower.contains("soil") {
             TileId::Dirt as u16
+        } else if lower.contains("cobble") {
+            TileId::Cobblestone as u16
+        } else if lower.contains("sandstone") {
+            TileId::Sandstone as u16
+        } else if lower.contains("sand") {
+            TileId::Sand as u16
+        } else if lower.contains("gravel") {
+            TileId::Gravel as u16
+        } else if lower.contains("bedrock") {
+            TileId::Bedrock as u16
+        } else if lower.contains("clay") {
+            TileId::Clay as u16
+        } else if lower.contains("obsidian") {
+            TileId::Obsidian as u16
+        } else if lower.contains("snow") {
+            TileId::Snow as u16
+        } else if lower.contains("ice") {
+            TileId::Ice as u16
         } else if lower.contains("water") {
             TileId::Water as u16
-        } else if lower.contains("glass") {
+        } else if lower.contains("glass") || lower.contains("pane") {
             TileId::CleanroomGlass as u16
+        } else if lower.contains("plank") || lower.contains("slab") || lower.contains("stair") || lower.contains("fence") || lower.contains("door") {
+            TileId::Planks as u16
+        } else if lower.contains("log") || lower.contains("wood") || lower.contains("bark") {
+            TileId::WoodLog as u16
+        } else if lower.contains("leaves") || lower.contains("leaf") || lower.contains("foliage") || lower.contains("sapling") {
+            TileId::Leaves as u16
+        } else if lower.contains("chest") || lower.contains("barrel") || lower.contains("drawer") || lower.contains("crate") {
+            TileId::Chest as u16
+        } else if lower.contains("torch") || lower.contains("lamp") || lower.contains("glow") || lower.contains("lantern") {
+            TileId::Torch as u16
         } else if lower.contains("coil") {
             TileId::KanthalCoil as u16
         } else if lower.contains("casing") {
@@ -185,45 +290,81 @@ impl TextureAtlas {
             TileId::GtSteelPipe as u16
         } else if lower.contains("wire") || lower.contains("cable") {
             TileId::EuCable as u16
-        } else if lower.contains("gt.blockmachines") || lower.contains("gregtech") {
+        } else if lower.contains("gt.blockmachines") || lower.contains("gregtech") && lower.contains("machine") {
             TileId::MachineHull as u16
+        } else if lower.contains("granite") && lower.contains("black") {
+            TileId::GraniteBlack as u16
+        } else if lower.contains("granite") {
+            TileId::GraniteRed as u16
+        } else if lower.contains("marble") || lower.contains("quartz") || lower.contains("limestone") {
+            TileId::Marble as u16
+        } else if lower.contains("basalt") || lower.contains("abyssal") || lower.contains("slate") {
+            TileId::Basalt as u16
         } else if lower.contains("ore") {
             TileId::OreGold as u16
-        } else if lower.contains("log") || lower.contains("wood") || lower.contains("plank") {
-            TileId::WoodLog as u16
-        } else if lower.contains("leaves") {
-            TileId::Leaves as u16
-        } else if lower.contains("brick") {
+        } else if lower.contains("brick") || lower.contains("seared") || lower.contains("coke") {
             TileId::Brick as u16
-        } else if lower.contains("lab") || lower.contains("concrete") || lower.contains("quartz") {
+        } else if lower.contains("lab") || lower.contains("concrete") || lower.contains("factory") || lower.contains("iron") || lower.contains("steel") {
             TileId::LabFloor as u16
         } else if lower.contains("stargate") {
             TileId::StargateRing as u16
-        } else if lower.contains("stone") || lower.contains("cobble") || lower.contains("granite") {
+        } else if lower.contains("stone") || lower.contains("rock") || lower.contains("mineral") {
             TileId::Stone as u16
         } else {
-            TileId::Unknown as u16
-        }
+            return (TileId::Unknown as u16, false);
+        };
+        (fallback, true)
     }
+}
+
+fn normalize_token(s: &str) -> String {
+    let trimmed = s
+        .trim_start_matches("tile.")
+        .trim_start_matches("block.")
+        .trim_start_matches("gt.")
+        .trim_end_matches("_block")
+        .trim_end_matches("block");
+    trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 fn ingest_mod_jar_textures(
     mods_dir: &Path,
     raw_tiles: &mut Vec<RgbaImage>,
     name_to_tile: &mut HashMap<String, u16>,
+    mod_textures: &mut HashMap<String, Vec<(String, u16)>>,
+    stem_to_tile: &mut HashMap<String, u16>,
     max_extra: usize,
 ) {
     let mut added = 0usize;
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut jars: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jar"))
+        .collect();
+    // Prioritize GregTech, Chisel, AE2, Railcraft, TConstruct, BiomesOPlenty, Thaumcraft first
+    jars.sort_by_key(|p| {
+        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let prio = if n.contains("gregtech") || n.contains("chisel") || n.contains("appliedenergistics")
+            || n.contains("railcraft") || n.contains("tconstruct") || n.contains("biomesoplenty")
+            || n.contains("thaumcraft") || n.contains("forestry") || n.contains("enderio")
+        {
+            0
+        } else {
+            1
+        };
+        (prio, n)
+    });
+
+    for path in jars {
         if added >= max_extra {
             break;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jar") {
-            continue;
         }
         let Ok(file) = File::open(&path) else { continue };
         let Ok(mut archive) = ZipArchive::new(file) else { continue };
@@ -245,18 +386,21 @@ fn ingest_mod_jar_textures(
             if rgba.width() != 16 || rgba.height() < 16 {
                 continue;
             }
-            // Crop first 16x16 frame (handles animated vertical strip textures cleanly)
             let cropped = image::imageops::crop_imm(&rgba, 0, 0, 16, 16).to_image();
-            // Extract `modid:blockname` key
             let parts: Vec<&str> = name.split('/').collect();
             if parts.len() >= 5 {
-                let modid = parts[1];
-                let stem = parts.last().unwrap().trim_end_matches(".png");
-                let key = format!("{modid}:{stem}");
+                let modid = parts[1].to_ascii_lowercase();
+                let stem_raw = parts.last().unwrap().trim_end_matches(".png").to_ascii_lowercase();
+                let key = format!("{modid}:{stem_raw}");
                 if !name_to_tile.contains_key(&key) {
                     let idx = raw_tiles.len() as u16;
                     raw_tiles.push(cropped);
                     name_to_tile.insert(key, idx);
+                    let norm = normalize_token(&stem_raw);
+                    if norm.len() >= 3 {
+                        mod_textures.entry(modid).or_default().push((norm.clone(), idx));
+                        stem_to_tile.entry(norm).or_insert(idx);
+                    }
                     added += 1;
                 }
             }
@@ -296,6 +440,34 @@ fn make_grass_side() -> RgbaImage {
         let edge = 3 + ((hash_px(x, 0, 7).abs() as u32) % 3);
         let base = if y < edge { [92, 158, 72, 255] } else { [134, 96, 67, 255] };
         let d = (hash_px(x, y, 4) * 14) / 128;
+        Rgba([
+            clamp_u8(base[0] as i32 + d),
+            clamp_u8(base[1] as i32 + d),
+            clamp_u8(base[2] as i32 + d),
+            255,
+        ])
+    })
+}
+
+fn make_cobble_tile(light: [u8; 4], dark: [u8; 4]) -> RgbaImage {
+    ImageBuffer::from_fn(16, 16, |x, y| {
+        let seam = (y % 4 == 0) || ((x + (y / 4) * 3) % 5 == 0);
+        let base = if seam { dark } else { light };
+        let d = (hash_px(x, y, 24) * 18) / 128;
+        Rgba([
+            clamp_u8(base[0] as i32 + d),
+            clamp_u8(base[1] as i32 + d),
+            clamp_u8(base[2] as i32 + d),
+            255,
+        ])
+    })
+}
+
+fn make_planks_tile(wood: [u8; 4], seam: [u8; 4]) -> RgbaImage {
+    ImageBuffer::from_fn(16, 16, |x, y| {
+        let is_line = (y % 4 == 0) || (x == 0 && (y / 4) % 2 == 0) || (x == 8 && (y / 4) % 2 == 1);
+        let base = if is_line { seam } else { wood };
+        let d = (hash_px(x, y / 2, 25) * 10) / 128;
         Rgba([
             clamp_u8(base[0] as i32 + d),
             clamp_u8(base[1] as i32 + d),
