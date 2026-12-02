@@ -29,6 +29,10 @@ struct Args {
     #[arg(long)]
     mods: Option<PathBuf>,
 
+    /// Optional path to Minecraft 1.7.10 client .jar for authentic vanilla block textures
+    #[arg(long)]
+    vanilla_jar: Option<PathBuf>,
+
     /// Center block X coordinate when loading a real world
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     center_x: i32,
@@ -66,7 +70,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let atlas = atlas::TextureAtlas::build(args.mods.as_deref())?;
+    let atlas = atlas::TextureAtlas::build(args.mods.as_deref(), args.vanilla_jar.as_deref())?;
 
     let loaded = match args.world.as_deref() {
         Some(path) => world::load_gtnh_world(path, &atlas, args.center_x, args.center_y, args.center_z, args.radius)?,

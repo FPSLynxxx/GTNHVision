@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn culls_interior_faces_between_adjacent_cubes() {
-        let atlas = TextureAtlas::build(None).unwrap();
+        let atlas = TextureAtlas::build(None, None).unwrap();
         let mut grid = SubchunkGrid::new(0, 0, 0, 0);
         grid.set(4, 4, 4, Some(BlockCell::cube(TileId::Stone as u16, RenderLayer::Opaque)));
         grid.set(5, 4, 4, Some(BlockCell::cube(TileId::Stone as u16, RenderLayer::Opaque)));

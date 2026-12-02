@@ -67,9 +67,9 @@ pub struct TextureAtlas {
 }
 
 impl TextureAtlas {
-    /// Builds a 4x nearest-neighbor upscaled PNG atlas (64x64 per 16x16 source tile)
-    /// so RealityKit renders razor-sharp Minecraft pixel art without linear blur.
-    pub fn build(mods_dir: Option<&Path>) -> Result<Self> {
+    /// Builds a crisp nearest-neighbor upscaled PNG atlas so RealityKit renders
+    /// razor-sharp Minecraft pixel art without linear blur.
+    pub fn build(mods_dir: Option<&Path>, vanilla_jar: Option<&Path>) -> Result<Self> {
         let mut raw_tiles: Vec<RgbaImage> = Vec::new();
         let mut name_to_tile: HashMap<String, u16> = HashMap::new();
         let mut mod_textures: HashMap<String, Vec<(String, u16)>> = HashMap::new();
@@ -123,6 +123,15 @@ impl TextureAtlas {
             debug_assert_eq!(raw_tiles.len(), id as usize);
             raw_tiles.push(img);
             name_to_tile.insert(name.to_ascii_lowercase(), id as u16);
+        }
+
+        // 1b. Replace procedural vanilla tiles with REAL Minecraft 1.7.10 textures from client jar if available!
+        if let Some(jar_path) = vanilla_jar {
+            if jar_path.is_file() {
+                ingest_vanilla_jar_textures(jar_path, &mut raw_tiles, &mut name_to_tile);
+            } else {
+                warn!("Vanilla jar {:?} not found; using procedural vanilla fallbacks", jar_path);
+            }
         }
 
         // 2. Ingest real 16x16 block textures from GTNH 2.9.0 mods/*.jar (up to 2400 tiles)
@@ -334,6 +343,95 @@ fn normalize_token(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn ingest_vanilla_jar_textures(
+    jar_path: &Path,
+    raw_tiles: &mut Vec<RgbaImage>,
+    name_to_tile: &mut HashMap<String, u16>,
+) {
+    let Ok(file) = File::open(jar_path) else { return };
+    let Ok(mut archive) = ZipArchive::new(file) else { return };
+
+    // Map real Minecraft 1.7.10 vanilla block PNGs directly over our built-in TileIds + extra vanilla names
+    let overrides: [(&str, TileId, Option<[f32; 3]>); 24] = [
+        ("stone", TileId::Stone, None),
+        ("grass_top", TileId::GrassTop, Some([0.48, 0.78, 0.34])), // biome grass green tint
+        ("grass_side", TileId::GrassSide, None),
+        ("dirt", TileId::Dirt, None),
+        ("cobblestone", TileId::Cobblestone, None),
+        ("planks_oak", TileId::Planks, None),
+        ("log_oak", TileId::WoodLog, None),
+        ("leaves_oak", TileId::Leaves, Some([0.38, 0.72, 0.28])), // biome foliage green tint
+        ("sand", TileId::Sand, None),
+        ("sandstone_normal", TileId::Sandstone, None),
+        ("gravel", TileId::Gravel, None),
+        ("bedrock", TileId::Bedrock, None),
+        ("clay", TileId::Clay, None),
+        ("obsidian", TileId::Obsidian, None),
+        ("snow", TileId::Snow, None),
+        ("ice", TileId::Ice, None),
+        ("water_still", TileId::Water, Some([0.28, 0.52, 0.96])),
+        ("glass", TileId::CleanroomGlass, None),
+        ("brick", TileId::Brick, None),
+        ("torch_on", TileId::Torch, None),
+        ("gold_ore", TileId::OreGold, None),
+        ("netherrack", TileId::GraniteRed, None),
+        ("lava_still", TileId::StargateChevron, None),
+        ("quartz_block_side", TileId::Marble, None),
+    ];
+
+    let mut replaced = 0usize;
+    let mut added = 0usize;
+
+    for i in 0..archive.len() {
+        let Ok(mut zf) = archive.by_index(i) else { continue };
+        let name = zf.name().to_string();
+        if !name.starts_with("assets/minecraft/textures/blocks/") || !name.ends_with(".png") {
+            continue;
+        }
+        let stem = name
+            .trim_start_matches("assets/minecraft/textures/blocks/")
+            .trim_end_matches(".png")
+            .to_ascii_lowercase();
+        if stem.contains('/') {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if zf.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(dyn_img) = image::load_from_memory(&buf) else { continue };
+        let rgba = dyn_img.to_rgba8();
+        if rgba.width() != 16 || rgba.height() < 16 {
+            continue;
+        }
+        let mut tile = image::imageops::crop_imm(&rgba, 0, 0, 16, 16).to_image();
+
+        if let Some((_, tid, tint)) = overrides.iter().find(|(s, _, _)| *s == stem) {
+            if let Some([tr, tg, tb]) = tint {
+                for px in tile.pixels_mut() {
+                    px[0] = ((px[0] as f32) * tr).clamp(0.0, 255.0) as u8;
+                    px[1] = ((px[1] as f32) * tg).clamp(0.0, 255.0) as u8;
+                    px[2] = ((px[2] as f32) * tb).clamp(0.0, 255.0) as u8;
+                }
+            }
+            raw_tiles[*tid as usize] = tile;
+            replaced += 1;
+        } else {
+            let key = format!("minecraft:{stem}");
+            if !name_to_tile.contains_key(&key) {
+                let idx = raw_tiles.len() as u16;
+                raw_tiles.push(tile);
+                name_to_tile.insert(key, idx);
+                added += 1;
+            }
+        }
+    }
+    info!(
+        "Loaded REAL Minecraft 1.7.10 vanilla textures from {:?} ({} core replaced, {} extra added)",
+        jar_path, replaced, added
+    );
+}
+
 fn ingest_mod_jar_textures(
     mods_dir: &Path,
     raw_tiles: &mut Vec<RgbaImage>,
@@ -401,8 +499,20 @@ fn ingest_mod_jar_textures(
                     name_to_tile.insert(key, idx);
                     let norm = normalize_token(&stem_raw);
                     if norm.len() >= 3 {
-                        mod_textures.entry(modid).or_default().push((norm.clone(), idx));
+                        mod_textures.entry(modid.clone()).or_default().push((norm.clone(), idx));
                         stem_to_tile.entry(norm).or_insert(idx);
+                    }
+                    // Also index parent subfolder name (e.g. `assets/chisel/textures/blocks/cobblestone/variant.png` -> `chisel:cobblestone`)
+                    if parts.len() >= 6 {
+                        let folder = normalize_token(parts[parts.len() - 2]);
+                        if folder.len() >= 3 {
+                            let folder_key = format!("{modid}:{folder}");
+                            name_to_tile.entry(folder_key).or_insert(idx);
+                            let entry = mod_textures.entry(modid).or_default();
+                            if !entry.iter().any(|(k, _)| k == &folder) {
+                                entry.push((folder, idx));
+                            }
+                        }
                     }
                     added += 1;
                 }
