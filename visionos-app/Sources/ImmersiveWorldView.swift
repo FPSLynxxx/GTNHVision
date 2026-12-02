@@ -19,9 +19,9 @@ struct ImmersiveWorldView: View {
                 translation: SIMD3<Float>(0, -1.6, -4.0)
             )
             sceneManager.attachToImmersive()
-            if container.parent == nil {
-                content.add(container)
-            }
+            // Always detach from any previous torn-down ImmersiveSpace scene before adding to the new one!
+            container.removeFromParent()
+            content.add(container)
 
             let sun = DirectionalLight()
             sun.light.intensity = 2200
@@ -44,6 +44,8 @@ struct ImmersiveWorldView: View {
         .onDisappear {
             frameSub?.cancel()
             frameSub = nil
+            sceneManager.immersiveContainer.removeFromParent()
+            sceneManager.isImmersiveOpen = false
             sceneManager.attachToDiorama()
         }
         .persistentSystemOverlays(.hidden)
