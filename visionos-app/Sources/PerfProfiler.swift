@@ -26,10 +26,19 @@ final class PerfProfiler: ObservableObject {
 
     private var frameSamplesMs: [Double] = []
     private var lastPublishTime: TimeInterval = 0
+    private var lastSnapshotMeta: (Int, Int, Int, Bool, String, Int) = (0, 0, 0, false, "All", 256)
+    private var heartbeatTimer: Timer?
     private var onSnapshot: ((ClientPerfSnapshot) -> Void)?
 
     func configure(onSnapshot: @escaping (ClientPerfSnapshot) -> Void) {
         self.onSnapshot = onSnapshot
+        heartbeatTimer?.invalidate()
+        // Always-on 1 Hz telemetry heartbeat even if RealityKit SceneEvents.Update pauses
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.publishIfDue(force: true)
+            }
+        }
     }
 
     /// Called from RealityKit `SceneEvents.Update` at render rate (up to 90 Hz).
@@ -48,12 +57,20 @@ final class PerfProfiler: ObservableObject {
                 frameSamplesMs.removeFirst(frameSamplesMs.count - 180)
             }
         }
+        lastSnapshotMeta = (activeMeshes, activeTriangles, pendingMeshes, isImmersive, xrayFilter, maxY)
+        publishIfDue(force: false)
+    }
 
+    private func publishIfDue(force: Bool) {
         let now = Date().timeIntervalSinceReferenceDate
-        if now - lastPublishTime < 1.0 {
+        if !force && now - lastPublishTime < 1.0 {
+            return
+        }
+        if force && now - lastPublishTime < 0.9 {
             return
         }
         lastPublishTime = now
+        let (activeMeshes, activeTriangles, pendingMeshes, isImmersive, xrayFilter, maxY) = lastSnapshotMeta
 
         let count = frameSamplesMs.count
         let avgMs: Double

@@ -190,13 +190,17 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
                                 perf.xray_filter,
                                 perf.max_y
                             );
+                            let log_path = std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("."))
+                                .join("avp-telemetry.jsonl");
                             if let Ok(mut f) = std::fs::OpenOptions::new()
                                 .create(true)
                                 .append(true)
-                                .open("avp-telemetry.jsonl")
+                                .open(&log_path)
                             {
                                 use std::io::Write;
                                 let _ = writeln!(f, "{}", raw_json);
+                                let _ = f.flush();
                             }
                         }
                     }
