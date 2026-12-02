@@ -64,10 +64,14 @@ struct DioramaView: View {
             }
         }
         .onAppear {
+            sceneManager.isTabletopOpen = true
             if !didOpenControls {
                 didOpenControls = true
                 openWindow(id: "ControlPanel")
             }
+        }
+        .onDisappear {
+            sceneManager.isTabletopOpen = false
         }
         .simultaneousGesture(
             DragGesture()

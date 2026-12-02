@@ -13,6 +13,7 @@ final class SceneManager: ObservableObject {
     @Published var activeTriangles: Int = 0
     @Published var dioramaScale: Float = 0.0068
     @Published var yawRadians: Float = 0.0
+    @Published var isTabletopOpen: Bool = false
     @Published var isImmersiveOpen: Bool = false
     @Published var showPerfHud: Bool = true
     @Published var tabletopShadowsEnabled: Bool = true

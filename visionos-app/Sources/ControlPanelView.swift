@@ -5,6 +5,7 @@ struct ControlPanelView: View {
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var profiler: PerfProfiler
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
@@ -66,7 +67,13 @@ struct ControlPanelView: View {
                             await dismissImmersiveSpace()
                             sceneManager.isImmersiveOpen = false
                             sceneManager.attachToDiorama()
+                            if !sceneManager.isTabletopOpen {
+                                openWindow(id: "TabletopVolume")
+                            }
                         } else {
+                            // Close tabletop when entering 1:1 ImmersiveSpace
+                            dismissWindow(id: "TabletopVolume")
+                            sceneManager.isTabletopOpen = false
                             let res = await openImmersiveSpace(id: "FullScaleSpace")
                             if case .opened = res {
                                 sceneManager.isImmersiveOpen = true
@@ -74,6 +81,8 @@ struct ControlPanelView: View {
                                     dim: 0, x: 0, y: 8, z: 0,
                                     immersive: true, nearRadius: 8, dhEnabled: true
                                 )
+                            } else if !sceneManager.isTabletopOpen {
+                                openWindow(id: "TabletopVolume")
                             }
                         }
                     }
@@ -277,14 +286,17 @@ struct ControlPanelView: View {
 
                 Button {
                     sceneManager.resetDioramaView()
-                    openWindow(id: "TabletopVolume")
+                    if !sceneManager.isTabletopOpen && !sceneManager.isImmersiveOpen {
+                        openWindow(id: "TabletopVolume")
+                    }
                 } label: {
-                    Text("Reset / Open Tabletop")
+                    Text(sceneManager.isTabletopOpen ? "Reset Tabletop View" : "Open Tabletop")
                         .font(.subheadline.bold())
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(sceneManager.isImmersiveOpen ? Color.secondary : Color.white)
                         .frame(maxWidth: .infinity, minHeight: 38)
                 }
                 .buttonStyle(.bordered)
+                .disabled(sceneManager.isImmersiveOpen)
                 .hoverEffect(.highlight)
             }
 

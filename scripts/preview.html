@@ -642,7 +642,10 @@ function connectWS() {
   const url = `ws://${host}/ws`;
   ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => setConnectedUI(true);
+  ws.onopen = () => {
+    clearSceneMeshes();
+    setConnectedUI(true);
+  };
   ws.onclose = () => setConnectedUI(false);
   ws.onerror = () => setConnectedUI(false);
   ws.onmessage = (ev) => {
