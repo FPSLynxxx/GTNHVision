@@ -148,7 +148,7 @@ final class SceneManager: ObservableObject {
         emissiveMaterial.roughness = .init(floatLiteral: 1.0)
         emissiveMaterial.metallic = .init(floatLiteral: 0.0)
         emissiveMaterial.opacityThreshold = 0.5
-        emissiveMaterial.emissiveIntensity = 0.85
+        emissiveMaterial.emissiveIntensity = 0.18
         emissiveMaterial.faceCulling = .none
 
         translucentMaterial.roughness = .init(floatLiteral: 0.22)
@@ -371,7 +371,10 @@ final class SceneManager: ObservableObject {
 
         opaqueDarkMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: darkTint, texture: texParam)
         emissiveMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: .white, texture: texParam)
-        emissiveMaterial.emissiveColor = PhysicallyBasedMaterial.EmissiveColor(color: .white, texture: texParam)
+        emissiveMaterial.emissiveColor = PhysicallyBasedMaterial.EmissiveColor(
+            color: UIColor(red: 1.0, green: 0.90, blue: 0.72, alpha: 1.0),
+            texture: texParam
+        )
         translucentMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: dayTint, texture: texParam)
         xrayDimmedMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: .white, texture: texParam)
 
