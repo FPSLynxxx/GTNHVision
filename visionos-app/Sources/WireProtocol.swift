@@ -1,0 +1,216 @@
+import Foundation
+import simd
+
+enum WireMsgType: UInt8 {
+    case helloAtlas = 0x01
+    case nearSubchunkMesh = 0x02
+    case dhLodTileMesh = 0x03
+    case meshUnload = 0x04
+    case telemetryTick = 0x06
+    case cameraFocus = 0x07
+}
+
+enum RenderLayer: UInt8, CaseIterable, Hashable {
+    case opaque = 0
+    case cutout = 1
+    case translucent = 2
+    case euPower = 3
+    case gtPipe = 4
+    case ae2Network = 5
+}
+
+enum XRayFilter: String, CaseIterable, Identifiable {
+    case off = "All"
+    case euPower = "EU Power"
+    case gtPipes = "GT Pipes"
+    case ae2 = "AE2"
+
+    var id: String { rawValue }
+}
+
+struct SubchunkKey: Hashable {
+    let dim: Int32
+    let cx: Int32
+    let cy: Int32
+    let cz: Int32
+    let layer: RenderLayer
+}
+
+struct HelloAtlasPacket {
+    let protocolVersion: UInt32
+    let width: UInt32
+    let height: UInt32
+    let tilePx: UInt16
+    let tilesPerRow: UInt16
+    let worldName: String
+    let pngData: Data
+}
+
+struct NearSubchunkPacket {
+    let key: SubchunkKey
+    let positions: [SIMD3<Float>]
+    let normals: [SIMD3<Float>]
+    let uvs: [SIMD2<Float>]
+    let indices: [UInt32]
+}
+
+struct TelemetryTick: Codable, Equatable {
+    let world: String
+    let mode: String
+    let tps: Float
+    let mspt: Float
+    let nearSubchunks: Int
+    let dhTiles: Int
+    let totalTriangles: Int
+    let originX: Int
+    let originY: Int
+    let originZ: Int
+}
+
+enum WireDecoder {
+    static func decodeHeader(_ data: Data) -> (UInt8, Data)? {
+        guard data.count >= 5 else { return nil }
+        let msgType = data[0]
+        let payloadLen = data.readUInt32LE(at: 1)
+        guard data.count >= 5 + Int(payloadLen) else { return nil }
+        return (msgType, data.subdata(in: 5..<(5 + Int(payloadLen))))
+    }
+
+    static func decodeHelloAtlas(_ payload: Data) -> HelloAtlasPacket? {
+        guard payload.count >= 24 else { return nil }
+        var offset = 0
+        let version = payload.readUInt32LE(at: offset); offset += 4
+        let width = payload.readUInt32LE(at: offset); offset += 4
+        let height = payload.readUInt32LE(at: offset); offset += 4
+        let tilePx = payload.readUInt16LE(at: offset); offset += 2
+        let tilesPerRow = payload.readUInt16LE(at: offset); offset += 2
+        let nameLen = Int(payload.readUInt32LE(at: offset)); offset += 4
+        guard offset + nameLen + 4 <= payload.count else { return nil }
+        let nameData = payload.subdata(in: offset..<(offset + nameLen)); offset += nameLen
+        let worldName = String(data: nameData, encoding: .utf8) ?? "GTNH"
+        let pngLen = Int(payload.readUInt32LE(at: offset)); offset += 4
+        guard offset + pngLen <= payload.count else { return nil }
+        let pngData = payload.subdata(in: offset..<(offset + pngLen))
+        return HelloAtlasPacket(
+            protocolVersion: version,
+            width: width,
+            height: height,
+            tilePx: tilePx,
+            tilesPerRow: tilesPerRow,
+            worldName: worldName,
+            pngData: pngData
+        )
+    }
+
+    static func decodeNearSubchunk(_ payload: Data) -> NearSubchunkPacket? {
+        guard payload.count >= 25 else { return nil }
+        let dim = payload.readInt32LE(at: 0)
+        let cx = payload.readInt32LE(at: 4)
+        let cy = payload.readInt32LE(at: 8)
+        let cz = payload.readInt32LE(at: 12)
+        guard let layer = RenderLayer(rawValue: payload[16]) else { return nil }
+        let vCount = Int(payload.readUInt32LE(at: 17))
+        let iCount = Int(payload.readUInt32LE(at: 21))
+
+        let expectedBytes = 25 + vCount * 32 + iCount * 4
+        guard payload.count >= expectedBytes else { return nil }
+
+        var positions: [SIMD3<Float>] = []
+        var normals: [SIMD3<Float>] = []
+        var uvs: [SIMD2<Float>] = []
+        positions.reserveCapacity(vCount)
+        normals.reserveCapacity(vCount)
+        uvs.reserveCapacity(vCount)
+
+        var off = 25
+        for _ in 0..<vCount {
+            let px = payload.readFloat32LE(at: off)
+            let py = payload.readFloat32LE(at: off + 4)
+            let pz = payload.readFloat32LE(at: off + 8)
+            let nx = payload.readFloat32LE(at: off + 12)
+            let ny = payload.readFloat32LE(at: off + 16)
+            let nz = payload.readFloat32LE(at: off + 20)
+            let u = payload.readFloat32LE(at: off + 24)
+            let v = payload.readFloat32LE(at: off + 28)
+            positions.append(SIMD3<Float>(px, py, pz))
+            normals.append(SIMD3<Float>(nx, ny, nz))
+            uvs.append(SIMD2<Float>(u, v))
+            off += 32
+        }
+
+        var indices: [UInt32] = []
+        indices.reserveCapacity(iCount)
+        for _ in 0..<iCount {
+            indices.append(payload.readUInt32LE(at: off))
+            off += 4
+        }
+
+        let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
+        return NearSubchunkPacket(
+            key: key,
+            positions: positions,
+            normals: normals,
+            uvs: uvs,
+            indices: indices
+        )
+    }
+
+    static func encodeCameraFocus(
+        dim: Int32,
+        x: Float,
+        y: Float,
+        z: Float,
+        immersive: Bool,
+        nearRadius: UInt8,
+        dhEnabled: Bool
+    ) -> Data {
+        var payload = Data(capacity: 19)
+        payload.appendLE(dim)
+        payload.appendLE(x)
+        payload.appendLE(y)
+        payload.appendLE(z)
+        payload.append(immersive ? 1 : 0)
+        payload.append(nearRadius)
+        payload.append(dhEnabled ? 1 : 0)
+
+        var frame = Data(capacity: 5 + payload.count)
+        frame.append(WireMsgType.cameraFocus.rawValue)
+        frame.appendLE(UInt32(payload.count))
+        frame.append(payload)
+        return frame
+    }
+}
+
+private extension Data {
+    func readUInt16LE(at offset: Int) -> UInt16 {
+        UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+    }
+
+    func readUInt32LE(at offset: Int) -> UInt32 {
+        UInt32(self[offset])
+            | (UInt32(self[offset + 1]) << 8)
+            | (UInt32(self[offset + 2]) << 16)
+            | (UInt32(self[offset + 3]) << 24)
+    }
+
+    func readInt32LE(at offset: Int) -> Int32 {
+        Int32(bitPattern: readUInt32LE(at: offset))
+    }
+
+    func readFloat32LE(at offset: Int) -> Float {
+        Float(bitPattern: readUInt32LE(at: offset))
+    }
+
+    mutating func appendLE(_ value: UInt32) {
+        var v = value.littleEndian
+        withUnsafeBytes(of: &v) { append(contentsOf: $0) }
+    }
+
+    mutating func appendLE(_ value: Int32) {
+        appendLE(UInt32(bitPattern: value))
+    }
+
+    mutating func appendLE(_ value: Float) {
+        appendLE(value.bitPattern)
+    }
+}

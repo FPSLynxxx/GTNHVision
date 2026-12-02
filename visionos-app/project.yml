@@ -1,0 +1,41 @@
+name: GTNHVision
+options:
+  bundleIdPrefix: com.picode.avp
+  deploymentTarget:
+    visionOS: "2.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    SDKROOT: xros
+    SUPPORTED_PLATFORMS: "xros xrsimulator"
+    TARGETED_DEVICE_FAMILY: "7"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_PREVIEWS: NO
+
+targets:
+  GTNHVision:
+    type: application
+    platform: visionOS
+    sources:
+      - path: Sources
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: GTNH Vision
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UIApplicationPreferredDefaultSceneSessionRole: UIWindowSceneSessionRoleVolumetricApplication
+          UISceneConfigurations: {}
+        NSLocalNetworkUsageDescription: "GTNH Vision connects over your local Wi-Fi network to stream real-time 3D world meshes from your GTNH 2.9.0 bridge."
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.picode.avp.GTNHVision
+        PRODUCT_NAME: GTNHVision
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES

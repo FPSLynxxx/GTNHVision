@@ -1,0 +1,115 @@
+import Foundation
+import Combine
+
+@MainActor
+final class BridgeClient: ObservableObject {
+    @Published var hostAddress: String = "192.168.1.100:8765"
+    @Published var isConnected: Bool = false
+    @Published var statusText: String = "Disconnected"
+    @Published var worldName: String = "GTNH Vision"
+    @Published var telemetry: TelemetryTick?
+
+    let sceneManager = SceneManager()
+
+    private var wsTask: URLSessionWebSocketTask?
+    private var receiveLoopTask: Task<Void, Never>?
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
+
+    func connect() {
+        disconnect()
+        let cleaned = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "ws://\(cleaned)/ws") else {
+            statusText = "Invalid host"
+            return
+        }
+        statusText = "Connecting..."
+        let task = session.webSocketTask(with: url)
+        task.maximumMessageSize = 64 * 1024 * 1024 // Allow large texture atlas PNG
+        wsTask = task
+        task.resume()
+
+        receiveLoopTask = Task { [weak self] in
+            guard let self else { return }
+            await self.receiveLoop(task: task)
+        }
+    }
+
+    func disconnect() {
+        receiveLoopTask?.cancel()
+        receiveLoopTask = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        if isConnected { isConnected = false }
+        statusText = "Disconnected"
+    }
+
+    func sendCameraFocus(dim: Int32, x: Float, y: Float, z: Float, immersive: Bool, nearRadius: UInt8, dhEnabled: Bool) {
+        guard let wsTask, isConnected else { return }
+        let frame = WireDecoder.encodeCameraFocus(
+            dim: dim,
+            x: x,
+            y: y,
+            z: z,
+            immersive: immersive,
+            nearRadius: nearRadius,
+            dhEnabled: dhEnabled
+        )
+        wsTask.send(.data(frame)) { _ in }
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            do {
+                let message = try await task.receive()
+                if !isConnected {
+                    isConnected = true
+                    statusText = "Connected"
+                }
+                if case .data(let data) = message {
+                    handleBinaryFrame(data)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    isConnected = false
+                    statusText = "Disconnected (\(error.localizedDescription))"
+                }
+                break
+            }
+        }
+    }
+
+    private func handleBinaryFrame(_ data: Data) {
+        guard let (msgRaw, payload) = WireDecoder.decodeHeader(data),
+              let msgType = WireMsgType(rawValue: msgRaw) else {
+            return
+        }
+        switch msgType {
+        case .helloAtlas:
+            if let packet = WireDecoder.decodeHelloAtlas(payload) {
+                if worldName != packet.worldName {
+                    worldName = packet.worldName
+                }
+                sceneManager.installAtlas(pngData: packet.pngData)
+            }
+        case .nearSubchunkMesh:
+            if let packet = WireDecoder.decodeNearSubchunk(payload) {
+                sceneManager.enqueueSubchunk(packet)
+            }
+        case .telemetryTick:
+            if let tick = try? JSONDecoder().decode(TelemetryTick.self, from: payload) {
+                if telemetry != tick {
+                    telemetry = tick
+                    sceneManager.setWorldOrigin(
+                        SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
+                    )
+                }
+            }
+        default:
+            break
+        }
+    }
+}

@@ -1,0 +1,69 @@
+name: Build Unsigned visionOS IPA
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub macOS Apple Silicon runner (visionOS requires arm64)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Ensure visionOS SDK is available
+        run: |
+          xcodebuild -showsdks
+          if ! xcodebuild -showsdks | grep -q "xros"; then
+            echo "visionOS SDK not preinstalled; downloading..."
+            xcodebuild -downloadPlatform visionOS
+          fi
+
+      - name: Generate Xcode project
+        working-directory: visionos-app
+        run: xcodegen generate
+
+      - name: Build unsigned visionOS app
+        working-directory: visionos-app
+        run: |
+          xcodebuild \
+            -project GTNHVision.xcodeproj \
+            -scheme GTNHVision \
+            -sdk xros \
+            -destination 'generic/platform=visionOS' \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned .ipa
+        working-directory: visionos-app
+        run: |
+          rm -rf Payload GTNHVision-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-xros/GTNHVision.app Payload/
+          zip -r GTNHVision-unsigned.ipa Payload
+
+      - name: Upload unsigned .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTNHVision-unsigned-ipa
+          path: visionos-app/GTNHVision-unsigned.ipa
+          retention-days: 14
