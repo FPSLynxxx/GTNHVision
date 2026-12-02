@@ -1,0 +1,217 @@
+import SwiftUI
+
+struct ControlPanelView: View {
+    @EnvironmentObject private var bridge: BridgeClient
+    @EnvironmentObject private var sceneManager: SceneManager
+    @EnvironmentObject private var profiler: PerfProfiler
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header + Live Perf Summary
+            HStack {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(bridge.isConnected ? Color.green : Color.orange)
+                        .frame(width: 10, height: 10)
+                    Text(bridge.worldName)
+                        .font(.headline)
+                }
+                Spacer()
+                Text(String(format: "%.0f fps · %.0f MB", profiler.fps, profiler.rssMB))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+            }
+
+            // Section 1: Bridge Connection
+            VStack(alignment: .leading, spacing: 8) {
+                Text("GTNH Bridge")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.secondary)
+
+                TextField("Host:Port", text: $bridge.hostAddress)
+                    .textFieldStyle(.roundedBorder)
+
+                Button {
+                    if bridge.isConnected {
+                        bridge.disconnect()
+                    } else {
+                        bridge.connect()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: bridge.isConnected ? "bolt.slash.fill" : "bolt.fill")
+                        Text(bridge.isConnected ? "Disconnect" : "Connect")
+                            .font(.subheadline.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(bridge.isConnected ? Color.red : Color.blue)
+                .hoverEffect(.highlight)
+            }
+
+            Divider()
+
+            // Section 2: 1:1 ImmersiveSpace & Perf HUD
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        if sceneManager.isImmersiveOpen {
+                            await dismissImmersiveSpace()
+                            sceneManager.isImmersiveOpen = false
+                            sceneManager.attachToDiorama()
+                        } else {
+                            let res = await openImmersiveSpace(id: "FullScaleSpace")
+                            if case .opened = res {
+                                sceneManager.isImmersiveOpen = true
+                                bridge.sendCameraFocus(
+                                    dim: 0, x: 0, y: 8, z: 0,
+                                    immersive: true, nearRadius: 8, dhEnabled: true
+                                )
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: sceneManager.isImmersiveOpen ? "arrow.down.right.and.arrow.up.left" : "visionpro")
+                        Text(sceneManager.isImmersiveOpen ? "Exit 1:1" : "1:1 Space")
+                            .font(.subheadline.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(sceneManager.isImmersiveOpen ? Color.orange : Color.indigo)
+                .hoverEffect(.highlight)
+
+                Button {
+                    sceneManager.showPerfHud.toggle()
+                } label: {
+                    Image(systemName: "chart.bar.xaxis")
+                        .foregroundStyle(Color.white)
+                        .frame(width: 44, height: 42)
+                }
+                .buttonStyle(.bordered)
+                .hoverEffect(.highlight)
+            }
+
+            Divider()
+
+            // Section 3: X-Ray Infrastructure Filters
+            VStack(alignment: .leading, spacing: 8) {
+                Text("X-Ray Filter")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.secondary)
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(XRayFilter.allCases) { filter in
+                        let isSelected = sceneManager.xrayFilter == filter
+                        Button {
+                            sceneManager.xrayFilter = filter
+                        } label: {
+                            Text(filter.rawValue)
+                                .font(.subheadline.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(Color.white)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isSelected ? Color.blue : Color.gray.opacity(0.35))
+                        .hoverEffect(.highlight)
+                    }
+                }
+            }
+
+            Divider()
+
+            // Section 4: Y-Level Slicer & Reset
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Y-Slice")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    Text("Y ≤ \((sceneManager.maxSubchunkY + 1) * 16)")
+                        .font(.subheadline.monospacedDigit().bold())
+                        .foregroundStyle(Color.white)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        sceneManager.maxSubchunkY = max(0, sceneManager.maxSubchunkY - 1)
+                    } label: {
+                        Text("−16")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .hoverEffect(.highlight)
+
+                    Button {
+                        sceneManager.maxSubchunkY = min(15, sceneManager.maxSubchunkY + 1)
+                    } label: {
+                        Text("+16")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .hoverEffect(.highlight)
+                }
+
+                HStack(spacing: 6) {
+                    ForEach([(3, "64"), (4, "80"), (6, "112"), (15, "All")], id: \.0) { preset in
+                        let active = sceneManager.maxSubchunkY == preset.0
+                        Button {
+                            sceneManager.maxSubchunkY = preset.0
+                        } label: {
+                            Text(preset.1)
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.white)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(active ? Color.purple : Color.gray.opacity(0.35))
+                        .hoverEffect(.highlight)
+                    }
+                }
+
+                Button {
+                    sceneManager.resetDioramaView()
+                } label: {
+                    Text("Reset Tabletop View")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(Color.white)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                }
+                .buttonStyle(.bordered)
+                .hoverEffect(.highlight)
+            }
+
+            // Live Stats Footer
+            HStack {
+                Text("\(sceneManager.activeEntitiesCount) meshes · \(sceneManager.activeTriangles / 1000)k tris")
+                Spacer()
+                if let t = bridge.telemetry {
+                    Text(String(format: "%.1f TPS", t.tps))
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(Color.secondary)
+        }
+        .padding(20)
+        .frame(width: 300)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 26))
+    }
+}

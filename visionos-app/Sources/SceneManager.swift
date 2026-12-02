@@ -11,7 +11,16 @@ final class SceneManager: ObservableObject {
 
     @Published var activeEntitiesCount: Int = 0
     @Published var activeTriangles: Int = 0
+    @Published var dioramaScale: Float = 0.0068
+    @Published var yawRadians: Float = 0.0
+    @Published var isImmersiveOpen: Bool = false
+    @Published var showPerfHud: Bool = true
     var pendingMeshCount: Int { pendingPackets.count }
+
+    func resetDioramaView() {
+        dioramaScale = 0.0068
+        yawRadians = 0.0
+    }
     @Published var xrayFilter: XRayFilter = .off {
         didSet {
             if oldValue != xrayFilter {
