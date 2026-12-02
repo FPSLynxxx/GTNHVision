@@ -218,27 +218,20 @@ impl TextureAtlas {
         let (modid, raw_block) = lower.split_once(':').unwrap_or(("minecraft", &lower));
         let norm_block = normalize_token(raw_block);
 
-        // 1. Try matching real modded textures from the same modid
+        // 1. Exact normalized match within the SAME modid only (prevents random cross-mod texture hijacking)
         if let Some(list) = self.mod_textures.get(modid) {
-            // Exact normalized match
             for (stem, idx) in list {
                 if stem == &norm_block {
                     return (*idx, true);
                 }
             }
-            // Substring match (e.g., `factoryblock` matches `factory`, `searedblock` matches `seared`)
-            if norm_block.len() >= 4 {
-                for (stem, idx) in list {
-                    if stem.contains(&norm_block) || norm_block.contains(stem.as_str()) {
-                        return (*idx, true);
-                    }
-                }
-            }
         }
 
-        // 2. Try global stem match across all ingested mod textures
-        if let Some(&idx) = self.stem_to_tile.get(&norm_block) {
-            return (idx, true);
+        // 2. Exact stem match only for well-known vanilla/shared block names (>= 6 chars)
+        if norm_block.len() >= 6 {
+            if let Some(&idx) = self.stem_to_tile.get(&norm_block) {
+                return (idx, true);
+            }
         }
 
         // 3. Rich vanilla + GTNH keyword palette fallback

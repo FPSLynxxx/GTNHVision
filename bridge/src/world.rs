@@ -559,10 +559,12 @@ fn read_level_dat_registry(path: &Path) -> Result<HashMap<u32, String>> {
             for item in items {
                 if let NbtVal::Compound(c) = item {
                     if let (Some(NbtVal::String(k)), Some(NbtVal::Int(v))) = (c.get("K"), c.get("V")) {
-                        // FML prefixes block names with '\u{0001}' (blocks) or '\u{0002}' (items)
-                        let clean = k.trim_start_matches(['\u{0001}', '\u{0002}']);
-                        if *v > 0 && !clean.is_empty() {
-                            map.insert(*v as u32, clean.to_string());
+                        // FML prefixes BLOCKS with '\u{0001}' and ITEMS with '\u{0002}'.
+                        // Only ingest blocks so item IDs never overwrite block IDs!
+                        if let Some(clean) = k.strip_prefix('\u{0001}') {
+                            if *v > 0 && !clean.is_empty() {
+                                map.insert(*v as u32, clean.to_string());
+                            }
                         }
                     }
                 }
