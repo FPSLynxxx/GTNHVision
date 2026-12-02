@@ -28,6 +28,15 @@ struct GTNHVisionApp: App {
         .windowStyle(.plain)
         .windowResizability(.contentSize)
 
+        // 2b. Floating Front-of-User Tap-to-Inspect & Live GTNH GUI Window (capped to 1 open)
+        WindowGroup(id: "InspectorWindow") {
+            InspectorWindowView()
+                .environmentObject(bridge)
+                .environmentObject(bridge.sceneManager)
+        }
+        .windowStyle(.plain)
+        .windowResizability(.contentSize)
+
         // 3. 1:1 Scale ImmersiveSpace Fly-Through
         ImmersiveSpace(id: "FullScaleSpace") {
             ImmersiveWorldView()

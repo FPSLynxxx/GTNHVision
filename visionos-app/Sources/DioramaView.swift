@@ -7,6 +7,7 @@ struct DioramaView: View {
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var profiler: PerfProfiler
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     @State private var dragStartOffset: SIMD3<Float>? = nil
     @State private var rotateStartYaw: Float? = nil
@@ -15,11 +16,11 @@ struct DioramaView: View {
     @State private var tabletopSun: DirectionalLight?
 
     var body: some View {
-        RealityView { content, attachments in
+        RealityView { content in
             sceneManager.attachToDiorama()
-            if sceneManager.dioramaContainer.parent == nil {
-                content.add(sceneManager.dioramaContainer)
-            }
+            // Always detach from any stale torn-down scene before re-adding so reopening Tabletop after 1:1 works 100%!
+            sceneManager.dioramaContainer.removeFromParent()
+            content.add(sceneManager.dioramaContainer)
             updateDioramaTransform()
 
             // Permanent subtle 3D pedestal disc (interactive fallback handle below the blocks, never blocking gaze-taps)
@@ -36,12 +37,6 @@ struct DioramaView: View {
             pedestal.components.set(InputTargetComponent())
             pedestal.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.92, 0.04, 0.92))]))
             content.add(pedestal)
-
-            if let card = attachments.entity(for: "InspectorCard") {
-                card.position = SIMD3<Float>(0, 0.34, 0.10)
-                card.components.set(BillboardComponent())
-                content.add(card)
-            }
 
             // Tabletop sun light with crisp miniature shadows
             let sun = DirectionalLight()
@@ -63,41 +58,13 @@ struct DioramaView: View {
                     )
                 }
             }
-        } update: { content, attachments in
+        } update: { _ in
             if !sceneManager.isImmersiveOpen {
                 sceneManager.attachToDiorama()
             }
             updateDioramaTransform()
             if let sun = tabletopSun {
                 updateTabletopSun(sun)
-            }
-            if let card = attachments.entity(for: "InspectorCard") {
-                if card.parent == nil {
-                    card.position = SIMD3<Float>(0, 0.34, 0.10)
-                    card.components.set(BillboardComponent())
-                    content.add(card)
-                }
-                card.isEnabled = sceneManager.inspectedBlock != nil || sceneManager.isLiveGuiOpen
-            }
-        } attachments: {
-            Attachment(id: "InspectorCard") {
-                if sceneManager.inspectedBlock != nil || sceneManager.isLiveGuiOpen {
-                    InspectorCardView(
-                        result: sceneManager.inspectedBlock,
-                        liveGuiImage: sceneManager.liveGuiImage,
-                        isLiveGuiOpen: sceneManager.isLiveGuiOpen,
-                        isImmersive: false,
-                        onOpenGui: {
-                            if let r = sceneManager.inspectedBlock {
-                                bridge.sendGuiOpen(x: r.x, y: r.y, z: r.z)
-                            }
-                        },
-                        onCloseGui: { bridge.sendGuiClose() },
-                        onGuiClick: { nx, ny, btn in bridge.sendGuiClick(nx: nx, ny: ny, button: btn) },
-                        onFlyHere: {},
-                        onDismiss: { sceneManager.setInspectedBlock(nil) }
-                    )
-                }
             }
         }
         .onAppear {
@@ -108,15 +75,19 @@ struct DioramaView: View {
             }
         }
         .onDisappear {
+            frameSub?.cancel()
+            frameSub = nil
+            sceneManager.dioramaContainer.removeFromParent()
             sceneManager.isTabletopOpen = false
         }
-        // Quick gaze + single pinch: VR Tap-to-Inspect any block on the tabletop
+        // Quick gaze + single pinch: VR Tap-to-Inspect any block on the tabletop (opens front-of-you InspectorWindow)
         .simultaneousGesture(
             SpatialTapGesture()
                 .targetedToAnyEntity()
                 .onEnded { value in
                     if value.entity.name == "TabletopPedestal" {
                         sceneManager.setInspectedBlock(nil)
+                        dismissWindow(id: "InspectorWindow")
                         return
                     }
                     let localPt = value.convert(value.location3D, from: .local, to: sceneManager.worldRoot)
@@ -124,6 +95,10 @@ struct DioramaView: View {
                         forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
                     )
                     bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z)
+                    if !sceneManager.isInspectorWindowOpen {
+                        sceneManager.isInspectorWindowOpen = true
+                        openWindow(id: "InspectorWindow")
+                    }
                 }
         )
         // 1-hand pinch & move: pan the tabletop hologram in 3D space
@@ -238,7 +213,7 @@ struct DioramaView: View {
             sun.look(at: .zero, from: SIMD3<Float>(-0.8, 1.2, -0.6), relativeTo: nil)
         }
         if sceneManager.tabletopShadowsEnabled {
-            sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 2.5, depthBias: 0.004)
+            sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 2.5, depthBias: 0.03)
         } else {
             sun.shadow = nil
         }

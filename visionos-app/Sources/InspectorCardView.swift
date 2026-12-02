@@ -84,10 +84,10 @@ struct InspectorCardView: View {
                     )
             }
             .aspectRatio(uiImage.size.width / max(1.0, uiImage.size.height), contentMode: .fit)
-            .frame(width: 540)
+            .frame(width: 720)
         }
-        .padding(16)
-        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 24))
+        .padding(20)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 26))
     }
 
     private func inspectorBody(_ result: InspectResult) -> some View {
@@ -207,8 +207,70 @@ struct InspectorCardView: View {
                 .hoverEffect(.highlight)
             }
         }
-        .padding(16)
-        .frame(width: 290)
-        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 22))
+        .padding(20)
+        .frame(width: 360)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 26))
+    }
+}
+
+/// Dedicated SwiftUI window that opens directly in front of the user's gaze at comfortable VR reading size.
+struct InspectorWindowView: View {
+    @EnvironmentObject private var bridge: BridgeClient
+    @EnvironmentObject private var sceneManager: SceneManager
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        Group {
+            if sceneManager.inspectedBlock != nil || sceneManager.isLiveGuiOpen {
+                InspectorCardView(
+                    result: sceneManager.inspectedBlock,
+                    liveGuiImage: sceneManager.liveGuiImage,
+                    isLiveGuiOpen: sceneManager.isLiveGuiOpen,
+                    isImmersive: sceneManager.isImmersiveOpen,
+                    onOpenGui: {
+                        if let r = sceneManager.inspectedBlock {
+                            bridge.sendGuiOpen(x: r.x, y: r.y, z: r.z)
+                        }
+                    },
+                    onCloseGui: {
+                        bridge.sendGuiClose()
+                    },
+                    onGuiClick: { nx, ny, btn in
+                        bridge.sendGuiClick(nx: nx, ny: ny, button: btn)
+                    },
+                    onFlyHere: {
+                        if let r = sceneManager.inspectedBlock {
+                            sceneManager.flyImmersiveTo(x: r.x, y: r.y, z: r.z)
+                        }
+                    },
+                    onDismiss: {
+                        sceneManager.setInspectedBlock(nil)
+                        dismissWindow(id: "InspectorWindow")
+                    }
+                )
+            } else {
+                VStack(spacing: 10) {
+                    Text("Inspecting block…")
+                        .font(.headline)
+                        .foregroundStyle(Color.white)
+                    Button("Close") {
+                        dismissWindow(id: "InspectorWindow")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(24)
+                .frame(width: 280)
+                .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 24))
+            }
+        }
+        .onAppear {
+            sceneManager.isInspectorWindowOpen = true
+        }
+        .onDisappear {
+            sceneManager.isInspectorWindowOpen = false
+            if sceneManager.isLiveGuiOpen {
+                bridge.sendGuiClose()
+            }
+        }
     }
 }

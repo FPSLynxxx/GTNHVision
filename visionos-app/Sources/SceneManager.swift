@@ -16,6 +16,7 @@ final class SceneManager: ObservableObject {
     @Published var yawRadians: Float = 0.0
     @Published var isTabletopOpen: Bool = false
     @Published var isControlPanelOpen: Bool = false
+    @Published var isInspectorWindowOpen: Bool = false
     @Published var isImmersiveOpen: Bool = false
     @Published var showPerfHud: Bool = true
     @Published var showAlertBeacons: Bool = true {
@@ -55,6 +56,8 @@ final class SceneManager: ObservableObject {
     }
 
     private var entities: [SubchunkKey: ModelEntity] = [:]
+    private var entityColorBuckets: [SubchunkKey: [UInt32]] = [:]
+    private var tintedMaterialCache: [String: RealityKit.Material] = [:]
     private var triangleCounts: [SubchunkKey: Int] = [:]
     private var pendingPackets: [NearSubchunkPacket] = []
     private var drainTimer: Timer?
@@ -127,27 +130,33 @@ final class SceneManager: ObservableObject {
         opaqueMaterial.roughness = .init(floatLiteral: 0.90)
         opaqueMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueMaterial.opacityThreshold = 0.5
+        opaqueMaterial.faceCulling = .none
 
         opaqueShadedMaterial.roughness = .init(floatLiteral: 0.94)
         opaqueShadedMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueShadedMaterial.opacityThreshold = 0.5
+        opaqueShadedMaterial.faceCulling = .none
 
         opaqueTorchlitMaterial.roughness = .init(floatLiteral: 0.88)
         opaqueTorchlitMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueTorchlitMaterial.opacityThreshold = 0.5
+        opaqueTorchlitMaterial.faceCulling = .none
 
         opaqueDarkMaterial.roughness = .init(floatLiteral: 0.96)
         opaqueDarkMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueDarkMaterial.opacityThreshold = 0.5
+        opaqueDarkMaterial.faceCulling = .none
 
         emissiveMaterial.roughness = .init(floatLiteral: 1.0)
         emissiveMaterial.metallic = .init(floatLiteral: 0.0)
         emissiveMaterial.opacityThreshold = 0.5
-        emissiveMaterial.emissiveIntensity = 1.6
+        emissiveMaterial.emissiveIntensity = 0.85
+        emissiveMaterial.faceCulling = .none
 
         translucentMaterial.roughness = .init(floatLiteral: 0.22)
         translucentMaterial.metallic = .init(floatLiteral: 0.0)
         translucentMaterial.blending = .transparent(opacity: .init(scale: 0.58))
+        translucentMaterial.faceCulling = .none
 
         xrayDimmedMaterial.roughness = .init(floatLiteral: 0.95)
         xrayDimmedMaterial.metallic = .init(floatLiteral: 0.0)
@@ -386,6 +395,7 @@ final class SceneManager: ObservableObject {
             infraHighlightMaterial.color = .init(tint: .white, texture: texParam)
         }
 
+        tintedMaterialCache.removeAll()
         applyXRayMaterials()
     }
 
@@ -412,28 +422,59 @@ final class SceneManager: ObservableObject {
             if let existing = entities.removeValue(forKey: key) {
                 existing.removeFromParent()
             }
+            entityColorBuckets.removeValue(forKey: key)
             triangleCounts.removeValue(forKey: key)
             return
         }
 
-        var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)")
-        desc.positions = MeshBuffer(packet.positions)
-        desc.normals = MeshBuffer(packet.normals)
-        desc.textureCoordinates = MeshBuffer(packet.uvs)
-        desc.primitives = .triangles(packet.indices)
+        // Partition triangles by quantized Vertex36 RGB color so GregTech pipes, cables, wires, ores & grass
+        // render with their exact real textures + material colors in RealityKit!
+        var bucketIndices: [UInt32: [UInt32]] = [:]
+        var bucketOrder: [UInt32] = []
+        let triCount = packet.indices.count / 3
+        let hasColors = packet.colors.count == packet.positions.count
+        for t in 0..<triCount {
+            let i0 = packet.indices[t * 3]
+            let i1 = packet.indices[t * 3 + 1]
+            let i2 = packet.indices[t * 3 + 2]
+            let rgb: UInt32 = hasColors && Int(i0) < packet.colors.count ? packet.colors[Int(i0)] : 0xFFFFFF
+            if bucketIndices[rgb] == nil {
+                bucketOrder.append(rgb)
+                bucketIndices[rgb] = []
+            }
+            bucketIndices[rgb]!.append(i0)
+            bucketIndices[rgb]!.append(i1)
+            bucketIndices[rgb]!.append(i2)
+        }
 
-        guard let mesh = try? MeshResource.generate(from: [desc]) else {
+        var descriptors: [MeshDescriptor] = []
+        var mats: [RealityKit.Material] = []
+        descriptors.reserveCapacity(bucketOrder.count)
+        mats.reserveCapacity(bucketOrder.count)
+
+        for (idx, rgb) in bucketOrder.enumerated() {
+            guard let idxs = bucketIndices[rgb], !idxs.isEmpty else { continue }
+            var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_\(idx)")
+            desc.positions = MeshBuffer(packet.positions)
+            desc.normals = MeshBuffer(packet.normals)
+            desc.textureCoordinates = MeshBuffer(packet.uvs)
+            desc.primitives = .triangles(idxs)
+            descriptors.append(desc)
+            mats.append(material(for: key.layer, rgb: rgb))
+        }
+
+        guard !descriptors.isEmpty, let mesh = try? MeshResource.generate(from: descriptors) else {
             return
         }
 
-        let mat = material(for: key.layer)
+        entityColorBuckets[key] = bucketOrder
         let targetEntity: ModelEntity
         if let existing = entities[key] {
             existing.model?.mesh = mesh
-            existing.model?.materials = [mat]
+            existing.model?.materials = mats
             targetEntity = existing
         } else {
-            let entity = ModelEntity(mesh: mesh, materials: [mat])
+            let entity = ModelEntity(mesh: mesh, materials: mats)
             entity.position = subchunkPosition(for: key)
             entity.isEnabled = Int(key.cy) <= maxSubchunkY
             entity.components.set(InputTargetComponent())
@@ -461,7 +502,31 @@ final class SceneManager: ObservableObject {
         )
     }
 
-    private func material(for layer: RenderLayer) -> RealityKit.Material {
+    private func material(for layer: RenderLayer, rgb: UInt32 = 0xFFFFFF) -> RealityKit.Material {
+        let base = baseMaterial(for: layer)
+        if rgb == 0xFFFFFF || xrayFilter != .off {
+            return base
+        }
+        let cacheKey = "\(layer.rawValue)_\(rgb)"
+        if let cached = tintedMaterialCache[cacheKey] {
+            return cached
+        }
+        if var pbr = base as? PhysicallyBasedMaterial {
+            let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
+            let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
+            let b = CGFloat(rgb & 0xFF) / 255.0
+            var br: CGFloat = 1, bg: CGFloat = 1, bb: CGFloat = 1, ba: CGFloat = 1
+            pbr.baseColor.tint.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
+            let combined = UIColor(red: br * r, green: bg * g, blue: bb * b, alpha: ba)
+            let texParam: MaterialParameters.Texture? = atlasTexture.map { .init($0) }
+            pbr.baseColor = PhysicallyBasedMaterial.BaseColor(tint: combined, texture: texParam)
+            tintedMaterialCache[cacheKey] = pbr
+            return pbr
+        }
+        return base
+    }
+
+    private func baseMaterial(for layer: RenderLayer) -> RealityKit.Material {
         switch xrayFilter {
         case .off:
             switch layer {
@@ -489,7 +554,8 @@ final class SceneManager: ObservableObject {
 
     private func applyXRayMaterials() {
         for (key, entity) in entities {
-            entity.model?.materials = [material(for: key.layer)]
+            let buckets = entityColorBuckets[key] ?? [0xFFFFFF]
+            entity.model?.materials = buckets.map { material(for: key.layer, rgb: $0) }
         }
     }
 

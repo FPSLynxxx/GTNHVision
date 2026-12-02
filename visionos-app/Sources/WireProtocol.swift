@@ -70,6 +70,7 @@ struct NearSubchunkPacket {
     let positions: [SIMD3<Float>]
     let normals: [SIMD3<Float>]
     let uvs: [SIMD2<Float>]
+    let colors: [UInt32] // Quantized 0xRRGGBB per vertex (0xFFFFFF = untinted)
     let indices: [UInt32]
 }
 
@@ -203,9 +204,11 @@ enum WireDecoder {
         var positions: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         var uvs: [SIMD2<Float>] = []
+        var colors: [UInt32] = []
         positions.reserveCapacity(vCount)
         normals.reserveCapacity(vCount)
         uvs.reserveCapacity(vCount)
+        colors.reserveCapacity(vCount)
 
         var off = 25
         for _ in 0..<vCount {
@@ -220,6 +223,21 @@ enum WireDecoder {
             positions.append(SIMD3<Float>(px, py, pz))
             normals.append(SIMD3<Float>(nx, ny, nz))
             uvs.append(SIMD2<Float>(u, v))
+            if isV2 {
+                let r = UInt32(payload[off + 32])
+                let g = UInt32(payload[off + 33])
+                let b = UInt32(payload[off + 34])
+                if r >= 242 && g >= 242 && b >= 242 {
+                    colors.append(0xFFFFFF)
+                } else {
+                    let qr = min(255, (r & 0xF0) | (r >> 4))
+                    let qg = min(255, (g & 0xF0) | (g >> 4))
+                    let qb = min(255, (b & 0xF0) | (b >> 4))
+                    colors.append((qr << 16) | (qg << 8) | qb)
+                }
+            } else {
+                colors.append(0xFFFFFF)
+            }
             off += stride
         }
 
@@ -236,6 +254,7 @@ enum WireDecoder {
             positions: positions,
             normals: normals,
             uvs: uvs,
+            colors: colors,
             indices: indices
         )
     }
