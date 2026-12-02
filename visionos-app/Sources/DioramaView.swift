@@ -11,7 +11,6 @@ struct DioramaView: View {
     @State private var dragStartYaw: Float = 0.0
     @State private var pinchStartScale: Float = 0.0068
     @State private var frameSub: EventSubscription?
-    @State private var didOpenControls: Bool = false
     @State private var tabletopSun: DirectionalLight?
 
     var body: some View {
@@ -65,8 +64,8 @@ struct DioramaView: View {
         }
         .onAppear {
             sceneManager.isTabletopOpen = true
-            if !didOpenControls {
-                didOpenControls = true
+            if !sceneManager.isControlPanelOpen {
+                sceneManager.isControlPanelOpen = true
                 openWindow(id: "ControlPanel")
             }
         }
@@ -103,15 +102,19 @@ struct DioramaView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(Color.white)
                     Button {
-                        openWindow(id: "ControlPanel")
+                        if !sceneManager.isControlPanelOpen {
+                            sceneManager.isControlPanelOpen = true
+                            openWindow(id: "ControlPanel")
+                        }
                     } label: {
                         Text("Controls")
                             .font(.caption.bold())
-                            .foregroundStyle(Color.white)
+                            .foregroundStyle(sceneManager.isControlPanelOpen ? Color.secondary : Color.white)
                             .padding(.horizontal, 10)
                             .frame(minHeight: 30)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(sceneManager.isControlPanelOpen)
                     .hoverEffect(.highlight)
                 }
                 .padding(.horizontal, 14)

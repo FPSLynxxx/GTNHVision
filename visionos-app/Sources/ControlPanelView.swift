@@ -68,6 +68,7 @@ struct ControlPanelView: View {
                             sceneManager.isImmersiveOpen = false
                             sceneManager.attachToDiorama()
                             if !sceneManager.isTabletopOpen {
+                                sceneManager.isTabletopOpen = true
                                 openWindow(id: "TabletopVolume")
                             }
                         } else {
@@ -82,6 +83,7 @@ struct ControlPanelView: View {
                                     immersive: true, nearRadius: 8, dhEnabled: true
                                 )
                             } else if !sceneManager.isTabletopOpen {
+                                sceneManager.isTabletopOpen = true
                                 openWindow(id: "TabletopVolume")
                             }
                         }
@@ -287,6 +289,7 @@ struct ControlPanelView: View {
                 Button {
                     sceneManager.resetDioramaView()
                     if !sceneManager.isTabletopOpen && !sceneManager.isImmersiveOpen {
+                        sceneManager.isTabletopOpen = true
                         openWindow(id: "TabletopVolume")
                     }
                 } label: {
@@ -314,5 +317,11 @@ struct ControlPanelView: View {
         .padding(20)
         .frame(width: 300)
         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 26))
+        .onAppear {
+            sceneManager.isControlPanelOpen = true
+        }
+        .onDisappear {
+            sceneManager.isControlPanelOpen = false
+        }
     }
 }
