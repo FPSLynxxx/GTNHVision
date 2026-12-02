@@ -466,17 +466,35 @@ function makeSkyTexture(tod) {
   return tex;
 }
 
-// Shared Materials (1:1 with SceneManager.swift + alphaTest 0.5 cutout)
+// Shared Materials (1:1 with SceneManager.swift + alphaTest 0.5 cutout + real per-vertex RGB tints!)
 const mats = {
-  opaque: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5 }),
-  shaded: new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0.0, alphaTest: 0.5 }),
-  torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, alphaTest: 0.5, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
-  dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, alphaTest: 0.5 }),
-  emissive: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5 }),
-  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.58, depthWrite: false }),
-  xrayDimmed: new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0.0, transparent: true, opacity: 0.12, depthWrite: false }),
-  infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5 }),
+  opaque: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
+  shaded: new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
+  torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, alphaTest: 0.5, vertexColors: true, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
+  dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
+  emissive: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true }),
+  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.58, depthWrite: false, vertexColors: true }),
+  xrayDimmed: new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0.0, transparent: true, opacity: 0.12, depthWrite: false, vertexColors: true }),
+  infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true }),
 };
+
+// Live Player Beacon (0x05 ENTITY_BATCH)
+const playerBeacon = new THREE.Group();
+const pBody = new THREE.Mesh(
+  new THREE.CapsuleGeometry(0.32, 1.1, 8, 16),
+  new THREE.MeshBasicMaterial({ color: 0x00e5ff, transparent: true, opacity: 0.85 })
+);
+pBody.position.y = 0.9;
+playerBeacon.add(pBody);
+const pRing = new THREE.Mesh(
+  new THREE.RingGeometry(0.42, 0.55, 24),
+  new THREE.MeshBasicMaterial({ color: 0x00e5ff, side: THREE.DoubleSide })
+);
+pRing.rotation.x = -Math.PI / 2;
+pRing.position.y = 0.08;
+playerBeacon.add(pRing);
+playerBeacon.visible = false;
+worldRoot.add(playerBeacon);
 
 // ============================================================================
 // 2. State & Material Routing
@@ -708,9 +726,13 @@ function handleBinaryFrame(buf) {
       return;
     }
 
+    const isV2 = payloadLen >= 25 + vCount * 36 + iCount * 4;
+    const stride = isV2 ? 36 : 32;
+
     const pos = new Float32Array(vCount * 3);
     const norm = new Float32Array(vCount * 3);
     const uv = new Float32Array(vCount * 2);
+    const col = new Float32Array(vCount * 3);
     for (let i = 0; i < vCount; i++) {
       pos[i*3] = view.getFloat32(off, true);
       pos[i*3+1] = view.getFloat32(off+4, true);
@@ -720,7 +742,14 @@ function handleBinaryFrame(buf) {
       norm[i*3+2] = view.getFloat32(off+20, true);
       uv[i*2] = view.getFloat32(off+24, true);
       uv[i*2+1] = view.getFloat32(off+28, true);
-      off += 32;
+      if (isV2) {
+        col[i*3] = view.getUint8(off+32) / 255.0;
+        col[i*3+1] = view.getUint8(off+33) / 255.0;
+        col[i*3+2] = view.getUint8(off+34) / 255.0;
+      } else {
+        col[i*3] = 1.0; col[i*3+1] = 1.0; col[i*3+2] = 1.0;
+      }
+      off += stride;
     }
     const indices = new Uint32Array(iCount);
     for (let i = 0; i < iCount; i++) {
@@ -732,6 +761,7 @@ function handleBinaryFrame(buf) {
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
     geo.setIndex(new THREE.BufferAttribute(indices, 1));
 
     const mesh = new THREE.Mesh(geo, materialForLayer(layer));
@@ -749,6 +779,35 @@ function handleBinaryFrame(buf) {
     state.totalTris += tris;
     state.meshes.set(key, { mesh, cx, cy, cz, layer, tris });
     updateStatsUI();
+  } else if (msgType === 0x04) {
+    // MESH_UNLOAD
+    if (payloadLen >= 17) {
+      const dim = view.getInt32(6, true);
+      const cx = view.getInt32(10, true);
+      const cy = view.getInt32(14, true);
+      const cz = view.getInt32(18, true);
+      const prefix = `${dim}:${cx}:${cy}:${cz}:`;
+      for (const [k, item] of Array.from(state.meshes.entries())) {
+        if (k.startsWith(prefix)) {
+          state.totalTris -= item.tris;
+          worldRoot.remove(item.mesh);
+          item.mesh.geometry.dispose();
+          state.meshes.delete(k);
+        }
+      }
+      updateStatsUI();
+    }
+  } else if (msgType === 0x05) {
+    // ENTITY_BATCH (Live Player Beacon)
+    if (payloadLen >= 20) {
+      const px = view.getFloat32(9, true);
+      const py = view.getFloat32(13, true);
+      const pz = view.getFloat32(17, true);
+      const yaw = view.getFloat32(21, true);
+      playerBeacon.position.set(px - state.origin.x, py - state.origin.y, pz - state.origin.z);
+      playerBeacon.rotation.y = (-yaw * Math.PI) / 180;
+      playerBeacon.visible = true;
+    }
   } else if (msgType === 0x06) {
     // TELEMETRY_TICK
     const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));

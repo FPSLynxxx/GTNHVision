@@ -112,6 +112,14 @@ final class BridgeClient: ObservableObject {
             if let packet = WireDecoder.decodeNearSubchunk(payload) {
                 sceneManager.enqueueSubchunk(packet)
             }
+        case .meshUnload:
+            if let packet = WireDecoder.decodeMeshUnload(payload), packet.kind == 0 {
+                sceneManager.unloadSubchunk(dim: packet.dim, cx: packet.x, cy: packet.yOrTier, cz: packet.z)
+            }
+        case .entityBatch:
+            if let packet = WireDecoder.decodePlayerBeacon(payload) {
+                sceneManager.updatePlayerBeacon(x: packet.x, y: packet.y, z: packet.z, yawDeg: packet.yawDeg)
+            }
         case .telemetryTick:
             if let tick = try? JSONDecoder().decode(TelemetryTick.self, from: payload) {
                 if telemetry != tick {

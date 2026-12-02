@@ -25,7 +25,7 @@ struct ImmersiveWorldView: View {
             container.transform = Transform(
                 scale: SIMD3<Float>(repeating: 1.0),
                 rotation: simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0)),
-                translation: SIMD3<Float>(0, -1.6, -4.0)
+                translation: sceneManager.immersiveFlyOffset
             )
             sceneManager.attachToImmersive()
             container.removeFromParent()
@@ -50,6 +50,7 @@ struct ImmersiveWorldView: View {
                 )
             }
         } update: { _ in
+            sceneManager.immersiveContainer.position = sceneManager.immersiveFlyOffset
             applySkyAndSun(force: false)
         }
         .onDisappear {

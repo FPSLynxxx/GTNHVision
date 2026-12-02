@@ -6,6 +6,7 @@ enum WireMsgType: UInt8 {
     case nearSubchunkMesh = 0x02
     case dhLodTileMesh = 0x03
     case meshUnload = 0x04
+    case entityBatch = 0x05
     case telemetryTick = 0x06
     case cameraFocus = 0x07
     case clientPerf = 0x0A
@@ -67,6 +68,22 @@ struct NearSubchunkPacket {
     let indices: [UInt32]
 }
 
+struct PlayerBeaconPacket {
+    let dim: Int32
+    let x: Float
+    let y: Float
+    let z: Float
+    let yawDeg: Float
+}
+
+struct MeshUnloadPacket {
+    let kind: UInt8
+    let dim: Int32
+    let x: Int32
+    let yOrTier: Int32
+    let z: Int32
+}
+
 struct TelemetryTick: Codable, Equatable {
     let world: String
     let mode: String
@@ -125,7 +142,9 @@ enum WireDecoder {
         let vCount = Int(payload.readUInt32LE(at: 17))
         let iCount = Int(payload.readUInt32LE(at: 21))
 
-        let expectedBytes = 25 + vCount * 32 + iCount * 4
+        let isV2 = payload.count >= 25 + vCount * 36 + iCount * 4
+        let stride = isV2 ? 36 : 32
+        let expectedBytes = 25 + vCount * stride + iCount * 4
         guard payload.count >= expectedBytes else { return nil }
 
         var positions: [SIMD3<Float>] = []
@@ -148,7 +167,7 @@ enum WireDecoder {
             positions.append(SIMD3<Float>(px, py, pz))
             normals.append(SIMD3<Float>(nx, ny, nz))
             uvs.append(SIMD2<Float>(u, v))
-            off += 32
+            off += stride
         }
 
         var indices: [UInt32] = []
@@ -165,6 +184,28 @@ enum WireDecoder {
             normals: normals,
             uvs: uvs,
             indices: indices
+        )
+    }
+
+    static func decodeMeshUnload(_ payload: Data) -> MeshUnloadPacket? {
+        guard payload.count >= 17 else { return nil }
+        return MeshUnloadPacket(
+            kind: payload[0],
+            dim: payload.readInt32LE(at: 1),
+            x: payload.readInt32LE(at: 5),
+            yOrTier: payload.readInt32LE(at: 9),
+            z: payload.readInt32LE(at: 13)
+        )
+    }
+
+    static func decodePlayerBeacon(_ payload: Data) -> PlayerBeaconPacket? {
+        guard payload.count >= 20 else { return nil }
+        return PlayerBeaconPacket(
+            dim: payload.readInt32LE(at: 0),
+            x: payload.readFloat32LE(at: 4),
+            y: payload.readFloat32LE(at: 8),
+            z: payload.readFloat32LE(at: 12),
+            yawDeg: payload.readFloat32LE(at: 16)
         )
     }
 

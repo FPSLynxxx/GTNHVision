@@ -103,6 +103,50 @@ struct ControlPanelView: View {
                 .hoverEffect(.highlight)
             }
 
+            // 1:1 ImmersiveSpace Fly & Snap Controls
+            if sceneManager.isImmersiveOpen {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("1:1 Fly Navigation")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Button {
+                            sceneManager.snapImmersiveToPlayer()
+                        } label: {
+                            Text("Snap Player")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 28)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.cyan)
+                        .hoverEffect(.highlight)
+                    }
+                    HStack(spacing: 6) {
+                        Button("◀ L") { sceneManager.moveImmersive(dx: 3, dy: 0, dz: 0) }
+                            .buttonStyle(.bordered).frame(maxWidth: .infinity, minHeight: 34)
+                        Button("▲ Fwd") { sceneManager.moveImmersive(dx: 0, dy: 0, dz: 3) }
+                            .buttonStyle(.bordered).frame(maxWidth: .infinity, minHeight: 34)
+                        Button("▼ Back") { sceneManager.moveImmersive(dx: 0, dy: 0, dz: -3) }
+                            .buttonStyle(.bordered).frame(maxWidth: .infinity, minHeight: 34)
+                        Button("R ▶") { sceneManager.moveImmersive(dx: -3, dy: 0, dz: 0) }
+                            .buttonStyle(.bordered).frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.white)
+                    HStack(spacing: 6) {
+                        Button("⬆ Up +2m") { sceneManager.moveImmersive(dx: 0, dy: -2, dz: 0) }
+                            .buttonStyle(.bordered).frame(maxWidth: .infinity, minHeight: 34)
+                        Button("⬇ Down -2m") { sceneManager.moveImmersive(dx: 0, dy: 2, dz: 0) }
+                            .buttonStyle(.bordered).frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.white)
+                }
+            }
+
             Divider()
 
             // Section 2b: Lighting & Time of Day (Day / Sunset / Night + Tabletop Shadows)

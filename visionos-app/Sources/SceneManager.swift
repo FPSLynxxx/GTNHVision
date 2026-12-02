@@ -16,6 +16,7 @@ final class SceneManager: ObservableObject {
     @Published var isImmersiveOpen: Bool = false
     @Published var showPerfHud: Bool = true
     @Published var tabletopShadowsEnabled: Bool = true
+    @Published var immersiveFlyOffset: SIMD3<Float> = SIMD3<Float>(0, -1.6, -4.0)
     @Published var timeOfDay: TimeOfDay = .day {
         didSet {
             if oldValue != timeOfDay {
@@ -45,6 +46,8 @@ final class SceneManager: ObservableObject {
     private var pendingPackets: [NearSubchunkPacket] = []
     private var drainTimer: Timer?
     private var atlasTexture: TextureResource?
+    private var playerBeaconEntity: ModelEntity?
+    private var lastPlayerWorldPos: SIMD3<Float> = .zero
 
     // Shared materials (reused across all subchunks for 90 fps performance)
     private var opaqueMaterial = PhysicallyBasedMaterial()
@@ -64,6 +67,15 @@ final class SceneManager: ObservableObject {
         dioramaContainer.name = "DioramaContainer"
         immersiveContainer.name = "FullScaleContainer"
         dioramaContainer.addChild(worldRoot)
+
+        // Glowing cyan live player beacon
+        let beaconMesh = MeshResource.generateBox(size: SIMD3<Float>(0.55, 1.75, 0.55), cornerRadius: 0.25)
+        let beaconMat = UnlitMaterial(color: UIColor(red: 0.0, green: 0.90, blue: 1.0, alpha: 0.85))
+        let beacon = ModelEntity(mesh: beaconMesh, materials: [beaconMat])
+        beacon.name = "PlayerBeacon"
+        beacon.isEnabled = false
+        worldRoot.addChild(beacon)
+        playerBeaconEntity = beacon
 
         configureBaseMaterials()
         applyTimeOfDayLighting()
@@ -112,6 +124,39 @@ final class SceneManager: ObservableObject {
     func resetDioramaView() {
         dioramaScale = 0.0068
         yawRadians = 0.0
+    }
+
+    func moveImmersive(dx: Float, dy: Float, dz: Float) {
+        immersiveFlyOffset += SIMD3<Float>(dx, dy, dz)
+    }
+
+    func snapImmersiveToPlayer() {
+        let local = lastPlayerWorldPos - worldOrigin
+        immersiveFlyOffset = SIMD3<Float>(-local.x, -local.y - 1.6, -local.z - 2.5)
+    }
+
+    func updatePlayerBeacon(x: Float, y: Float, z: Float, yawDeg: Float) {
+        lastPlayerWorldPos = SIMD3<Float>(x, y, z)
+        guard let beacon = playerBeaconEntity else { return }
+        beacon.position = SIMD3<Float>(x - worldOrigin.x, y - worldOrigin.y + 0.9, z - worldOrigin.z)
+        beacon.orientation = simd_quatf(angle: -yawDeg * .pi / 180.0, axis: SIMD3<Float>(0, 1, 0))
+        beacon.isEnabled = true
+    }
+
+    func unloadSubchunk(dim: Int32, cx: Int32, cy: Int32, cz: Int32) {
+        var removed = false
+        for layer in RenderLayer.allCases {
+            let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
+            if let existing = entities.removeValue(forKey: key) {
+                existing.removeFromParent()
+                triangleCounts.removeValue(forKey: key)
+                removed = true
+            }
+        }
+        if removed {
+            activeEntitiesCount = entities.count
+            activeTriangles = triangleCounts.values.reduce(0, +)
+        }
     }
 
     func attachToDiorama() {
