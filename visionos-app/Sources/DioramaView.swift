@@ -22,6 +22,18 @@ struct DioramaView: View {
             }
             updateDioramaTransform()
 
+            // Permanent subtle 3D pedestal disc so the tabletop stays visible when moving or before connecting
+            var pedMat = PhysicallyBasedMaterial()
+            pedMat.baseColor = .init(tint: UIColor(red: 0.14, green: 0.17, blue: 0.24, alpha: 1.0))
+            pedMat.roughness = .init(floatLiteral: 0.45)
+            pedMat.blending = .transparent(opacity: .init(scale: 0.42))
+            let pedestal = ModelEntity(
+                mesh: .generateCylinder(height: 0.012, radius: 0.46),
+                materials: [pedMat]
+            )
+            pedestal.position = SIMD3<Float>(0, -0.36, 0)
+            content.add(pedestal)
+
             // Tabletop sun light with crisp miniature shadows
             let sun = DirectionalLight()
             sun.name = "TabletopSun"

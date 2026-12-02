@@ -50,15 +50,14 @@ enum SkyDomeBuilder {
     }
 
     static func makeSkyDomeEntity() -> ModelEntity {
-        let mesh = MeshResource.generateSphere(radius: 450.0)
+        let mesh = MeshResource.generateSphere(radius: 120.0)
         var mat = UnlitMaterial(color: .white)
+        mat.faceCulling = .none
         if let tex = makeSkyTexture(for: .day) {
             mat.color = .init(texture: .init(tex))
         }
         let dome = ModelEntity(mesh: mesh, materials: [mat])
         dome.name = "ProceduralSkyDome"
-        // Invert X scale so sphere normals face inward
-        dome.scale = SIMD3<Float>(-1.0, 1.0, 1.0)
         return dome
     }
 

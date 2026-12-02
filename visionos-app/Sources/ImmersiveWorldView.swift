@@ -68,6 +68,7 @@ struct ImmersiveWorldView: View {
             lastAppliedSky = tod
             if let dome = skyDome, let tex = SkyDomeBuilder.makeSkyTexture(for: tod) {
                 var mat = UnlitMaterial(color: .white)
+                mat.faceCulling = .none
                 mat.color = .init(texture: .init(tex))
                 dome.model?.materials = [mat]
             }

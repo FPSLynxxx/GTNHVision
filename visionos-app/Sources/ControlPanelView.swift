@@ -4,6 +4,7 @@ struct ControlPanelView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var profiler: PerfProfiler
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
@@ -232,8 +233,9 @@ struct ControlPanelView: View {
 
                 Button {
                     sceneManager.resetDioramaView()
+                    openWindow(id: "TabletopVolume")
                 } label: {
-                    Text("Reset Tabletop View")
+                    Text("Reset / Open Tabletop")
                         .font(.subheadline.bold())
                         .foregroundStyle(Color.white)
                         .frame(maxWidth: .infinity, minHeight: 38)
