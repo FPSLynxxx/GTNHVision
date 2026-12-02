@@ -3,7 +3,7 @@ import Combine
 
 @MainActor
 final class BridgeClient: ObservableObject {
-    @Published var hostAddress: String = "192.168.1.100:8765"
+    @Published var hostAddress: String = "192.168.1.99:8765"
     @Published var isConnected: Bool = false
     @Published var statusText: String = "Disconnected"
     @Published var worldName: String = "GTNH Vision"

@@ -188,6 +188,7 @@ pub fn load_gtnh_world(
     world_dir: &Path,
     atlas: &TextureAtlas,
     center_x: i32,
+    center_y: i32,
     center_z: i32,
     radius_chunks: i32,
 ) -> Result<LoadedWorld> {
@@ -240,7 +241,7 @@ pub fn load_gtnh_world(
     Ok(LoadedWorld {
         name: world_name,
         mode: "save".to_string(),
-        origin: [center_x, 64, center_z],
+        origin: [center_x, center_y, center_z],
         subchunks,
     })
 }

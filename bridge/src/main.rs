@@ -30,11 +30,15 @@ struct Args {
     mods: Option<PathBuf>,
 
     /// Center block X coordinate when loading a real world
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     center_x: i32,
 
+    /// Center block Y coordinate when loading a real world
+    #[arg(long, default_value_t = 65, allow_hyphen_values = true)]
+    center_y: i32,
+
     /// Center block Z coordinate when loading a real world
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     center_z: i32,
 
     /// Near-field chunk radius around center (default 4 -> 9x9 chunks)
@@ -65,7 +69,7 @@ async fn main() -> Result<()> {
     let atlas = atlas::TextureAtlas::build(args.mods.as_deref())?;
 
     let loaded = match args.world.as_deref() {
-        Some(path) => world::load_gtnh_world(path, &atlas, args.center_x, args.center_z, args.radius)?,
+        Some(path) => world::load_gtnh_world(path, &atlas, args.center_x, args.center_y, args.center_z, args.radius)?,
         None => world::build_demo_gtnh_base(),
     };
 

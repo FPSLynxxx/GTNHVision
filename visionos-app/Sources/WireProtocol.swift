@@ -203,7 +203,7 @@ private extension Data {
 
     mutating func appendLE(_ value: UInt32) {
         var v = value.littleEndian
-        withUnsafeBytes(of: &v) { append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
     }
 
     mutating func appendLE(_ value: Int32) {
