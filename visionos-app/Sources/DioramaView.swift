@@ -9,10 +9,10 @@ struct DioramaView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
-    @State private var dioramaScale: Float = 0.009 // Fits 7x7 chunks cleanly inside 1.1m volumetric box
-    @State private var yawRadians: Float = 0.45    // Strictly yaw-only: always level with horizon
+    @State private var dioramaScale: Float = 0.0068 // Fits 7x7 chunks (even rotated 45 deg) cleanly inside 1.25m volume
+    @State private var yawRadians: Float = 0.45     // Strictly yaw-only: always level with horizon
     @State private var dragStartYaw: Float = 0.45
-    @State private var pinchStartScale: Float = 0.009
+    @State private var pinchStartScale: Float = 0.0068
     @State private var isImmersiveOpen: Bool = false
     @State private var showPerfHud: Bool = true
     @State private var frameSub: EventSubscription?
@@ -44,7 +44,7 @@ struct DioramaView: View {
             }
             updateDioramaTransform()
         }
-        .gesture(
+        .simultaneousGesture(
             DragGesture()
                 .onChanged { value in
                     // Yaw-only horizontal rotation keeps the base 100% level with the horizon
@@ -54,11 +54,11 @@ struct DioramaView: View {
                     dragStartYaw = yawRadians
                 }
         )
-        .gesture(
+        .simultaneousGesture(
             MagnifyGesture()
                 .onChanged { value in
                     let next = pinchStartScale * Float(value.magnification)
-                    dioramaScale = min(max(next, 0.004), 0.12)
+                    dioramaScale = min(max(next, 0.003), 0.10)
                 }
                 .onEnded { _ in
                     pinchStartScale = dioramaScale
@@ -281,8 +281,8 @@ struct DioramaView: View {
                 }
 
                 Button {
-                    dioramaScale = 0.009
-                    pinchStartScale = 0.009
+                    dioramaScale = 0.0068
+                    pinchStartScale = 0.0068
                     yawRadians = 0.45
                     dragStartYaw = 0.45
                 } label: {

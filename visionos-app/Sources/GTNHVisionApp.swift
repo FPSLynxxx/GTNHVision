@@ -13,7 +13,8 @@ struct GTNHVisionApp: App {
                 .environmentObject(bridge.profiler)
         }
         .windowStyle(.volumetric)
-        .defaultSize(width: 1.1, height: 0.85, depth: 1.1, in: .meters)
+        .defaultSize(width: 1.25, height: 0.95, depth: 1.25, in: .meters)
+        .volumeBaseplateVisibility(.visible)
 
         ImmersiveSpace(id: "FullScaleSpace") {
             ImmersiveWorldView()

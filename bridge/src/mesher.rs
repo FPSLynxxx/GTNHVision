@@ -1,26 +1,67 @@
 use crate::atlas::{TextureAtlas, TileId};
 use crate::protocol::{RenderLayer, SubchunkMesh, Vertex32};
 
+/// Geometry primitive for each voxel cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockShape {
+    Cube,
+    /// Thin conduit/pipe with optional ForgeDirection bitmask (bit 0=-Y, 1=+Y, 2=-Z, 3=+Z, 4=-X, 5=+X).
+    /// When mask == 0, connects automatically to adjacent conduits/machines on the same layer.
+    Conduit(u8),
+    Torch,
+    SlabBottom,
+    SlabTop,
+    Stair,
+    Fence,
+    /// X-crossed thin geometry (cropsnh cropSticksTE, tallgrass, flowers, saplings)
+    Cross,
+    /// Slightly inset 14/16 block (chests, barrels, hoppers, drawers)
+    InsetBox,
+    /// Thin floor plate (snow layers, carpets, pressure plates, glow lichen)
+    ThinPlate,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockCell {
     pub tile_top: u16,
     pub tile_side: u16,
     pub tile_bottom: u16,
+    pub tile_front: Option<(u8, u16)>, // Optional ForgeDirection (2=-Z, 3=+Z, 4=-X, 5=+X) front-face tile
     pub layer: RenderLayer,
-    /// Thin conduit/pipe style (renders core + connection arms instead of full 1x1x1 cube)
-    pub is_conduit: bool,
+    pub shape: BlockShape,
 }
 
 impl BlockCell {
-    pub const AIR: Option<BlockCell> = None;
-
     pub fn cube(tile: u16, layer: RenderLayer) -> Self {
         Self {
             tile_top: tile,
             tile_side: tile,
             tile_bottom: tile,
+            tile_front: None,
             layer,
-            is_conduit: false,
+            shape: BlockShape::Cube,
+        }
+    }
+
+    pub fn shaped(tile: u16, layer: RenderLayer, shape: BlockShape) -> Self {
+        Self {
+            tile_top: tile,
+            tile_side: tile,
+            tile_bottom: tile,
+            tile_front: None,
+            layer,
+            shape,
+        }
+    }
+
+    pub fn machine(hull_tile: u16, front_dir: u8, front_tile: u16) -> Self {
+        Self {
+            tile_top: hull_tile,
+            tile_side: hull_tile,
+            tile_bottom: hull_tile,
+            tile_front: Some((front_dir, front_tile)),
+            layer: RenderLayer::EuPower,
+            shape: BlockShape::Cube,
         }
     }
 
@@ -29,24 +70,30 @@ impl BlockCell {
             tile_top: TileId::GrassTop as u16,
             tile_side: TileId::GrassSide as u16,
             tile_bottom: TileId::Dirt as u16,
+            tile_front: None,
             layer: RenderLayer::Opaque,
-            is_conduit: false,
+            shape: BlockShape::Cube,
         }
     }
 
     pub fn conduit(tile: u16, layer: RenderLayer) -> Self {
+        Self::conduit_masked(tile, layer, 0)
+    }
+
+    pub fn conduit_masked(tile: u16, layer: RenderLayer, mask: u8) -> Self {
         Self {
             tile_top: tile,
             tile_side: tile,
             tile_bottom: tile,
+            tile_front: None,
             layer,
-            is_conduit: true,
+            shape: BlockShape::Conduit(mask),
         }
     }
 
     #[inline]
     pub fn is_opaque_occluder(&self) -> bool {
-        !self.is_conduit
+        self.shape == BlockShape::Cube
             && matches!(
                 self.layer,
                 RenderLayer::Opaque | RenderLayer::EuPower | RenderLayer::Ae2Network
@@ -93,7 +140,7 @@ impl SubchunkGrid {
     }
 }
 
-/// Compiles a 16x16x16 subchunk into per-layer face-culled meshes (with procedural conduit arms).
+/// Compiles a 16x16x16 subchunk into per-layer face-culled meshes + non-cube TileEntity primitives.
 pub fn mesh_subchunk(grid: &SubchunkGrid, atlas: &TextureAtlas) -> Vec<SubchunkMesh> {
     let mut layer_verts: [Vec<Vertex32>; 6] = Default::default();
     let mut layer_idxs: [Vec<u32>; 6] = Default::default();
@@ -107,101 +154,53 @@ pub fn mesh_subchunk(grid: &SubchunkGrid, atlas: &TextureAtlas) -> Vec<SubchunkM
                 let li = cell.layer as usize;
                 let verts = &mut layer_verts[li];
                 let idxs = &mut layer_idxs[li];
-
-                if cell.is_conduit {
-                    emit_conduit(grid, x, y, z, cell, atlas, verts, idxs);
-                    continue;
-                }
-
                 let fx = x as f32;
                 let fy = y as f32;
                 let fz = z as f32;
 
-                // 6 cardinal faces: (+Y, -Y, +X, -X, +Z, -Z)
-                let neighbors: [([i32; 3], [f32; 3], u16, [[f32; 3]; 4]); 6] = [
-                    // +Y (Top)
-                    (
-                        [0, 1, 0],
-                        [0.0, 1.0, 0.0],
-                        cell.tile_top,
-                        [
-                            [fx, fy + 1.0, fz + 1.0],
-                            [fx + 1.0, fy + 1.0, fz + 1.0],
-                            [fx + 1.0, fy + 1.0, fz],
-                            [fx, fy + 1.0, fz],
-                        ],
-                    ),
-                    // -Y (Bottom)
-                    (
-                        [0, -1, 0],
-                        [0.0, -1.0, 0.0],
-                        cell.tile_bottom,
-                        [
-                            [fx, fy, fz],
-                            [fx + 1.0, fy, fz],
-                            [fx + 1.0, fy, fz + 1.0],
-                            [fx, fy, fz + 1.0],
-                        ],
-                    ),
-                    // +X (East)
-                    (
-                        [1, 0, 0],
-                        [1.0, 0.0, 0.0],
-                        cell.tile_side,
-                        [
-                            [fx + 1.0, fy, fz + 1.0],
-                            [fx + 1.0, fy, fz],
-                            [fx + 1.0, fy + 1.0, fz],
-                            [fx + 1.0, fy + 1.0, fz + 1.0],
-                        ],
-                    ),
-                    // -X (West)
-                    (
-                        [-1, 0, 0],
-                        [-1.0, 0.0, 0.0],
-                        cell.tile_side,
-                        [
-                            [fx, fy, fz],
-                            [fx, fy, fz + 1.0],
-                            [fx, fy + 1.0, fz + 1.0],
-                            [fx, fy + 1.0, fz],
-                        ],
-                    ),
-                    // +Z (South)
-                    (
-                        [0, 0, 1],
-                        [0.0, 0.0, 1.0],
-                        cell.tile_side,
-                        [
-                            [fx, fy, fz + 1.0],
-                            [fx + 1.0, fy, fz + 1.0],
-                            [fx + 1.0, fy + 1.0, fz + 1.0],
-                            [fx, fy + 1.0, fz + 1.0],
-                        ],
-                    ),
-                    // -Z (North)
-                    (
-                        [0, 0, -1],
-                        [0.0, 0.0, -1.0],
-                        cell.tile_side,
-                        [
-                            [fx + 1.0, fy, fz],
-                            [fx, fy, fz],
-                            [fx, fy + 1.0, fz],
-                            [fx + 1.0, fy + 1.0, fz],
-                        ],
-                    ),
-                ];
-
-                for (off, normal, tile, corners) in neighbors {
-                    let nb = grid.get(x + off[0], y + off[1], z + off[2]);
-                    let occluded = match nb {
-                        Some(n) if cell.layer == RenderLayer::Translucent => n.layer == RenderLayer::Translucent || n.is_opaque_occluder(),
-                        Some(n) => n.is_opaque_occluder(),
-                        None => false,
-                    };
-                    if !occluded {
-                        push_quad(verts, idxs, corners, normal, atlas.tile_uv(tile));
+                match cell.shape {
+                    BlockShape::Conduit(mask) => {
+                        emit_conduit(grid, x, y, z, cell, mask, atlas, verts, idxs);
+                    }
+                    BlockShape::Torch => {
+                        let uv = atlas.tile_uv(cell.tile_side);
+                        push_box(verts, idxs, [fx + 0.43, fy, fz + 0.43], [fx + 0.57, fy + 0.62, fz + 0.57], uv);
+                    }
+                    BlockShape::SlabBottom => {
+                        let uv = atlas.tile_uv(cell.tile_top);
+                        push_box(verts, idxs, [fx, fy, fz], [fx + 1.0, fy + 0.5, fz + 1.0], uv);
+                    }
+                    BlockShape::SlabTop => {
+                        let uv = atlas.tile_uv(cell.tile_top);
+                        push_box(verts, idxs, [fx, fy + 0.5, fz], [fx + 1.0, fy + 1.0, fz + 1.0], uv);
+                    }
+                    BlockShape::Stair => {
+                        let uv = atlas.tile_uv(cell.tile_side);
+                        push_box(verts, idxs, [fx, fy, fz], [fx + 1.0, fy + 0.5, fz + 1.0], uv);
+                        push_box(verts, idxs, [fx, fy + 0.5, fz], [fx + 1.0, fy + 1.0, fz + 0.5], uv);
+                    }
+                    BlockShape::Fence => {
+                        emit_fence(grid, x, y, z, cell, atlas, verts, idxs);
+                    }
+                    BlockShape::Cross => {
+                        emit_cross(fx, fy, fz, atlas.tile_uv(cell.tile_side), verts, idxs);
+                    }
+                    BlockShape::InsetBox => {
+                        let uv = atlas.tile_uv(cell.tile_side);
+                        push_box(
+                            verts,
+                            idxs,
+                            [fx + 0.0625, fy, fz + 0.0625],
+                            [fx + 0.9375, fy + 0.875, fz + 0.9375],
+                            uv,
+                        );
+                    }
+                    BlockShape::ThinPlate => {
+                        let uv = atlas.tile_uv(cell.tile_top);
+                        push_box(verts, idxs, [fx, fy, fz], [fx + 1.0, fy + 0.08, fz + 1.0], uv);
+                    }
+                    BlockShape::Cube => {
+                        emit_cube(grid, x, y, z, cell, atlas, verts, idxs);
                     }
                 }
             }
@@ -226,12 +225,127 @@ pub fn mesh_subchunk(grid: &SubchunkGrid, atlas: &TextureAtlas) -> Vec<SubchunkM
     out
 }
 
+fn emit_cube(
+    grid: &SubchunkGrid,
+    x: i32,
+    y: i32,
+    z: i32,
+    cell: BlockCell,
+    atlas: &TextureAtlas,
+    verts: &mut Vec<Vertex32>,
+    idxs: &mut Vec<u32>,
+) {
+    let fx = x as f32;
+    let fy = y as f32;
+    let fz = z as f32;
+
+    let face_tile = |dir: u8, default_tile: u16| -> u16 {
+        if let Some((fdir, ftile)) = cell.tile_front {
+            if fdir == dir {
+                return ftile;
+            }
+        }
+        default_tile
+    };
+
+    // ForgeDirection: 0=-Y, 1=+Y, 2=-Z, 3=+Z, 4=-X, 5=+X
+    let neighbors: [(u8, [i32; 3], [f32; 3], u16, [[f32; 3]; 4]); 6] = [
+        (
+            1,
+            [0, 1, 0],
+            [0.0, 1.0, 0.0],
+            face_tile(1, cell.tile_top),
+            [
+                [fx, fy + 1.0, fz + 1.0],
+                [fx + 1.0, fy + 1.0, fz + 1.0],
+                [fx + 1.0, fy + 1.0, fz],
+                [fx, fy + 1.0, fz],
+            ],
+        ),
+        (
+            0,
+            [0, -1, 0],
+            [0.0, -1.0, 0.0],
+            face_tile(0, cell.tile_bottom),
+            [
+                [fx, fy, fz],
+                [fx + 1.0, fy, fz],
+                [fx + 1.0, fy, fz + 1.0],
+                [fx, fy, fz + 1.0],
+            ],
+        ),
+        (
+            5,
+            [1, 0, 0],
+            [1.0, 0.0, 0.0],
+            face_tile(5, cell.tile_side),
+            [
+                [fx + 1.0, fy, fz + 1.0],
+                [fx + 1.0, fy, fz],
+                [fx + 1.0, fy + 1.0, fz],
+                [fx + 1.0, fy + 1.0, fz + 1.0],
+            ],
+        ),
+        (
+            4,
+            [-1, 0, 0],
+            [-1.0, 0.0, 0.0],
+            face_tile(4, cell.tile_side),
+            [
+                [fx, fy, fz],
+                [fx, fy, fz + 1.0],
+                [fx, fy + 1.0, fz + 1.0],
+                [fx, fy + 1.0, fz],
+            ],
+        ),
+        (
+            3,
+            [0, 0, 1],
+            [0.0, 0.0, 1.0],
+            face_tile(3, cell.tile_side),
+            [
+                [fx, fy, fz + 1.0],
+                [fx + 1.0, fy, fz + 1.0],
+                [fx + 1.0, fy + 1.0, fz + 1.0],
+                [fx, fy + 1.0, fz + 1.0],
+            ],
+        ),
+        (
+            2,
+            [0, 0, -1],
+            [0.0, 0.0, -1.0],
+            face_tile(2, cell.tile_side),
+            [
+                [fx + 1.0, fy, fz],
+                [fx, fy, fz],
+                [fx, fy + 1.0, fz],
+                [fx + 1.0, fy + 1.0, fz],
+            ],
+        ),
+    ];
+
+    for (_dir, off, normal, tile, corners) in neighbors {
+        let nb = grid.get(x + off[0], y + off[1], z + off[2]);
+        let occluded = match nb {
+            Some(n) if cell.layer == RenderLayer::Translucent => {
+                n.layer == RenderLayer::Translucent || n.is_opaque_occluder()
+            }
+            Some(n) => n.is_opaque_occluder(),
+            None => false,
+        };
+        if !occluded {
+            push_quad(verts, idxs, corners, normal, atlas.tile_uv(tile));
+        }
+    }
+}
+
 fn emit_conduit(
     grid: &SubchunkGrid,
     x: i32,
     y: i32,
     z: i32,
     cell: BlockCell,
+    mask: u8,
     atlas: &TextureAtlas,
     verts: &mut Vec<Vertex32>,
     idxs: &mut Vec<u32>,
@@ -245,32 +359,83 @@ fn emit_conduit(
     // Center hub
     push_box(verts, idxs, [cx - r, cy - r, cz - r], [cx + r, cy + r, cz + r], uv);
 
-    // Connect to neighboring conduits or machines on the same infrastructure layer
-    let connects = |nx: i32, ny: i32, nz: i32| -> bool {
-        match grid.get(nx, ny, nz) {
-            Some(n) => n.layer == cell.layer || (n.is_conduit && n.layer == cell.layer),
-            None => false,
+    // If GregTech `mConnections` bitmask is provided (>0), use exact ForgeDirection bits:
+    // bit 0 = -Y, bit 1 = +Y, bit 2 = -Z, bit 3 = +Z, bit 4 = -X, bit 5 = +X
+    let has_mask = mask != 0;
+    let connects = |bit: u8, nx: i32, ny: i32, nz: i32| -> bool {
+        if has_mask {
+            (mask & (1 << bit)) != 0
+        } else {
+            matches!(grid.get(nx, ny, nz), Some(n) if n.layer == cell.layer)
         }
     };
 
-    if connects(x + 1, y, z) {
+    if connects(5, x + 1, y, z) {
         push_box(verts, idxs, [cx + r, cy - r, cz - r], [x as f32 + 1.0, cy + r, cz + r], uv);
     }
-    if connects(x - 1, y, z) {
+    if connects(4, x - 1, y, z) {
         push_box(verts, idxs, [x as f32, cy - r, cz - r], [cx - r, cy + r, cz + r], uv);
     }
-    if connects(x, y + 1, z) {
+    if connects(1, x, y + 1, z) {
         push_box(verts, idxs, [cx - r, cy + r, cz - r], [cx + r, y as f32 + 1.0, cz + r], uv);
     }
-    if connects(x, y - 1, z) {
+    if connects(0, x, y - 1, z) {
         push_box(verts, idxs, [cx - r, y as f32, cz - r], [cx + r, cy - r, cz + r], uv);
     }
-    if connects(x, y, z + 1) {
+    if connects(3, x, y, z + 1) {
         push_box(verts, idxs, [cx - r, cy - r, cz + r], [cx + r, cy + r, z as f32 + 1.0], uv);
     }
-    if connects(x, y, z - 1) {
+    if connects(2, x, y, z - 1) {
         push_box(verts, idxs, [cx - r, cy - r, z as f32], [cx + r, cy + r, cz - r], uv);
     }
+}
+
+fn emit_fence(
+    grid: &SubchunkGrid,
+    x: i32,
+    y: i32,
+    z: i32,
+    cell: BlockCell,
+    atlas: &TextureAtlas,
+    verts: &mut Vec<Vertex32>,
+    idxs: &mut Vec<u32>,
+) {
+    let uv = atlas.tile_uv(cell.tile_side);
+    let fx = x as f32;
+    let fy = y as f32;
+    let fz = z as f32;
+    // Center post
+    push_box(verts, idxs, [fx + 0.375, fy, fz + 0.375], [fx + 0.625, fy + 1.0, fz + 0.625], uv);
+    let connects = |nx: i32, ny: i32, nz: i32| -> bool {
+        matches!(grid.get(nx, ny, nz), Some(n) if n.shape == BlockShape::Fence || n.is_opaque_occluder())
+    };
+    if connects(x + 1, y, z) {
+        push_box(verts, idxs, [fx + 0.625, fy + 0.35, fz + 0.44], [fx + 1.0, fy + 0.85, fz + 0.56], uv);
+    }
+    if connects(x - 1, y, z) {
+        push_box(verts, idxs, [fx, fy + 0.35, fz + 0.44], [fx + 0.375, fy + 0.85, fz + 0.56], uv);
+    }
+    if connects(x, y, z + 1) {
+        push_box(verts, idxs, [fx + 0.44, fy + 0.35, fz + 0.625], [fx + 0.56, fy + 0.85, fz + 1.0], uv);
+    }
+    if connects(x, y, z - 1) {
+        push_box(verts, idxs, [fx + 0.44, fy + 0.35, fz], [fx + 0.56, fy + 0.85, fz + 0.375], uv);
+    }
+}
+
+fn emit_cross(
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    uv: (f32, f32, f32, f32),
+    verts: &mut Vec<Vertex32>,
+    idxs: &mut Vec<u32>,
+) {
+    // Slim X-crossed sticks for crop sticks, tallgrass, flowers
+    push_box(verts, idxs, [fx + 0.22, fy, fz + 0.22], [fx + 0.30, fy + 0.78, fz + 0.30], uv);
+    push_box(verts, idxs, [fx + 0.70, fy, fz + 0.22], [fx + 0.78, fy + 0.78, fz + 0.30], uv);
+    push_box(verts, idxs, [fx + 0.22, fy, fz + 0.70], [fx + 0.30, fy + 0.78, fz + 0.78], uv);
+    push_box(verts, idxs, [fx + 0.70, fy, fz + 0.70], [fx + 0.78, fy + 0.78, fz + 0.78], uv);
 }
 
 fn push_box(
@@ -282,17 +447,11 @@ fn push_box(
 ) {
     let [x0, y0, z0] = min;
     let [x1, y1, z1] = max;
-    // +Y
     push_quad(verts, idxs, [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], [0.0, 1.0, 0.0], uv);
-    // -Y
     push_quad(verts, idxs, [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0], uv);
-    // +X
     push_quad(verts, idxs, [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], [1.0, 0.0, 0.0], uv);
-    // -X
     push_quad(verts, idxs, [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], [-1.0, 0.0, 0.0], uv);
-    // +Z
     push_quad(verts, idxs, [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0], uv);
-    // -Z
     push_quad(verts, idxs, [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], [0.0, 0.0, -1.0], uv);
 }
 
