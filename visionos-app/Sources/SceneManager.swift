@@ -26,8 +26,6 @@ final class SceneManager: ObservableObject {
     }
     @Published var alertBeacons: [AlertBeacon] = []
     @Published var inspectedBlock: InspectResult? = nil
-    @Published var isLiveGuiOpen: Bool = false
-    @Published var liveGuiImage: UIImage? = nil
     @Published var tabletopShadowsEnabled: Bool = true
     @Published var immersiveFlyOffset: SIMD3<Float> = SIMD3<Float>(0, -1.6, -4.0)
     @Published var immersiveYawRadians: Float = 0.0
@@ -205,20 +203,6 @@ final class SceneManager: ObservableObject {
             sel.isEnabled = true
         } else {
             sel.isEnabled = false
-        }
-    }
-
-    func updateLiveGuiFrame(_ packet: GuiFramePacket) {
-        if !packet.isOpen {
-            isLiveGuiOpen = false
-            liveGuiImage = nil
-            return
-        }
-        if let img = UIImage(data: packet.jpegData) {
-            liveGuiImage = img
-            if !isLiveGuiOpen {
-                isLiveGuiOpen = true
-            }
         }
     }
 
