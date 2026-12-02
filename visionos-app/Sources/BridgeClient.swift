@@ -10,6 +10,13 @@ final class BridgeClient: ObservableObject {
     @Published var telemetry: TelemetryTick?
 
     let sceneManager = SceneManager()
+    let profiler = PerfProfiler()
+
+    init() {
+        profiler.configure { [weak self] snap in
+            self?.sendClientPerf(snap)
+        }
+    }
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
@@ -58,6 +65,12 @@ final class BridgeClient: ObservableObject {
             nearRadius: nearRadius,
             dhEnabled: dhEnabled
         )
+        wsTask.send(.data(frame)) { _ in }
+    }
+
+    func sendClientPerf(_ snapshot: ClientPerfSnapshot) {
+        guard let wsTask, isConnected,
+              let frame = WireDecoder.encodeClientPerf(snapshot) else { return }
         wsTask.send(.data(frame)) { _ in }
     }
 

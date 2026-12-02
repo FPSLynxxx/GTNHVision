@@ -10,6 +10,7 @@ struct GTNHVisionApp: App {
             DioramaView()
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
+                .environmentObject(bridge.profiler)
         }
         .windowStyle(.volumetric)
         .defaultSize(width: 1.1, height: 0.85, depth: 1.1, in: .meters)
@@ -18,6 +19,7 @@ struct GTNHVisionApp: App {
             ImmersiveWorldView()
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
+                .environmentObject(bridge.profiler)
         }
         .immersionStyle(selection: $immersionStyle, in: .progressive(0.0...1.0, initialAmount: 1.0))
     }

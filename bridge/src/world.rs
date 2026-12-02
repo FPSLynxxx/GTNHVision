@@ -211,6 +211,8 @@ pub fn load_gtnh_world(
 
     let mut subchunks = Vec::new();
     let mut region_cache: HashMap<(i32, i32), Option<Vec<u8>>> = HashMap::new();
+    let mut te_id_counts: HashMap<String, usize> = HashMap::new();
+    let mut block_name_counts: HashMap<String, usize> = HashMap::new();
 
     for cz in (center_cz - radius_chunks)..=(center_cz + radius_chunks) {
         for cx in (center_cx - radius_chunks)..=(center_cx + radius_chunks) {
@@ -223,10 +225,31 @@ pub fn load_gtnh_world(
             let Some(bytes) = region_bytes.as_ref() else {
                 continue;
             };
-            if let Ok(mut chunk_grids) = decode_mca_chunk(bytes, cx, cz, &id_to_name, atlas) {
+            if let Ok(mut chunk_grids) = decode_mca_chunk(
+                bytes,
+                cx,
+                cz,
+                &id_to_name,
+                atlas,
+                &mut te_id_counts,
+                &mut block_name_counts,
+            ) {
                 subchunks.append(&mut chunk_grids);
             }
         }
+    }
+
+    let mut top_blocks: Vec<_> = block_name_counts.into_iter().collect();
+    top_blocks.sort_by(|a, b| b.1.cmp(&a.1));
+    info!("Top 20 block registry names in base:");
+    for (name, cnt) in top_blocks.into_iter().take(20) {
+        info!("  {:>7}  {}", cnt, name);
+    }
+    let mut top_tes: Vec<_> = te_id_counts.into_iter().collect();
+    top_tes.sort_by(|a, b| b.1.cmp(&a.1));
+    info!("Top 20 TileEntity IDs in base:");
+    for (name, cnt) in top_tes.into_iter().take(20) {
+        info!("  {:>7}  {}", cnt, name);
     }
 
     info!(
@@ -246,7 +269,12 @@ pub fn load_gtnh_world(
     })
 }
 
-fn classify_block(block_id: u32, id_to_name: &HashMap<u32, String>, atlas: &TextureAtlas) -> Option<BlockCell> {
+fn classify_block(
+    block_id: u32,
+    id_to_name: &HashMap<u32, String>,
+    atlas: &TextureAtlas,
+    te_info: Option<&(String, Option<i32>)>,
+) -> Option<BlockCell> {
     if block_id == 0 {
         return None;
     }
@@ -258,6 +286,7 @@ fn classify_block(block_id: u32, id_to_name: &HashMap<u32, String>, atlas: &Text
             2 => "minecraft:grass",
             3 => "minecraft:dirt",
             8 | 9 => "minecraft:water",
+            10 | 11 => "minecraft:lava",
             17 => "minecraft:log",
             18 => "minecraft:leaves",
             20 | 95 | 102 => "minecraft:glass",
@@ -272,23 +301,84 @@ fn classify_block(block_id: u32, id_to_name: &HashMap<u32, String>, atlas: &Text
     }
 
     let lower = reg_name.to_ascii_lowercase();
+    let (modid, block_part) = lower.split_once(':').unwrap_or(("minecraft", lower.as_str()));
     let (tile, _matched) = atlas.resolve_registry_name(reg_name);
 
-    if lower.contains("water") || lower.contains("glass") || lower.contains("ice") || lower.contains("portal") {
-        Some(BlockCell::cube(tile, RenderLayer::Translucent))
-    } else if lower.contains("appliedenergistics") && lower.contains("cable") {
-        Some(BlockCell::conduit(tile, RenderLayer::Ae2Network))
-    } else if lower.contains("appliedenergistics") {
-        Some(BlockCell::cube(tile, RenderLayer::Ae2Network))
-    } else if lower.contains("pipe") || lower.contains("conduit") {
-        Some(BlockCell::conduit(tile, RenderLayer::GtPipe))
-    } else if lower.contains("wire") || lower.contains("cable") {
-        Some(BlockCell::conduit(tile, RenderLayer::EuPower))
-    } else if lower.contains("gt.blockmachines") || lower.contains("coil") {
-        Some(BlockCell::cube(tile, RenderLayer::EuPower))
-    } else {
-        Some(BlockCell::cube(tile, RenderLayer::Opaque))
+    // 1. Exact TileEntity-based classification for GregTech, AE2, and EnderIO
+    if let Some((te_id, mid_opt)) = te_info {
+        let te_lower = te_id.to_ascii_lowercase();
+
+        // GregTech Pipes / Wires / Cables / Frame Boxes all share `gregtech:gt.blockmachines`
+        if te_id == "BaseMetaPipeEntity" {
+            let mid = mid_opt.unwrap_or(0);
+            // GT5U / GTNH Frame Boxes (structural, not pipes/cables)
+            if (4096..=5095).contains(&mid) {
+                return Some(BlockCell::cube(TileId::EbfCasing as u16, RenderLayer::Opaque));
+            }
+            // GT5U / GTNH EU Wires & Cables (standard wires/cables + superconductors)
+            let is_eu_cable = (1200..=2999).contains(&mid)
+                || (11400..=11999).contains(&mid)
+                || (15300..=15499).contains(&mid);
+            if is_eu_cable {
+                return Some(BlockCell::conduit(TileId::EuCable as u16, RenderLayer::EuPower));
+            }
+            // All other BaseMetaPipeEntity mIDs (5100..=6999 fluid/item pipes, 30700..=30999 GT++ pipes, etc.)
+            return Some(BlockCell::conduit(TileId::GtSteelPipe as u16, RenderLayer::GtPipe));
+        }
+
+        // GregTech Machines, Generators, Transformers, Battery Buffers, Multiblock Controllers & Hatches
+        if te_id == "BaseMetaTileEntity" {
+            return Some(BlockCell::cube(TileId::MachineHull as u16, RenderLayer::EuPower));
+        }
+
+        // EnderIO Conduit Bundles
+        if te_lower.contains("conduitbundle") {
+            return Some(BlockCell::conduit(TileId::GtSteelPipe as u16, RenderLayer::GtPipe));
+        }
+
+        // AE2 Cable Buses
+        if te_lower.contains("tilecablebus") || te_lower.contains("cablebus") {
+            return Some(BlockCell::conduit(TileId::Ae2DenseCable as u16, RenderLayer::Ae2Network));
+        }
     }
+
+    // 2. Strict modid-based classification (no false positives from unrelated mods)
+    if matches!(
+        modid,
+        "appliedenergistics2" | "ae2fc" | "ae2stuff" | "extracells" | "thaumicenergistics"
+    ) {
+        if block_part.contains("cable") {
+            return Some(BlockCell::conduit(TileId::Ae2DenseCable as u16, RenderLayer::Ae2Network));
+        }
+        let ae_tile = if block_part.contains("controller") {
+            TileId::Ae2Controller as u16
+        } else {
+            tile
+        };
+        return Some(BlockCell::cube(ae_tile, RenderLayer::Ae2Network));
+    }
+
+    // GregTech Coils (EBF/Multi-smelter power infrastructure)
+    if modid == "gregtech" && block_part.contains("blockcasings5") {
+        return Some(BlockCell::cube(TileId::KanthalCoil as u16, RenderLayer::EuPower));
+    }
+
+    // BuildCraft / ExtraUtilities pipes
+    if (modid == "buildcraft|transport" || modid == "extrautilities") && block_part.contains("pipe") {
+        return Some(BlockCell::conduit(TileId::GtSteelPipe as u16, RenderLayer::GtPipe));
+    }
+
+    // Translucent liquids & glass
+    if lower.contains("water")
+        || lower.contains("glass")
+        || lower.contains("ice")
+        || lower.contains("portal")
+    {
+        return Some(BlockCell::cube(tile, RenderLayer::Translucent));
+    }
+
+    // Everything else is normal opaque world/building geometry
+    Some(BlockCell::cube(tile, RenderLayer::Opaque))
 }
 
 fn decode_mca_chunk(
@@ -297,6 +387,8 @@ fn decode_mca_chunk(
     cz: i32,
     id_to_name: &HashMap<u32, String>,
     atlas: &TextureAtlas,
+    te_id_counts: &mut HashMap<String, usize>,
+    block_name_counts: &mut HashMap<String, usize>,
 ) -> Result<Vec<SubchunkGrid>> {
     if mca_bytes.len() < 8192 {
         return Ok(Vec::new());
@@ -339,6 +431,36 @@ fn decode_mca_chunk(
     let Some(NbtVal::Compound(level)) = root.get("Level") else {
         return Ok(Vec::new());
     };
+
+    // Index TileEntities by (x, y, z) -> (te_id, optional GregTech mID)
+    let mut te_by_pos: HashMap<(i32, i32, i32), (String, Option<i32>)> = HashMap::new();
+    if let Some(NbtVal::List(tes)) = level.get("TileEntities") {
+        for te in tes {
+            if let NbtVal::Compound(c) = te {
+                if let (
+                    Some(NbtVal::String(id)),
+                    Some(NbtVal::Int(x)),
+                    Some(NbtVal::Int(y)),
+                    Some(NbtVal::Int(z)),
+                ) = (c.get("id"), c.get("x"), c.get("y"), c.get("z"))
+                {
+                    let mid = match c.get("mID") {
+                        Some(NbtVal::Short(s)) => Some(*s as i32),
+                        Some(NbtVal::Int(i)) => Some(*i),
+                        _ => None,
+                    };
+                    let key = if let Some(m) = mid {
+                        format!("{id}(mID={m})")
+                    } else {
+                        id.clone()
+                    };
+                    *te_id_counts.entry(key).or_insert(0) += 1;
+                    te_by_pos.insert((*x, *y, *z), (id.clone(), mid));
+                }
+            }
+        }
+    }
+
     let Some(NbtVal::List(sections)) = level.get("Sections") else {
         return Ok(Vec::new());
     };
@@ -391,10 +513,20 @@ fn decode_mca_chunk(
                 0
             };
 
-            if let Some(cell) = classify_block(block_id, id_to_name, atlas) {
-                let x = idx & 15;
-                let z = (idx >> 4) & 15;
-                let y = (idx >> 8) & 15;
+            if block_id != 0 {
+                if let Some(name) = id_to_name.get(&block_id) {
+                    *block_name_counts.entry(name.clone()).or_insert(0) += 1;
+                }
+            }
+            let x = idx & 15;
+            let z = (idx >> 4) & 15;
+            let y = (idx >> 8) & 15;
+            let wx = cx * 16 + x as i32;
+            let wy = cy * 16 + y as i32;
+            let wz = cz * 16 + z as i32;
+            let te_info = te_by_pos.get(&(wx, wy, wz));
+
+            if let Some(cell) = classify_block(block_id, id_to_name, atlas, te_info) {
                 grid.set(x, y, z, Some(cell));
                 non_empty = true;
             }

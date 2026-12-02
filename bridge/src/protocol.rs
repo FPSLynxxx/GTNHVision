@@ -8,6 +8,7 @@ pub const MSG_DH_LOD_TILE_MESH: u8 = 0x03;
 pub const MSG_MESH_UNLOAD: u8 = 0x04;
 pub const MSG_TELEMETRY_TICK: u8 = 0x06;
 pub const MSG_CAMERA_FOCUS: u8 = 0x07;
+pub const MSG_CLIENT_PERF: u8 = 0x0A;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,6 +138,36 @@ pub fn encode_near_subchunk_mesh(mesh: &SubchunkMesh) -> Vec<u8> {
 pub fn encode_telemetry(tick: &TelemetryTick) -> Vec<u8> {
     let json = serde_json::to_vec(tick).unwrap_or_default();
     wrap_frame(MSG_TELEMETRY_TICK, &json)
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientPerfSnapshot {
+    pub timestamp_ms: i64,
+    pub fps: f64,
+    pub avg_frame_ms: f64,
+    pub p95_frame_ms: f64,
+    pub max_frame_ms: f64,
+    pub rss_mb: f64,
+    pub active_meshes: usize,
+    pub active_triangles: usize,
+    pub pending_meshes: usize,
+    pub mode: String,
+    pub xray_filter: String,
+    pub max_y: i32,
+}
+
+pub fn decode_client_perf(frame: &[u8]) -> Option<(ClientPerfSnapshot, String)> {
+    if frame.len() < 5 || frame[0] != MSG_CLIENT_PERF {
+        return None;
+    }
+    let payload_len = u32::from_le_bytes(frame[1..5].try_into().ok()?) as usize;
+    if frame.len() < 5 + payload_len {
+        return None;
+    }
+    let raw = std::str::from_utf8(&frame[5..5 + payload_len]).ok()?;
+    let snap: ClientPerfSnapshot = serde_json::from_str(raw).ok()?;
+    Some((snap, raw.to_string()))
 }
 
 pub fn decode_camera_focus(frame: &[u8]) -> Option<CameraFocus> {

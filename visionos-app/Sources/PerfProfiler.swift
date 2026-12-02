@@ -1,0 +1,115 @@
+import Foundation
+import MachO
+import Darwin
+
+struct ClientPerfSnapshot: Codable, Equatable {
+    let timestampMs: Int64
+    let fps: Double
+    let avgFrameMs: Double
+    let p95FrameMs: Double
+    let maxFrameMs: Double
+    let rssMB: Double
+    let activeMeshes: Int
+    let activeTriangles: Int
+    let pendingMeshes: Int
+    let mode: String
+    let xrayFilter: String
+    let maxY: Int
+}
+
+@MainActor
+final class PerfProfiler: ObservableObject {
+    @Published var fps: Double = 0
+    @Published var avgFrameMs: Double = 0
+    @Published var p95FrameMs: Double = 0
+    @Published var rssMB: Double = 0
+
+    private var frameSamplesMs: [Double] = []
+    private var lastPublishTime: TimeInterval = 0
+    private var onSnapshot: ((ClientPerfSnapshot) -> Void)?
+
+    func configure(onSnapshot: @escaping (ClientPerfSnapshot) -> Void) {
+        self.onSnapshot = onSnapshot
+    }
+
+    /// Called from RealityKit `SceneEvents.Update` at render rate (up to 90 Hz).
+    func recordFrame(
+        deltaTime: TimeInterval,
+        activeMeshes: Int,
+        activeTriangles: Int,
+        pendingMeshes: Int,
+        isImmersive: Bool,
+        xrayFilter: String,
+        maxY: Int
+    ) {
+        if deltaTime > 0.0001 && deltaTime < 1.0 {
+            frameSamplesMs.append(deltaTime * 1000.0)
+            if frameSamplesMs.count > 180 {
+                frameSamplesMs.removeFirst(frameSamplesMs.count - 180)
+            }
+        }
+
+        let now = Date().timeIntervalSinceReferenceDate
+        if now - lastPublishTime < 1.0 {
+            return
+        }
+        lastPublishTime = now
+
+        let count = frameSamplesMs.count
+        let avgMs: Double
+        let p95Ms: Double
+        let maxMs: Double
+        let computedFps: Double
+
+        if count > 0 {
+            let sorted = frameSamplesMs.sorted()
+            let total = sorted.reduce(0.0, +)
+            avgMs = total / Double(count)
+            let p95Idx = min(count - 1, Int(Double(count) * 0.95))
+            p95Ms = sorted[p95Idx]
+            maxMs = sorted[count - 1]
+            computedFps = avgMs > 0.001 ? min(120.0, 1000.0 / avgMs) : 0.0
+        } else {
+            avgMs = 0
+            p95Ms = 0
+            maxMs = 0
+            computedFps = 0
+        }
+        frameSamplesMs.removeAll(keepingCapacity: true)
+
+        let memMB = Self.currentRssMB()
+
+        if abs(fps - computedFps) >= 0.2 { fps = computedFps }
+        if abs(avgFrameMs - avgMs) >= 0.1 { avgFrameMs = avgMs }
+        if abs(p95FrameMs - p95Ms) >= 0.1 { p95FrameMs = p95Ms }
+        if abs(rssMB - memMB) >= 0.5 { rssMB = memMB }
+
+        let snap = ClientPerfSnapshot(
+            timestampMs: Int64(Date().timeIntervalSince1970 * 1000.0),
+            fps: (computedFps * 10).rounded() / 10,
+            avgFrameMs: (avgMs * 100).rounded() / 100,
+            p95FrameMs: (p95Ms * 100).rounded() / 100,
+            maxFrameMs: (maxMs * 100).rounded() / 100,
+            rssMB: (memMB * 10).rounded() / 10,
+            activeMeshes: activeMeshes,
+            activeTriangles: activeTriangles,
+            pendingMeshes: pendingMeshes,
+            mode: isImmersive ? "immersive" : "diorama",
+            xrayFilter: xrayFilter,
+            maxY: maxY
+        )
+        onSnapshot?(snap)
+    }
+
+    private static func currentRssMB() -> Double {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+        let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return 0 }
+        return Double(info.resident_size) / (1024.0 * 1024.0)
+    }
+}

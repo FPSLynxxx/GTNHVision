@@ -8,6 +8,7 @@ enum WireMsgType: UInt8 {
     case meshUnload = 0x04
     case telemetryTick = 0x06
     case cameraFocus = 0x07
+    case clientPerf = 0x0A
 }
 
 enum RenderLayer: UInt8, CaseIterable, Hashable {
@@ -177,6 +178,15 @@ enum WireDecoder {
         frame.append(WireMsgType.cameraFocus.rawValue)
         frame.appendLE(UInt32(payload.count))
         frame.append(payload)
+        return frame
+    }
+
+    static func encodeClientPerf(_ snapshot: ClientPerfSnapshot) -> Data? {
+        guard let json = try? JSONEncoder().encode(snapshot) else { return nil }
+        var frame = Data(capacity: 5 + json.count)
+        frame.append(WireMsgType.clientPerf.rawValue)
+        frame.appendLE(UInt32(json.count))
+        frame.append(json)
         return frame
     }
 }

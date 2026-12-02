@@ -167,8 +167,33 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
                 match msg {
                     Some(Ok(Message::Binary(data))) => {
                         if let Some(focus) = protocol::decode_camera_focus(&data) {
-                            info!("Camera focus update from {}: dim={} ({:.1}, {:.1}, {:.1}) mode={}",
-                                peer, focus.dim, focus.x, focus.y, focus.z, focus.mode);
+                            info!(
+                                "Camera focus from {}: dim={} ({:.1}, {:.1}, {:.1}) mode={}",
+                                peer, focus.dim, focus.x, focus.y, focus.z, focus.mode
+                            );
+                        } else if let Some((perf, raw_json)) = protocol::decode_client_perf(&data) {
+                            info!(
+                                "AVP Perf | {:.1} fps ({:.1}ms, p95 {:.1}ms, max {:.1}ms) | {:.0} MB RSS | {} meshes ({}k tris, {} queued) | mode={} xray={} Y<={}",
+                                perf.fps,
+                                perf.avg_frame_ms,
+                                perf.p95_frame_ms,
+                                perf.max_frame_ms,
+                                perf.rss_mb,
+                                perf.active_meshes,
+                                perf.active_triangles / 1000,
+                                perf.pending_meshes,
+                                perf.mode,
+                                perf.xray_filter,
+                                perf.max_y
+                            );
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open("avp-telemetry.jsonl")
+                            {
+                                use std::io::Write;
+                                let _ = writeln!(f, "{}", raw_json);
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,

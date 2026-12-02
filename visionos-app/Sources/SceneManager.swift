@@ -11,6 +11,7 @@ final class SceneManager: ObservableObject {
 
     @Published var activeEntitiesCount: Int = 0
     @Published var activeTriangles: Int = 0
+    var pendingMeshCount: Int { pendingPackets.count }
     @Published var xrayFilter: XRayFilter = .off {
         didSet {
             if oldValue != xrayFilter {

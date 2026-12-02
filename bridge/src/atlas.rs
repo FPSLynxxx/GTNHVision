@@ -308,6 +308,16 @@ impl TextureAtlas {
             TileId::LabFloor as u16
         } else if lower.contains("stargate") {
             TileId::StargateRing as u16
+        } else if lower.contains("deepslate") || lower.contains("tuff") {
+            TileId::Basalt as u16
+        } else if lower.contains("calcite") {
+            TileId::Marble as u16
+        } else if lower.contains("lava") {
+            TileId::StargateChevron as u16
+        } else if lower.contains("netherrack") {
+            TileId::GraniteRed as u16
+        } else if lower.contains("amethyst") {
+            TileId::Ae2Controller as u16
         } else if lower.contains("stone") || lower.contains("rock") || lower.contains("mineral") {
             TileId::Stone as u16
         } else {
