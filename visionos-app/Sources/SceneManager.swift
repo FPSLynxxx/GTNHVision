@@ -12,6 +12,7 @@ final class SceneManager: ObservableObject {
     @Published var activeEntitiesCount: Int = 0
     @Published var activeTriangles: Int = 0
     @Published var dioramaScale: Float = 0.0068
+    @Published var dioramaOffset: SIMD3<Float> = SIMD3<Float>(0, -0.06, 0)
     @Published var yawRadians: Float = 0.0
     @Published var isTabletopOpen: Bool = false
     @Published var isControlPanelOpen: Bool = false
@@ -19,6 +20,7 @@ final class SceneManager: ObservableObject {
     @Published var showPerfHud: Bool = true
     @Published var tabletopShadowsEnabled: Bool = true
     @Published var immersiveFlyOffset: SIMD3<Float> = SIMD3<Float>(0, -1.6, -4.0)
+    @Published var immersiveYawRadians: Float = 0.0
     @Published var timeOfDay: TimeOfDay = .day {
         didSet {
             if oldValue != timeOfDay {
@@ -125,6 +127,7 @@ final class SceneManager: ObservableObject {
 
     func resetDioramaView() {
         dioramaScale = 0.0068
+        dioramaOffset = SIMD3<Float>(0, -0.06, 0)
         yawRadians = 0.0
     }
 
@@ -134,6 +137,7 @@ final class SceneManager: ObservableObject {
 
     func snapImmersiveToPlayer() {
         let local = lastPlayerWorldPos - worldOrigin
+        immersiveYawRadians = 0.0
         immersiveFlyOffset = SIMD3<Float>(-local.x, -local.y - 1.6, -local.z - 2.5)
     }
 

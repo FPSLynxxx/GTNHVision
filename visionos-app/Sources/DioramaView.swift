@@ -8,8 +8,10 @@ struct DioramaView: View {
     @EnvironmentObject private var profiler: PerfProfiler
     @Environment(\.openWindow) private var openWindow
 
-    @State private var dragStartYaw: Float = 0.0
-    @State private var pinchStartScale: Float = 0.0068
+    @State private var gestureTarget = Entity()
+    @State private var dragStartOffset: SIMD3<Float>? = nil
+    @State private var rotateStartYaw: Float? = nil
+    @State private var pinchStartScale: Float? = nil
     @State private var frameSub: EventSubscription?
     @State private var tabletopSun: DirectionalLight?
 
@@ -32,6 +34,12 @@ struct DioramaView: View {
             )
             pedestal.position = SIMD3<Float>(0, -0.36, 0)
             content.add(pedestal)
+
+            // Invisible spatial input target covering the volume for pinch-move, double-pinch-rotate, and pinch-zoom
+            gestureTarget.name = "TabletopGestureTarget"
+            gestureTarget.components.set(InputTargetComponent())
+            gestureTarget.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(1.15, 0.85, 1.15))]))
+            content.add(gestureTarget)
 
             // Tabletop sun light with crisp miniature shadows
             let sun = DirectionalLight()
@@ -72,23 +80,57 @@ struct DioramaView: View {
         .onDisappear {
             sceneManager.isTabletopOpen = false
         }
+        // 1-hand pinch & move: pan the tabletop hologram in 3D space
         .simultaneousGesture(
             DragGesture()
+                .targetedToEntity(gestureTarget)
                 .onChanged { value in
-                    sceneManager.yawRadians = dragStartYaw + Float(value.translation.width) * 0.008
+                    if dragStartOffset == nil {
+                        dragStartOffset = sceneManager.dioramaOffset
+                    }
+                    let d = value.convert(value.translation3D, from: .local, to: .scene)
+                    let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                    let start = dragStartOffset ?? sceneManager.dioramaOffset
+                    sceneManager.dioramaOffset = SIMD3<Float>(
+                        min(max(start.x + delta.x, -0.45), 0.45),
+                        min(max(start.y + delta.y, -0.35), 0.35),
+                        min(max(start.z + delta.z, -0.45), 0.45)
+                    )
                 }
                 .onEnded { _ in
-                    dragStartYaw = sceneManager.yawRadians
+                    dragStartOffset = nil
                 }
         )
+        // 2-hand double-pinch & rotate: spin the tabletop hologram smoothly around Y
+        .simultaneousGesture(
+            RotateGesture3D(constrainedToAxis: .y)
+                .targetedToEntity(gestureTarget)
+                .onChanged { value in
+                    if rotateStartYaw == nil {
+                        rotateStartYaw = sceneManager.yawRadians
+                    }
+                    let sign: Double = value.rotation.axis.y >= 0 ? 1.0 : -1.0
+                    let deltaYaw = Float(value.rotation.angle.radians * sign)
+                    sceneManager.yawRadians = (rotateStartYaw ?? 0.0) + deltaYaw
+                }
+                .onEnded { _ in
+                    rotateStartYaw = nil
+                }
+        )
+        // 2-hand pinch & scale: zoom the tabletop hologram
         .simultaneousGesture(
             MagnifyGesture()
+                .targetedToEntity(gestureTarget)
                 .onChanged { value in
-                    let next = pinchStartScale * Float(value.magnification)
+                    if pinchStartScale == nil {
+                        pinchStartScale = sceneManager.dioramaScale
+                    }
+                    let base = pinchStartScale ?? sceneManager.dioramaScale
+                    let next = base * Float(value.magnification)
                     sceneManager.dioramaScale = min(max(next, 0.003), 0.10)
                 }
                 .onEnded { _ in
-                    pinchStartScale = sceneManager.dioramaScale
+                    pinchStartScale = nil
                 }
         )
         // Minimal top-front pill only (so you can always reopen the detached Control Panel if closed)
@@ -130,7 +172,7 @@ struct DioramaView: View {
         sceneManager.dioramaContainer.transform = Transform(
             scale: SIMD3<Float>(repeating: sceneManager.dioramaScale),
             rotation: rotY,
-            translation: SIMD3<Float>(0, -0.06, 0)
+            translation: sceneManager.dioramaOffset
         )
     }
 

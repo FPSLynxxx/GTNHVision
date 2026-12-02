@@ -8,6 +8,10 @@ struct ImmersiveWorldView: View {
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var profiler: PerfProfiler
 
+    @State private var gestureTarget = Entity()
+    @State private var dragStartOffset: SIMD3<Float>? = nil
+    @State private var rotateStartYaw: Float? = nil
+    @State private var rotateStartOffset: SIMD3<Float>? = nil
     @State private var frameSub: EventSubscription?
     @State private var skyDome: ModelEntity?
     @State private var sunLight: DirectionalLight?
@@ -24,12 +28,29 @@ struct ImmersiveWorldView: View {
             let container = sceneManager.immersiveContainer
             container.transform = Transform(
                 scale: SIMD3<Float>(repeating: 1.0),
-                rotation: simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0)),
+                rotation: simd_quatf(angle: sceneManager.immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0)),
                 translation: sceneManager.immersiveFlyOffset
             )
             sceneManager.attachToImmersive()
             container.removeFromParent()
             content.add(container)
+
+            // 2b. Invisible 360-degree hollow collision cage so pinch-move & double-pinch-rotate work in every direction
+            gestureTarget.name = "ImmersiveGestureTarget"
+            let d: Float = 40.0
+            let span: Float = 82.0
+            let thick: Float = 1.0
+            let walls: [ShapeResource] = [
+                ShapeResource.generateBox(width: span, height: span, depth: thick).offsetBy(translation: SIMD3<Float>(0, 0, -d)),
+                ShapeResource.generateBox(width: span, height: span, depth: thick).offsetBy(translation: SIMD3<Float>(0, 0,  d)),
+                ShapeResource.generateBox(width: thick, height: span, depth: span).offsetBy(translation: SIMD3<Float>(-d, 0, 0)),
+                ShapeResource.generateBox(width: thick, height: span, depth: span).offsetBy(translation: SIMD3<Float>( d, 0, 0)),
+                ShapeResource.generateBox(width: span, height: thick, depth: span).offsetBy(translation: SIMD3<Float>(0, -d, 0)),
+                ShapeResource.generateBox(width: span, height: thick, depth: span).offsetBy(translation: SIMD3<Float>(0,  d, 0))
+            ]
+            gestureTarget.components.set(InputTargetComponent())
+            gestureTarget.components.set(CollisionComponent(shapes: walls))
+            content.add(gestureTarget)
 
             // 3. Dynamic Time-of-Day Sun DirectionalLight
             let sun = DirectionalLight()
@@ -51,8 +72,51 @@ struct ImmersiveWorldView: View {
             }
         } update: { _ in
             sceneManager.immersiveContainer.position = sceneManager.immersiveFlyOffset
+            sceneManager.immersiveContainer.orientation = simd_quatf(
+                angle: sceneManager.immersiveYawRadians,
+                axis: SIMD3<Float>(0, 1, 0)
+            )
             applySkyAndSun(force: false)
         }
+        // 1-hand pinch & move: grab the 1:1 world and glide smoothly through your base
+        .simultaneousGesture(
+            DragGesture()
+                .targetedToEntity(gestureTarget)
+                .onChanged { value in
+                    if dragStartOffset == nil {
+                        dragStartOffset = sceneManager.immersiveFlyOffset
+                    }
+                    let d = value.convert(value.translation3D, from: .local, to: .scene)
+                    let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                    let sensitivity: Float = 3.5
+                    let start = dragStartOffset ?? sceneManager.immersiveFlyOffset
+                    sceneManager.immersiveFlyOffset = start + delta * sensitivity
+                }
+                .onEnded { _ in
+                    dragStartOffset = nil
+                }
+        )
+        // 2-hand double-pinch & rotate: pivot the 1:1 world smoothly around your standing position
+        .simultaneousGesture(
+            RotateGesture3D(constrainedToAxis: .y)
+                .targetedToEntity(gestureTarget)
+                .onChanged { value in
+                    if rotateStartYaw == nil {
+                        rotateStartYaw = sceneManager.immersiveYawRadians
+                        rotateStartOffset = sceneManager.immersiveFlyOffset
+                    }
+                    let sign: Double = value.rotation.axis.y >= 0 ? 1.0 : -1.0
+                    let deltaYaw = Float(value.rotation.angle.radians * sign)
+                    let rotQ = simd_quatf(angle: deltaYaw, axis: SIMD3<Float>(0, 1, 0))
+                    let startOffset = rotateStartOffset ?? sceneManager.immersiveFlyOffset
+                    sceneManager.immersiveYawRadians = (rotateStartYaw ?? 0.0) + deltaYaw
+                    sceneManager.immersiveFlyOffset = rotQ.act(startOffset)
+                }
+                .onEnded { _ in
+                    rotateStartYaw = nil
+                    rotateStartOffset = nil
+                }
+        )
         .onDisappear {
             frameSub?.cancel()
             frameSub = nil
