@@ -6,6 +6,8 @@ import simd
 @MainActor
 final class SceneManager: ObservableObject {
     let worldRoot = Entity()
+    let dioramaContainer = Entity()
+    let immersiveContainer = Entity()
 
     @Published var activeEntitiesCount: Int = 0
     @Published var activeTriangles: Int = 0
@@ -32,7 +34,7 @@ final class SceneManager: ObservableObject {
     // Shared materials (strictly <= 4 instances across the entire scene)
     private var opaqueMaterial: PhysicallyBasedMaterial = {
         var m = PhysicallyBasedMaterial()
-        m.roughness = .init(floatLiteral: 0.92)
+        m.roughness = .init(floatLiteral: 0.90)
         m.metallic = .init(floatLiteral: 0.0)
         return m
     }()
@@ -61,11 +63,26 @@ final class SceneManager: ObservableObject {
 
     init() {
         worldRoot.name = "GTNHWorldRoot"
+        dioramaContainer.name = "DioramaContainer"
+        immersiveContainer.name = "FullScaleContainer"
+        dioramaContainer.addChild(worldRoot)
         // Drain up to 6 subchunk mesh uploads per tick (~60Hz) to avoid 90fps frame spikes
         drainTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.flushPendingMeshes(limit: 6)
             }
+        }
+    }
+
+    func attachToDiorama() {
+        if worldRoot.parent !== dioramaContainer {
+            dioramaContainer.addChild(worldRoot)
+        }
+    }
+
+    func attachToImmersive() {
+        if worldRoot.parent !== immersiveContainer {
+            immersiveContainer.addChild(worldRoot)
         }
     }
 

@@ -7,28 +7,25 @@ struct DioramaView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
-    @State private var dioramaScale: Float = 0.022 // ~2.2 cm per block on desk
+    @State private var dioramaScale: Float = 0.009 // Fits 7x7 chunks (~112 blocks) cleanly inside 1.1m volumetric box
     @State private var yawRadians: Float = 0.45
-    @State private var pitchRadians: Float = 0.20
+    @State private var pitchRadians: Float = 0.25
     @State private var dragStartYaw: Float = 0.45
-    @State private var dragStartPitch: Float = 0.20
-    @State private var pinchStartScale: Float = 0.022
+    @State private var dragStartPitch: Float = 0.25
+    @State private var pinchStartScale: Float = 0.009
     @State private var isImmersiveOpen: Bool = false
     @State private var showPerfHud: Bool = true
 
-    private let dioramaContainer = Entity()
-
     var body: some View {
         RealityView { content in
-            dioramaContainer.name = "DioramaContainer"
-            if bridge.sceneManager.worldRoot.parent !== dioramaContainer {
-                dioramaContainer.addChild(bridge.sceneManager.worldRoot)
+            bridge.sceneManager.attachToDiorama()
+            if bridge.sceneManager.dioramaContainer.parent == nil {
+                content.add(bridge.sceneManager.dioramaContainer)
             }
-            content.add(dioramaContainer)
             updateDioramaTransform()
         } update: { _ in
-            if !isImmersiveOpen && bridge.sceneManager.worldRoot.parent !== dioramaContainer {
-                dioramaContainer.addChild(bridge.sceneManager.worldRoot)
+            if !isImmersiveOpen {
+                bridge.sceneManager.attachToDiorama()
             }
             updateDioramaTransform()
         }
@@ -67,10 +64,10 @@ struct DioramaView: View {
     private func updateDioramaTransform() {
         let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
         let rotX = simd_quatf(angle: pitchRadians, axis: SIMD3<Float>(1, 0, 0))
-        dioramaContainer.transform = Transform(
+        bridge.sceneManager.dioramaContainer.transform = Transform(
             scale: SIMD3<Float>(repeating: dioramaScale),
             rotation: rotX * rotY,
-            translation: SIMD3<Float>(0, -0.18, 0)
+            translation: SIMD3<Float>(0, -0.05, 0)
         )
     }
 
@@ -190,12 +187,12 @@ struct DioramaView: View {
                     .frame(width: 66, alignment: .trailing)
 
                 Button("Reset View") {
-                    dioramaScale = 0.022
-                    pinchStartScale = 0.022
+                    dioramaScale = 0.009
+                    pinchStartScale = 0.009
                     yawRadians = 0.45
                     dragStartYaw = 0.45
-                    pitchRadians = 0.20
-                    dragStartPitch = 0.20
+                    pitchRadians = 0.25
+                    dragStartPitch = 0.25
                 }
                 .buttonStyle(.bordered)
                 .hoverEffect(.highlight)
