@@ -74,6 +74,30 @@ final class BridgeClient: ObservableObject {
         wsTask.send(.data(frame)) { _ in }
     }
 
+    func sendInspectRequest(fx: Float, fy: Float, fz: Float, dim: Int32 = 0) {
+        guard let wsTask, isConnected,
+              let frame = WireDecoder.encodeInspectRequest(dim: dim, fx: fx, fy: fy, fz: fz) else { return }
+        wsTask.send(.data(frame)) { _ in }
+    }
+
+    func sendGuiOpen(x: Int, y: Int, z: Int) {
+        guard let wsTask, isConnected,
+              let frame = WireDecoder.encodeGuiInputJson("{\"action\":\"open\",\"x\":\(x),\"y\":\(y),\"z\":\(z)}") else { return }
+        wsTask.send(.data(frame)) { _ in }
+    }
+
+    func sendGuiClose() {
+        guard let wsTask, isConnected,
+              let frame = WireDecoder.encodeGuiInputJson("{\"action\":\"close\"}") else { return }
+        wsTask.send(.data(frame)) { _ in }
+    }
+
+    func sendGuiClick(nx: Double, ny: Double, button: Int = 0) {
+        guard let wsTask, isConnected,
+              let frame = WireDecoder.encodeGuiInputJson(String(format: "{\"action\":\"click\",\"nx\":%.4f,\"ny\":%.4f,\"button\":%d}", nx, ny, button)) else { return }
+        wsTask.send(.data(frame)) { _ in }
+    }
+
     private func receiveLoop(task: URLSessionWebSocketTask) async {
         while !Task.isCancelled {
             do {
@@ -128,6 +152,18 @@ final class BridgeClient: ObservableObject {
                         SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
                     )
                 }
+            }
+        case .alertBeacons:
+            if let batch = try? JSONDecoder().decode(AlertBeaconBatch.self, from: payload) {
+                sceneManager.updateAlertBeacons(batch.alerts)
+            }
+        case .inspectResponse:
+            if let result = try? JSONDecoder().decode(InspectResult.self, from: payload) {
+                sceneManager.setInspectedBlock(result)
+            }
+        case .guiFrame:
+            if let packet = WireDecoder.decodeGuiFrame(payload) {
+                sceneManager.updateLiveGuiFrame(packet)
             }
         default:
             break

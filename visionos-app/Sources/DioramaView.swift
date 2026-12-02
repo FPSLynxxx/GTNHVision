@@ -8,7 +8,6 @@ struct DioramaView: View {
     @EnvironmentObject private var profiler: PerfProfiler
     @Environment(\.openWindow) private var openWindow
 
-    @State private var gestureTarget = Entity()
     @State private var dragStartOffset: SIMD3<Float>? = nil
     @State private var rotateStartYaw: Float? = nil
     @State private var pinchStartScale: Float? = nil
@@ -16,14 +15,14 @@ struct DioramaView: View {
     @State private var tabletopSun: DirectionalLight?
 
     var body: some View {
-        RealityView { content in
+        RealityView { content, attachments in
             sceneManager.attachToDiorama()
             if sceneManager.dioramaContainer.parent == nil {
                 content.add(sceneManager.dioramaContainer)
             }
             updateDioramaTransform()
 
-            // Permanent subtle 3D pedestal disc so the tabletop stays visible when moving or before connecting
+            // Permanent subtle 3D pedestal disc (interactive fallback handle below the blocks, never blocking gaze-taps)
             var pedMat = PhysicallyBasedMaterial()
             pedMat.baseColor = .init(tint: UIColor(red: 0.14, green: 0.17, blue: 0.24, alpha: 1.0))
             pedMat.roughness = .init(floatLiteral: 0.45)
@@ -32,14 +31,17 @@ struct DioramaView: View {
                 mesh: .generateCylinder(height: 0.012, radius: 0.46),
                 materials: [pedMat]
             )
+            pedestal.name = "TabletopPedestal"
             pedestal.position = SIMD3<Float>(0, -0.36, 0)
+            pedestal.components.set(InputTargetComponent())
+            pedestal.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.92, 0.04, 0.92))]))
             content.add(pedestal)
 
-            // Invisible spatial input target covering the volume for pinch-move, double-pinch-rotate, and pinch-zoom
-            gestureTarget.name = "TabletopGestureTarget"
-            gestureTarget.components.set(InputTargetComponent())
-            gestureTarget.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(1.15, 0.85, 1.15))]))
-            content.add(gestureTarget)
+            if let card = attachments.entity(for: "InspectorCard") {
+                card.position = SIMD3<Float>(0, 0.34, 0.10)
+                card.components.set(BillboardComponent())
+                content.add(card)
+            }
 
             // Tabletop sun light with crisp miniature shadows
             let sun = DirectionalLight()
@@ -61,13 +63,41 @@ struct DioramaView: View {
                     )
                 }
             }
-        } update: { _ in
+        } update: { content, attachments in
             if !sceneManager.isImmersiveOpen {
                 sceneManager.attachToDiorama()
             }
             updateDioramaTransform()
             if let sun = tabletopSun {
                 updateTabletopSun(sun)
+            }
+            if let card = attachments.entity(for: "InspectorCard") {
+                if card.parent == nil {
+                    card.position = SIMD3<Float>(0, 0.34, 0.10)
+                    card.components.set(BillboardComponent())
+                    content.add(card)
+                }
+                card.isEnabled = sceneManager.inspectedBlock != nil || sceneManager.isLiveGuiOpen
+            }
+        } attachments: {
+            Attachment(id: "InspectorCard") {
+                if sceneManager.inspectedBlock != nil || sceneManager.isLiveGuiOpen {
+                    InspectorCardView(
+                        result: sceneManager.inspectedBlock,
+                        liveGuiImage: sceneManager.liveGuiImage,
+                        isLiveGuiOpen: sceneManager.isLiveGuiOpen,
+                        isImmersive: false,
+                        onOpenGui: {
+                            if let r = sceneManager.inspectedBlock {
+                                bridge.sendGuiOpen(x: r.x, y: r.y, z: r.z)
+                            }
+                        },
+                        onCloseGui: { bridge.sendGuiClose() },
+                        onGuiClick: { nx, ny, btn in bridge.sendGuiClick(nx: nx, ny: ny, button: btn) },
+                        onFlyHere: {},
+                        onDismiss: { sceneManager.setInspectedBlock(nil) }
+                    )
+                }
             }
         }
         .onAppear {
@@ -80,10 +110,26 @@ struct DioramaView: View {
         .onDisappear {
             sceneManager.isTabletopOpen = false
         }
+        // Quick gaze + single pinch: VR Tap-to-Inspect any block on the tabletop
+        .simultaneousGesture(
+            SpatialTapGesture()
+                .targetedToAnyEntity()
+                .onEnded { value in
+                    if value.entity.name == "TabletopPedestal" {
+                        sceneManager.setInspectedBlock(nil)
+                        return
+                    }
+                    let localPt = value.convert(value.location3D, from: .local, to: sceneManager.worldRoot)
+                    let worldPt = sceneManager.worldCoordinates(
+                        forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
+                    )
+                    bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z)
+                }
+        )
         // 1-hand pinch & move: pan the tabletop hologram in 3D space
         .simultaneousGesture(
             DragGesture()
-                .targetedToEntity(gestureTarget)
+                .targetedToAnyEntity()
                 .onChanged { value in
                     if dragStartOffset == nil {
                         dragStartOffset = sceneManager.dioramaOffset
@@ -104,7 +150,7 @@ struct DioramaView: View {
         // 2-hand double-pinch & rotate: spin the tabletop hologram smoothly around Y
         .simultaneousGesture(
             RotateGesture3D(constrainedToAxis: .y)
-                .targetedToEntity(gestureTarget)
+                .targetedToAnyEntity()
                 .onChanged { value in
                     if rotateStartYaw == nil {
                         rotateStartYaw = sceneManager.yawRadians
@@ -120,7 +166,7 @@ struct DioramaView: View {
         // 2-hand pinch & scale: zoom the tabletop hologram
         .simultaneousGesture(
             MagnifyGesture()
-                .targetedToEntity(gestureTarget)
+                .targetedToAnyEntity()
                 .onChanged { value in
                     if pinchStartScale == nil {
                         pinchStartScale = sceneManager.dioramaScale

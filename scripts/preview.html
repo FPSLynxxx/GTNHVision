@@ -324,6 +324,43 @@
   </div>
 </div>
 
+<!-- Floating Liquid Glass Tap-to-Inspect Card (1:1 with InspectorCardView.swift) -->
+<div id="inspector-card" style="display:none; position:fixed; top:20px; right:20px; width:290px; z-index:45; background:rgba(22,26,38,0.82); backdrop-filter:blur(24px); -webkit-backdrop-filter:blur(24px); border:1px solid rgba(255,255,255,0.16); border-radius:22px; padding:16px; color:#fff; box-shadow:0 16px 40px rgba(0,0,0,0.45); font-size:12px;">
+  <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+    <div style="display:flex; gap:8px; align-items:flex-start;">
+      <span id="insp-dot" style="width:10px; height:10px; border-radius:50%; background:#38bdf8; margin-top:4px; flex-shrink:0;"></span>
+      <div>
+        <div id="insp-name" style="font-size:14px; font-weight:700; line-height:1.2;">Block</div>
+        <div id="insp-sub" style="font-size:11px; color:rgba(255,255,255,0.65); margin-top:2px;">minecraft</div>
+      </div>
+    </div>
+    <button id="insp-close" style="width:26px; height:26px; border-radius:50%; padding:0; font-size:12px;">✕</button>
+  </div>
+  <div id="insp-progress-wrap" style="display:none; margin-top:10px;">
+    <div style="height:6px; border-radius:4px; background:rgba(255,255,255,0.12); overflow:hidden;">
+      <div id="insp-progress-bar" style="height:100%; width:0%; background:#34c759;"></div>
+    </div>
+    <div id="insp-progress-text" style="font-size:10px; color:rgba(255,255,255,0.65); margin-top:3px;"></div>
+  </div>
+  <div id="insp-eu" style="display:none; margin-top:8px; font-weight:700; color:#fde047; font-variant-numeric:tabular-nums;"></div>
+  <div id="insp-lines" style="margin-top:8px; display:flex; flex-direction:column; gap:2px; color:rgba(255,255,255,0.88); font-size:11px;"></div>
+  <div id="insp-items" style="display:none; margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.12); flex-direction:column; gap:2px; color:rgba(255,255,255,0.92); font-size:11px;"></div>
+  <button id="insp-open-gui" style="display:none; width:100%; margin-top:10px; background:#22c55e; color:#fff; border:none; border-radius:10px; padding:8px; font-weight:700; cursor:pointer;">Open Real GUI (Controls Only)</button>
+</div>
+
+<!-- Live Interactive GTNH GUI Stream Modal (0x0C / 0x0D — Circuit & Machine Settings Only, No Item Moving) -->
+<div id="live-gui-modal" style="display:none; position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); z-index:60; background:rgba(18,22,32,0.92); backdrop-filter:blur(24px); border:1px solid rgba(255,255,255,0.18); border-radius:20px; padding:14px; color:#fff; box-shadow:0 24px 60px rgba(0,0,0,0.65);">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px;">
+    <div style="display:flex; align-items:center; gap:8px;">
+      <span style="width:9px; height:9px; border-radius:50%; background:#22c55e;"></span>
+      <span id="live-gui-title" style="font-weight:700; font-size:13px;">Live GTNH GUI (Settings &amp; Circuit Only)</span>
+    </div>
+    <button id="live-gui-close" style="padding:4px 10px; font-size:12px;">Close GUI</button>
+  </div>
+  <img id="live-gui-img" style="display:block; max-width:78vw; max-height:72vh; border-radius:10px; cursor:pointer; user-select:none;" alt="Live GTNH GUI" />
+  <div style="font-size:11px; color:rgba(255,255,255,0.6); margin-top:6px;">Left/Right-click to change circuit or toggle machine settings · Moving inventory items is blocked</div>
+</div>
+
 <!-- Raw Atlas Inspector -->
 <div id="atlas-modal">
   <div class="row" style="justify-content:space-between">
@@ -386,6 +423,173 @@ scene.add(baseplate);
 // World Root & Containers
 const worldRoot = new THREE.Group();
 scene.add(worldRoot);
+
+// GregTech Maintenance & Fault Beacons (0x0B ALERT_BEACONS)
+const alertBeaconsGroup = new THREE.Group();
+worldRoot.add(alertBeaconsGroup);
+const alertBeamGeo = new THREE.BoxGeometry(0.24, 6.0, 0.24);
+const alertDiamondGeo = new THREE.OctahedronGeometry(0.55, 0);
+const alertFaultMat = new THREE.MeshBasicMaterial({ color: 0xff3b30, transparent: true, opacity: 0.9 });
+const alertMaintMat = new THREE.MeshBasicMaterial({ color: 0xff9f0a, transparent: true, opacity: 0.9 });
+let currentAlerts = [];
+
+// Glowing cyan 3D selection highlight cube for Click-to-Inspect
+const selectionBox = new THREE.Mesh(
+  new THREE.BoxGeometry(1.06, 1.06, 1.06),
+  new THREE.MeshBasicMaterial({ color: 0x00e0ff, transparent: true, opacity: 0.32, depthWrite: false })
+);
+selectionBox.visible = false;
+worldRoot.add(selectionBox);
+let currentInspected = null;
+
+function sendInspectRequest(fx, fy, fz) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const json = JSON.stringify({ dim: 0, fx, fy, fz });
+  const payload = new TextEncoder().encode(json);
+  const frame = new Uint8Array(5 + payload.length);
+  const dv = new DataView(frame.buffer);
+  dv.setUint8(0, 0x08);
+  dv.setUint32(1, payload.length, true);
+  frame.set(payload, 5);
+  ws.send(frame.buffer);
+}
+
+function showInspectorCard(r) {
+  currentInspected = r;
+  const card = document.getElementById('inspector-card');
+  if (!r) {
+    card.style.display = 'none';
+    selectionBox.visible = false;
+    return;
+  }
+  selectionBox.position.set(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z);
+  selectionBox.visible = true;
+  const colors = { green: '#34c759', orange: '#ff9f0a', red: '#ff3b30', cyan: '#38bdf8' };
+  const c = colors[r.statusColor] || '#38bdf8';
+  document.getElementById('insp-dot').style.background = c;
+  document.getElementById('insp-name').textContent = r.name || 'Block';
+  document.getElementById('insp-sub').textContent = `${r.status || 'Block'} · ${r.mod || 'minecraft'}`;
+  const pw = document.getElementById('insp-progress-wrap');
+  if (typeof r.progress === 'number' && r.progress >= 0) {
+    pw.style.display = 'block';
+    document.getElementById('insp-progress-bar').style.width = `${Math.round(r.progress * 100)}%`;
+    document.getElementById('insp-progress-bar').style.background = c;
+    document.getElementById('insp-progress-text').textContent = r.progressText || '';
+  } else {
+    pw.style.display = 'none';
+  }
+  const euEl = document.getElementById('insp-eu');
+  if (r.euText) {
+    euEl.style.display = 'block';
+    euEl.textContent = `⚡ ${r.euText}`;
+  } else {
+    euEl.style.display = 'none';
+  }
+  const linesEl = document.getElementById('insp-lines');
+  linesEl.innerHTML = '';
+  for (const line of (r.lines || []).slice(0, 4)) {
+    const div = document.createElement('div');
+    div.textContent = line;
+    linesEl.appendChild(div);
+  }
+  const itemsEl = document.getElementById('insp-items');
+  itemsEl.innerHTML = '';
+  if (r.items && r.items.length > 0) {
+    itemsEl.style.display = 'flex';
+    for (const item of r.items.slice(0, 4)) {
+      const div = document.createElement('div');
+      div.textContent = `• ${item}`;
+      itemsEl.appendChild(div);
+    }
+  } else {
+    itemsEl.style.display = 'none';
+  }
+  const openBtn = document.getElementById('insp-open-gui');
+  openBtn.style.display = r.inReach ? 'block' : 'none';
+  card.style.display = 'block';
+}
+document.getElementById('insp-close').onclick = () => showInspectorCard(null);
+
+function sendGuiInput(obj) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const payload = new TextEncoder().encode(JSON.stringify(obj));
+  const frame = new Uint8Array(5 + payload.length);
+  const dv = new DataView(frame.buffer);
+  dv.setUint8(0, 0x0D);
+  dv.setUint32(1, payload.length, true);
+  frame.set(payload, 5);
+  ws.send(frame.buffer);
+}
+
+document.getElementById('insp-open-gui').onclick = () => {
+  if (currentInspected) {
+    sendGuiInput({ action: 'open', x: currentInspected.x, y: currentInspected.y, z: currentInspected.z });
+  }
+};
+document.getElementById('live-gui-close').onclick = () => {
+  sendGuiInput({ action: 'close' });
+  document.getElementById('live-gui-modal').style.display = 'none';
+};
+const liveGuiImg = document.getElementById('live-gui-img');
+let liveGuiUrl = null;
+liveGuiImg.addEventListener('click', (e) => {
+  const rect = liveGuiImg.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+  sendGuiInput({ action: 'click', nx, ny, button: 0 });
+});
+liveGuiImg.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const rect = liveGuiImg.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+  sendGuiInput({ action: 'click', nx, ny, button: 1 });
+});
+
+const raycaster = new THREE.Raycaster();
+let downPos = null;
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button === 0) downPos = { x: e.clientX, y: e.clientY };
+});
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!downPos || e.button !== 0) return;
+  const dist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
+  downPos = null;
+  if (dist > 5) return; // Ignore orbit drags
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1
+  );
+  raycaster.setFromCamera(ndc, camera);
+  const targets = Array.from(state.meshes.values()).map(m => m.mesh).filter(m => m.visible);
+  const hits = raycaster.intersectObjects(targets, false);
+  if (hits.length > 0) {
+    const localPt = worldRoot.worldToLocal(hits[0].point.clone());
+    sendInspectRequest(localPt.x + state.origin.x, localPt.y + state.origin.y, localPt.z + state.origin.z);
+  } else {
+    showInspectorCard(null);
+  }
+});
+
+function updateAlertBeacons(alerts) {
+  currentAlerts = Array.isArray(alerts) ? alerts : [];
+  while (alertBeaconsGroup.children.length > 0) {
+    alertBeaconsGroup.remove(alertBeaconsGroup.children[0]);
+  }
+  for (const a of currentAlerts) {
+    const mat = a.severity === 'fault' ? alertFaultMat : alertMaintMat;
+    const g = new THREE.Group();
+    g.position.set(a.x + 0.5 - state.origin.x, a.y + 1.0 - state.origin.y, a.z + 0.5 - state.origin.z);
+    const beam = new THREE.Mesh(alertBeamGeo, mat);
+    beam.position.y = 3.0;
+    g.add(beam);
+    const diamond = new THREE.Mesh(alertDiamondGeo, mat);
+    diamond.position.y = 6.6;
+    g.add(diamond);
+    alertBeaconsGroup.add(g);
+  }
+}
 
 // Lighting (Day / Sunset / Night + Shadows)
 const hemiLight = new THREE.HemisphereLight(0xdbe8ff, 0x2a2d36, 0.85);
@@ -607,6 +811,9 @@ function repositionAllMeshes() {
       item.cz * 16 - state.origin.z
     );
   }
+  if (currentAlerts.length > 0) {
+    updateAlertBeacons(currentAlerts);
+  }
 }
 
 applyLighting();
@@ -824,6 +1031,38 @@ function handleBinaryFrame(buf) {
       }
       document.getElementById('footer-tps').textContent = `${state.tps.toFixed(1)} TPS`;
     } catch {}
+  } else if (msgType === 0x09) {
+    // INSPECT_RESPONSE (Spatial Tap-to-Inspect)
+    const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
+    try {
+      showInspectorCard(JSON.parse(jsonStr));
+    } catch {}
+  } else if (msgType === 0x0B) {
+    // ALERT_BEACONS (GregTech Maintenance & Fault Beacons)
+    const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
+    try {
+      const batch = JSON.parse(jsonStr);
+      updateAlertBeacons(batch.alerts || []);
+    } catch {}
+  } else if (msgType === 0x0C) {
+    // GUI_FRAME (Live Interactive GTNH GUI Stream)
+    if (payloadLen >= 5) {
+      const isOpen = view.getUint8(5) !== 0;
+      const modal = document.getElementById('live-gui-modal');
+      if (!isOpen) {
+        modal.style.display = 'none';
+      } else {
+        const jpegBytes = new Uint8Array(buf, 10, payloadLen - 5);
+        const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+        if (liveGuiUrl) URL.revokeObjectURL(liveGuiUrl);
+        liveGuiUrl = URL.createObjectURL(blob);
+        liveGuiImg.src = liveGuiUrl;
+        if (currentInspected && currentInspected.name) {
+          document.getElementById('live-gui-title').textContent = `${currentInspected.name} (Settings & Circuit Only)`;
+        }
+        modal.style.display = 'block';
+      }
+    }
   }
 }
 

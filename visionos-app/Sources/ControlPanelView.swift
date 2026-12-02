@@ -231,6 +231,64 @@ struct ControlPanelView: View {
 
             Divider()
 
+            // Section 3b: Maintenance & Fault Beacons
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: sceneManager.alertBeacons.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(sceneManager.alertBeacons.isEmpty ? Color.green : Color.orange)
+                        Text(sceneManager.alertBeacons.isEmpty
+                             ? "Machines OK"
+                             : "Alerts (\(sceneManager.alertBeacons.count))")
+                            .font(.caption.bold())
+                            .foregroundStyle(sceneManager.alertBeacons.isEmpty ? Color.secondary : Color.orange)
+                    }
+                    Spacer()
+                    Button {
+                        sceneManager.showAlertBeacons.toggle()
+                    } label: {
+                        Text(sceneManager.showAlertBeacons ? "Beacons: On" : "Beacons: Off")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 26)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(sceneManager.showAlertBeacons ? Color.orange : Color.gray.opacity(0.35))
+                    .hoverEffect(.highlight)
+                }
+
+                if !sceneManager.alertBeacons.isEmpty {
+                    ForEach(sceneManager.alertBeacons.prefix(3)) { alert in
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(alert.severity == "fault" ? Color.red : Color.orange)
+                                .frame(width: 7, height: 7)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(alert.label)
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(Color.white)
+                                    .lineLimit(1)
+                                Text(alert.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if sceneManager.isImmersiveOpen {
+                                Button("Fly") {
+                                    sceneManager.flyImmersiveTo(x: alert.x, y: alert.y, z: alert.z)
+                                }
+                                .font(.caption2.bold())
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
             // Section 4: Y-Level Slicer & Reset
             VStack(alignment: .leading, spacing: 8) {
                 HStack {

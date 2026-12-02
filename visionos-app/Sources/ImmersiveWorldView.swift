@@ -18,7 +18,7 @@ struct ImmersiveWorldView: View {
     @State private var lastAppliedSky: TimeOfDay = .day
 
     var body: some View {
-        RealityView { content in
+        RealityView { content, attachments in
             // 1. 360-degree Procedural Sky Dome (Day / Sunset / Night)
             let dome = SkyDomeBuilder.makeSkyDomeEntity()
             content.add(dome)
@@ -52,6 +52,13 @@ struct ImmersiveWorldView: View {
             gestureTarget.components.set(CollisionComponent(shapes: walls))
             content.add(gestureTarget)
 
+            // 2c. Billboarded 3D Inspector Card floating directly above tapped machines in 1:1 space
+            if let card = attachments.entity(for: "InspectorCard") {
+                card.components.set(BillboardComponent())
+                card.isEnabled = false
+                sceneManager.immersiveContainer.addChild(card)
+            }
+
             // 3. Dynamic Time-of-Day Sun DirectionalLight
             let sun = DirectionalLight()
             sun.name = "ImmersiveSun"
@@ -70,18 +77,73 @@ struct ImmersiveWorldView: View {
                     maxY: (sceneManager.maxSubchunkY + 1) * 16
                 )
             }
-        } update: { _ in
+        } update: { _, attachments in
             sceneManager.immersiveContainer.position = sceneManager.immersiveFlyOffset
             sceneManager.immersiveContainer.orientation = simd_quatf(
                 angle: sceneManager.immersiveYawRadians,
                 axis: SIMD3<Float>(0, 1, 0)
             )
+            if let card = attachments.entity(for: "InspectorCard") {
+                if card.parent !== sceneManager.immersiveContainer {
+                    card.components.set(BillboardComponent())
+                    sceneManager.immersiveContainer.addChild(card)
+                }
+                if let r = sceneManager.inspectedBlock {
+                    let pos = sceneManager.localPositionInWorldRoot(x: r.x, y: r.y, z: r.z)
+                    card.position = pos + SIMD3<Float>(0, 1.5, 0)
+                    card.isEnabled = true
+                } else if sceneManager.isLiveGuiOpen {
+                    card.isEnabled = true
+                } else {
+                    card.isEnabled = false
+                }
+            }
             applySkyAndSun(force: false)
+        } attachments: {
+            Attachment(id: "InspectorCard") {
+                if sceneManager.inspectedBlock != nil || sceneManager.isLiveGuiOpen {
+                    InspectorCardView(
+                        result: sceneManager.inspectedBlock,
+                        liveGuiImage: sceneManager.liveGuiImage,
+                        isLiveGuiOpen: sceneManager.isLiveGuiOpen,
+                        isImmersive: true,
+                        onOpenGui: {
+                            if let r = sceneManager.inspectedBlock {
+                                bridge.sendGuiOpen(x: r.x, y: r.y, z: r.z)
+                            }
+                        },
+                        onCloseGui: { bridge.sendGuiClose() },
+                        onGuiClick: { nx, ny, btn in bridge.sendGuiClick(nx: nx, ny: ny, button: btn) },
+                        onFlyHere: {
+                            if let r = sceneManager.inspectedBlock {
+                                sceneManager.flyImmersiveTo(x: r.x, y: r.y, z: r.z)
+                            }
+                        },
+                        onDismiss: { sceneManager.setInspectedBlock(nil) }
+                    )
+                }
+            }
         }
+        // Quick gaze + single pinch: VR Tap-to-Inspect any block in 1:1 space (tap sky to dismiss)
+        .simultaneousGesture(
+            SpatialTapGesture()
+                .targetedToAnyEntity()
+                .onEnded { value in
+                    if value.entity.name == "ImmersiveGestureTarget" {
+                        sceneManager.setInspectedBlock(nil)
+                        return
+                    }
+                    let localPt = value.convert(value.location3D, from: .local, to: sceneManager.worldRoot)
+                    let worldPt = sceneManager.worldCoordinates(
+                        forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
+                    )
+                    bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z)
+                }
+        )
         // 1-hand pinch & move: grab the 1:1 world and glide smoothly through your base
         .simultaneousGesture(
             DragGesture()
-                .targetedToEntity(gestureTarget)
+                .targetedToAnyEntity()
                 .onChanged { value in
                     if dragStartOffset == nil {
                         dragStartOffset = sceneManager.immersiveFlyOffset
@@ -99,7 +161,7 @@ struct ImmersiveWorldView: View {
         // 2-hand double-pinch & rotate: pivot the 1:1 world smoothly around your standing position
         .simultaneousGesture(
             RotateGesture3D(constrainedToAxis: .y)
-                .targetedToEntity(gestureTarget)
+                .targetedToAnyEntity()
                 .onChanged { value in
                     if rotateStartYaw == nil {
                         rotateStartYaw = sceneManager.immersiveYawRadians

@@ -9,7 +9,12 @@ enum WireMsgType: UInt8 {
     case entityBatch = 0x05
     case telemetryTick = 0x06
     case cameraFocus = 0x07
+    case inspectRequest = 0x08
+    case inspectResponse = 0x09
     case clientPerf = 0x0A
+    case alertBeacons = 0x0B
+    case guiFrame = 0x0C
+    case guiInput = 0x0D
 }
 
 enum RenderLayer: UInt8, CaseIterable, Hashable {
@@ -95,6 +100,54 @@ struct TelemetryTick: Codable, Equatable {
     let originX: Int
     let originY: Int
     let originZ: Int
+}
+
+struct AlertBeacon: Codable, Equatable, Identifiable {
+    let x: Int
+    let y: Int
+    let z: Int
+    let severity: String
+    let kind: String
+    let label: String
+    let detail: String
+
+    var id: String { "\(x),\(y),\(z),\(kind)" }
+}
+
+struct AlertBeaconBatch: Codable {
+    let alerts: [AlertBeacon]
+}
+
+struct InspectRequestPayload: Codable {
+    let dim: Int32
+    let fx: Float
+    let fy: Float
+    let fz: Float
+}
+
+struct InspectResult: Codable, Equatable {
+    let x: Int
+    let y: Int
+    let z: Int
+    let meta: Int
+    let inReach: Bool?
+    let name: String
+    let mod: String
+    let category: String
+    let status: String
+    let statusColor: String
+    let progress: Float
+    let progressText: String
+    let euText: String
+    let lines: [String]
+    let items: [String]
+}
+
+struct GuiFramePacket {
+    let isOpen: Bool
+    let width: Int
+    let height: Int
+    let jpegData: Data
 }
 
 enum WireDecoder {
@@ -238,6 +291,34 @@ enum WireDecoder {
         guard let json = try? JSONEncoder().encode(snapshot) else { return nil }
         var frame = Data(capacity: 5 + json.count)
         frame.append(WireMsgType.clientPerf.rawValue)
+        frame.appendLE(UInt32(json.count))
+        frame.append(json)
+        return frame
+    }
+
+    static func encodeInspectRequest(dim: Int32, fx: Float, fy: Float, fz: Float) -> Data? {
+        let req = InspectRequestPayload(dim: dim, fx: fx, fy: fy, fz: fz)
+        guard let json = try? JSONEncoder().encode(req) else { return nil }
+        var frame = Data(capacity: 5 + json.count)
+        frame.append(WireMsgType.inspectRequest.rawValue)
+        frame.appendLE(UInt32(json.count))
+        frame.append(json)
+        return frame
+    }
+
+    static func decodeGuiFrame(_ payload: Data) -> GuiFramePacket? {
+        guard payload.count >= 5 else { return nil }
+        let isOpen = payload[0] != 0
+        let w = Int(payload.readUInt16LE(at: 1))
+        let h = Int(payload.readUInt16LE(at: 3))
+        let jpeg = payload.count > 5 ? payload.subdata(in: 5..<payload.count) : Data()
+        return GuiFramePacket(isOpen: isOpen, width: w, height: h, jpegData: jpeg)
+    }
+
+    static func encodeGuiInputJson(_ jsonString: String) -> Data? {
+        guard let json = jsonString.data(using: .utf8) else { return nil }
+        var frame = Data(capacity: 5 + json.count)
+        frame.append(WireMsgType.guiInput.rawValue)
         frame.appendLE(UInt32(json.count))
         frame.append(json)
         return frame

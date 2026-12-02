@@ -18,6 +18,15 @@ final class SceneManager: ObservableObject {
     @Published var isControlPanelOpen: Bool = false
     @Published var isImmersiveOpen: Bool = false
     @Published var showPerfHud: Bool = true
+    @Published var showAlertBeacons: Bool = true {
+        didSet {
+            alertBeaconsRoot.isEnabled = showAlertBeacons
+        }
+    }
+    @Published var alertBeacons: [AlertBeacon] = []
+    @Published var inspectedBlock: InspectResult? = nil
+    @Published var isLiveGuiOpen: Bool = false
+    @Published var liveGuiImage: UIImage? = nil
     @Published var tabletopShadowsEnabled: Bool = true
     @Published var immersiveFlyOffset: SIMD3<Float> = SIMD3<Float>(0, -1.6, -4.0)
     @Published var immersiveYawRadians: Float = 0.0
@@ -51,7 +60,14 @@ final class SceneManager: ObservableObject {
     private var drainTimer: Timer?
     private var atlasTexture: TextureResource?
     private var playerBeaconEntity: ModelEntity?
+    private var selectionHighlightEntity: ModelEntity?
     private var lastPlayerWorldPos: SIMD3<Float> = .zero
+    private let alertBeaconsRoot = Entity()
+    private var alertBeaconEntities: [String: Entity] = [:]
+    private let faultBeamMesh = MeshResource.generateBox(size: SIMD3<Float>(0.24, 6.0, 0.24), cornerRadius: 0.08)
+    private let faultDiamondMesh = MeshResource.generateBox(size: SIMD3<Float>(0.78, 0.78, 0.78), cornerRadius: 0.12)
+    private let faultMaterial = UnlitMaterial(color: UIColor(red: 1.0, green: 0.22, blue: 0.18, alpha: 0.92))
+    private let maintenanceMaterial = UnlitMaterial(color: UIColor(red: 1.0, green: 0.65, blue: 0.08, alpha: 0.92))
 
     // Shared materials (reused across all subchunks for 90 fps performance)
     private var opaqueMaterial = PhysicallyBasedMaterial()
@@ -80,6 +96,19 @@ final class SceneManager: ObservableObject {
         beacon.isEnabled = false
         worldRoot.addChild(beacon)
         playerBeaconEntity = beacon
+
+        alertBeaconsRoot.name = "AlertBeaconsRoot"
+        worldRoot.addChild(alertBeaconsRoot)
+
+        // Glowing cyan 3D selection highlight cube for VR Tap-to-Inspect feedback
+        let selMesh = MeshResource.generateBox(size: SIMD3<Float>(1.06, 1.06, 1.06), cornerRadius: 0.04)
+        var selMat = UnlitMaterial(color: UIColor(red: 0.0, green: 0.88, blue: 1.0, alpha: 1.0))
+        selMat.blending = .transparent(opacity: .init(scale: 0.32))
+        let sel = ModelEntity(mesh: selMesh, materials: [selMat])
+        sel.name = "SelectionHighlight"
+        sel.isEnabled = false
+        worldRoot.addChild(sel)
+        selectionHighlightEntity = sel
 
         configureBaseMaterials()
         applyTimeOfDayLighting()
@@ -141,6 +170,89 @@ final class SceneManager: ObservableObject {
         immersiveFlyOffset = SIMD3<Float>(-local.x, -local.y - 1.6, -local.z - 2.5)
     }
 
+    func flyImmersiveTo(x: Int, y: Int, z: Int) {
+        let local = SIMD3<Float>(Float(x), Float(y), Float(z)) - worldOrigin
+        immersiveYawRadians = 0.0
+        immersiveFlyOffset = SIMD3<Float>(-local.x - 0.5, -local.y - 1.6, -local.z - 3.0)
+    }
+
+    func worldCoordinates(forWorldRootLocalPoint localPoint: SIMD3<Float>) -> SIMD3<Float> {
+        localPoint + worldOrigin
+    }
+
+    func localPositionInWorldRoot(x: Int, y: Int, z: Int) -> SIMD3<Float> {
+        SIMD3<Float>(
+            Float(x) + 0.5 - worldOrigin.x,
+            Float(y) + 0.5 - worldOrigin.y,
+            Float(z) + 0.5 - worldOrigin.z
+        )
+    }
+
+    func setInspectedBlock(_ result: InspectResult?) {
+        inspectedBlock = result
+        guard let sel = selectionHighlightEntity else { return }
+        if let r = result {
+            sel.position = localPositionInWorldRoot(x: r.x, y: r.y, z: r.z)
+            sel.isEnabled = true
+        } else {
+            sel.isEnabled = false
+        }
+    }
+
+    func updateLiveGuiFrame(_ packet: GuiFramePacket) {
+        if !packet.isOpen {
+            isLiveGuiOpen = false
+            liveGuiImage = nil
+            return
+        }
+        if let img = UIImage(data: packet.jpegData) {
+            liveGuiImage = img
+            if !isLiveGuiOpen {
+                isLiveGuiOpen = true
+            }
+        }
+    }
+
+    func updateAlertBeacons(_ alerts: [AlertBeacon]) {
+        if alertBeacons != alerts {
+            alertBeacons = alerts
+        }
+        let activeIds = Set(alerts.map { $0.id })
+        for (id, entity) in alertBeaconEntities where !activeIds.contains(id) {
+            entity.removeFromParent()
+            alertBeaconEntities.removeValue(forKey: id)
+        }
+        for alert in alerts {
+            let pos = SIMD3<Float>(
+                Float(alert.x) + 0.5 - worldOrigin.x,
+                Float(alert.y) + 1.0 - worldOrigin.y,
+                Float(alert.z) + 0.5 - worldOrigin.z
+            )
+            if let existing = alertBeaconEntities[alert.id] {
+                existing.position = pos
+            } else {
+                let mat = alert.severity == "fault" ? faultMaterial : maintenanceMaterial
+                let group = Entity()
+                group.name = "Alert_\(alert.id)"
+                group.position = pos
+
+                let beam = ModelEntity(mesh: faultBeamMesh, materials: [mat])
+                beam.position = SIMD3<Float>(0, 3.0, 0)
+                group.addChild(beam)
+
+                let diamond = ModelEntity(mesh: faultDiamondMesh, materials: [mat])
+                diamond.position = SIMD3<Float>(0, 6.6, 0)
+                let q1 = simd_quatf(angle: .pi / 4, axis: SIMD3<Float>(1, 0, 0))
+                let q2 = simd_quatf(angle: .pi / 4, axis: SIMD3<Float>(0, 0, 1))
+                diamond.orientation = q1 * q2
+                group.addChild(diamond)
+
+                alertBeaconsRoot.addChild(group)
+                alertBeaconEntities[alert.id] = group
+            }
+        }
+    }
+
     func updatePlayerBeacon(x: Float, y: Float, z: Float, yawDeg: Float) {
         lastPlayerWorldPos = SIMD3<Float>(x, y, z)
         guard let beacon = playerBeaconEntity else { return }
@@ -182,6 +294,18 @@ final class SceneManager: ObservableObject {
             worldOrigin = origin
             for (key, entity) in entities {
                 entity.position = subchunkPosition(for: key)
+            }
+            for alert in alertBeacons {
+                if let entity = alertBeaconEntities[alert.id] {
+                    entity.position = SIMD3<Float>(
+                        Float(alert.x) + 0.5 - worldOrigin.x,
+                        Float(alert.y) + 1.0 - worldOrigin.y,
+                        Float(alert.z) + 0.5 - worldOrigin.z
+                    )
+                }
+            }
+            if let r = inspectedBlock, let sel = selectionHighlightEntity {
+                sel.position = localPositionInWorldRoot(x: r.x, y: r.y, z: r.z)
             }
         }
     }
@@ -303,15 +427,28 @@ final class SceneManager: ObservableObject {
         }
 
         let mat = material(for: key.layer)
+        let targetEntity: ModelEntity
         if let existing = entities[key] {
             existing.model?.mesh = mesh
             existing.model?.materials = [mat]
+            targetEntity = existing
         } else {
             let entity = ModelEntity(mesh: mesh, materials: [mat])
             entity.position = subchunkPosition(for: key)
             entity.isEnabled = Int(key.cy) <= maxSubchunkY
+            entity.components.set(InputTargetComponent())
             worldRoot.addChild(entity)
             entities[key] = entity
+            targetEntity = entity
+        }
+        // Generate exact static mesh collision off the main thread so VR gaze-tap hits the exact block face at 90 fps
+        let meshForCollision = mesh
+        Task.detached(priority: .utility) {
+            if let shape = try? await ShapeResource.generateStaticMesh(from: meshForCollision) {
+                await MainActor.run {
+                    targetEntity.collision = CollisionComponent(shapes: [shape], isStatic: true)
+                }
+            }
         }
         triangleCounts[key] = packet.indices.count / 3
     }
