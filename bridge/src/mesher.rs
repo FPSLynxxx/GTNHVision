@@ -101,13 +101,16 @@ impl BlockCell {
     }
 }
 
-/// 16x16x16 subchunk block grid indexed as `y * 256 + z * 16 + x`.
+/// 16x16x16 subchunk block grid indexed as `y * 256 + z * 16 + x`,
+/// plus Minecraft `SkyLight` (0..15) and `BlockLight` (0..15) nibbles for baked lighting & AO.
 pub struct SubchunkGrid {
     pub dim: i32,
     pub cx: i32,
     pub cy: i32,
     pub cz: i32,
     pub cells: Vec<Option<BlockCell>>,
+    pub sky_light: Vec<u8>,
+    pub block_light: Vec<u8>,
 }
 
 impl SubchunkGrid {
@@ -118,6 +121,8 @@ impl SubchunkGrid {
             cy,
             cz,
             cells: vec![None; 16 * 16 * 16],
+            sky_light: vec![15; 16 * 16 * 16],
+            block_light: vec![0; 16 * 16 * 16],
         }
     }
 
@@ -132,6 +137,22 @@ impl SubchunkGrid {
     }
 
     #[inline]
+    pub fn set_light(&mut self, x: usize, y: usize, z: usize, sky: u8, block: u8) {
+        let i = Self::idx(x, y, z);
+        self.sky_light[i] = sky;
+        self.block_light[i] = block;
+    }
+
+    #[inline]
+    pub fn get_light(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        if !(0..16).contains(&x) || !(0..16).contains(&y) || !(0..16).contains(&z) {
+            return (15, 0);
+        }
+        let i = Self::idx(x as usize, y as usize, z as usize);
+        (self.sky_light[i], self.block_light[i])
+    }
+
+    #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> Option<BlockCell> {
         if !(0..16).contains(&x) || !(0..16).contains(&y) || !(0..16).contains(&z) {
             return None;
@@ -140,10 +161,11 @@ impl SubchunkGrid {
     }
 }
 
-/// Compiles a 16x16x16 subchunk into per-layer face-culled meshes + non-cube TileEntity primitives.
+/// Compiles a 16x16x16 subchunk into per-layer face-culled meshes + non-cube TileEntity primitives,
+/// routing Opaque faces into baked SkyLight / BlockLight / Voxel AO light tiers.
 pub fn mesh_subchunk(grid: &SubchunkGrid, atlas: &TextureAtlas) -> Vec<SubchunkMesh> {
-    let mut layer_verts: [Vec<Vertex32>; 6] = Default::default();
-    let mut layer_idxs: [Vec<u32>; 6] = Default::default();
+    let mut layer_verts: [Vec<Vertex32>; RenderLayer::COUNT] = Default::default();
+    let mut layer_idxs: [Vec<u32>; RenderLayer::COUNT] = Default::default();
 
     for y in 0..16i32 {
         for z in 0..16i32 {
@@ -151,6 +173,11 @@ pub fn mesh_subchunk(grid: &SubchunkGrid, atlas: &TextureAtlas) -> Vec<SubchunkM
                 let Some(cell) = grid.get(x, y, z) else {
                     continue;
                 };
+                if cell.shape == BlockShape::Cube && cell.layer == RenderLayer::Opaque {
+                    emit_cube_lit(grid, x, y, z, cell, atlas, &mut layer_verts, &mut layer_idxs);
+                    continue;
+                }
+
                 let li = cell.layer as usize;
                 let verts = &mut layer_verts[li];
                 let idxs = &mut layer_idxs[li];
@@ -223,6 +250,72 @@ pub fn mesh_subchunk(grid: &SubchunkGrid, atlas: &TextureAtlas) -> Vec<SubchunkM
         }
     }
     out
+}
+
+/// Emits an Opaque cube with real Minecraft SkyLight, BlockLight, and 4-neighbor Voxel AO
+/// routed into `Opaque` (sunlit), `OpaqueShaded` (AO/shadow), `OpaqueTorchlit` (warm interior), or `OpaqueDark` (cave).
+fn emit_cube_lit(
+    grid: &SubchunkGrid,
+    x: i32,
+    y: i32,
+    z: i32,
+    cell: BlockCell,
+    atlas: &TextureAtlas,
+    layer_verts: &mut [Vec<Vertex32>; RenderLayer::COUNT],
+    layer_idxs: &mut [Vec<u32>; RenderLayer::COUNT],
+) {
+    let fx = x as f32;
+    let fy = y as f32;
+    let fz = z as f32;
+
+    let neighbors: [([i32; 3], [f32; 3], u16, [[f32; 3]; 4]); 6] = [
+        ([0, 1, 0], [0.0, 1.0, 0.0], cell.tile_top, [[fx, fy + 1.0, fz + 1.0], [fx + 1.0, fy + 1.0, fz + 1.0], [fx + 1.0, fy + 1.0, fz], [fx, fy + 1.0, fz]]),
+        ([0, -1, 0], [0.0, -1.0, 0.0], cell.tile_bottom, [[fx, fy, fz], [fx + 1.0, fy, fz], [fx + 1.0, fy, fz + 1.0], [fx, fy, fz + 1.0]]),
+        ([1, 0, 0], [1.0, 0.0, 0.0], cell.tile_side, [[fx + 1.0, fy, fz + 1.0], [fx + 1.0, fy, fz], [fx + 1.0, fy + 1.0, fz], [fx + 1.0, fy + 1.0, fz + 1.0]]),
+        ([-1, 0, 0], [-1.0, 0.0, 0.0], cell.tile_side, [[fx, fy, fz], [fx, fy, fz + 1.0], [fx, fy + 1.0, fz + 1.0], [fx, fy + 1.0, fz]]),
+        ([0, 0, 1], [0.0, 0.0, 1.0], cell.tile_side, [[fx, fy, fz + 1.0], [fx + 1.0, fy, fz + 1.0], [fx + 1.0, fy + 1.0, fz + 1.0], [fx, fy + 1.0, fz + 1.0]]),
+        ([0, 0, -1], [0.0, 0.0, -1.0], cell.tile_side, [[fx + 1.0, fy, fz], [fx, fy, fz], [fx, fy + 1.0, fz], [fx + 1.0, fy + 1.0, fz]]),
+    ];
+
+    for (off, normal, tile, corners) in neighbors {
+        let nx = x + off[0];
+        let ny = y + off[1];
+        let nz = z + off[2];
+        if matches!(grid.get(nx, ny, nz), Some(n) if n.is_opaque_occluder()) {
+            continue;
+        }
+
+        // Sample Minecraft SkyLight & BlockLight in the adjacent air voxel
+        let (sky, block) = grid.get_light(nx, ny, nz);
+
+        // Compute 4-neighbor Voxel Ambient Occlusion around the face plane
+        let mut ao_occluders = 0u8;
+        let tangents: [[i32; 3]; 4] = if off[1] != 0 {
+            [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
+        } else if off[0] != 0 {
+            [[0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+        } else {
+            [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]]
+        };
+        for t in tangents {
+            if matches!(grid.get(nx + t[0], ny + t[1], nz + t[2]), Some(n) if n.is_opaque_occluder()) {
+                ao_occluders += 1;
+            }
+        }
+
+        let target_layer = if block >= 7 && sky < 12 {
+            RenderLayer::OpaqueTorchlit
+        } else if sky <= 4 && block <= 6 {
+            RenderLayer::OpaqueDark
+        } else if sky <= 10 || ao_occluders >= 2 || off[1] == -1 {
+            RenderLayer::OpaqueShaded
+        } else {
+            RenderLayer::Opaque
+        };
+
+        let li = target_layer as usize;
+        push_quad(&mut layer_verts[li], &mut layer_idxs[li], corners, normal, atlas.tile_uv(tile));
+    }
 }
 
 fn emit_cube(
@@ -486,8 +579,8 @@ mod tests {
         grid.set(4, 4, 4, Some(BlockCell::cube(TileId::Stone as u16, RenderLayer::Opaque)));
         grid.set(5, 4, 4, Some(BlockCell::cube(TileId::Stone as u16, RenderLayer::Opaque)));
         let meshes = mesh_subchunk(&grid, &atlas);
-        assert_eq!(meshes.len(), 1);
+        let total_indices: usize = meshes.iter().map(|m| m.indices.len()).sum();
         // 2 cubes = 12 faces total, minus 2 shared interior faces = 10 faces = 20 triangles = 60 indices
-        assert_eq!(meshes[0].indices.len(), 60);
+        assert_eq!(total_indices, 60);
     }
 }

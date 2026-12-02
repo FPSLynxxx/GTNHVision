@@ -19,16 +19,25 @@ pub enum RenderLayer {
     EuPower = 3,
     GtPipe = 4,
     Ae2Network = 5,
+    Emissive = 6,
+    OpaqueShaded = 7,
+    OpaqueTorchlit = 8,
+    OpaqueDark = 9,
 }
 
 impl RenderLayer {
-    pub const ALL: [RenderLayer; 6] = [
+    pub const COUNT: usize = 10;
+    pub const ALL: [RenderLayer; 10] = [
         RenderLayer::Opaque,
         RenderLayer::Cutout,
         RenderLayer::Translucent,
         RenderLayer::EuPower,
         RenderLayer::GtPipe,
         RenderLayer::Ae2Network,
+        RenderLayer::Emissive,
+        RenderLayer::OpaqueShaded,
+        RenderLayer::OpaqueTorchlit,
+        RenderLayer::OpaqueDark,
     ];
 }
 

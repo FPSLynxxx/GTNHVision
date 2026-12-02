@@ -15,12 +15,16 @@ final class SceneManager: ObservableObject {
     @Published var yawRadians: Float = 0.0
     @Published var isImmersiveOpen: Bool = false
     @Published var showPerfHud: Bool = true
+    @Published var tabletopShadowsEnabled: Bool = true
+    @Published var timeOfDay: TimeOfDay = .day {
+        didSet {
+            if oldValue != timeOfDay {
+                applyTimeOfDayLighting()
+            }
+        }
+    }
     var pendingMeshCount: Int { pendingPackets.count }
 
-    func resetDioramaView() {
-        dioramaScale = 0.0068
-        yawRadians = 0.0
-    }
     @Published var xrayFilter: XRayFilter = .off {
         didSet {
             if oldValue != xrayFilter {
@@ -40,34 +44,17 @@ final class SceneManager: ObservableObject {
     private var triangleCounts: [SubchunkKey: Int] = [:]
     private var pendingPackets: [NearSubchunkPacket] = []
     private var drainTimer: Timer?
+    private var atlasTexture: TextureResource?
 
-    // Shared materials (strictly <= 4 instances across the entire scene)
-    private var opaqueMaterial: PhysicallyBasedMaterial = {
-        var m = PhysicallyBasedMaterial()
-        m.roughness = .init(floatLiteral: 0.90)
-        m.metallic = .init(floatLiteral: 0.0)
-        return m
-    }()
-
-    private var translucentMaterial: PhysicallyBasedMaterial = {
-        var m = PhysicallyBasedMaterial()
-        m.roughness = .init(floatLiteral: 0.25)
-        m.metallic = .init(floatLiteral: 0.0)
-        m.blending = .transparent(opacity: .init(scale: 0.58))
-        return m
-    }()
-
-    private var xrayDimmedMaterial: PhysicallyBasedMaterial = {
-        var m = PhysicallyBasedMaterial()
-        m.roughness = .init(floatLiteral: 0.95)
-        m.metallic = .init(floatLiteral: 0.0)
-        m.blending = .transparent(opacity: .init(scale: 0.12))
-        return m
-    }()
-
-    private var infraHighlightMaterial: UnlitMaterial = {
-        UnlitMaterial(color: .white)
-    }()
+    // Shared materials (reused across all subchunks for 90 fps performance)
+    private var opaqueMaterial = PhysicallyBasedMaterial()
+    private var opaqueShadedMaterial = PhysicallyBasedMaterial()
+    private var opaqueTorchlitMaterial = PhysicallyBasedMaterial()
+    private var opaqueDarkMaterial = PhysicallyBasedMaterial()
+    private var emissiveMaterial = UnlitMaterial(color: .white)
+    private var translucentMaterial = PhysicallyBasedMaterial()
+    private var xrayDimmedMaterial = PhysicallyBasedMaterial()
+    private var infraHighlightMaterial = UnlitMaterial(color: .white)
 
     private var worldOrigin: SIMD3<Float> = .zero
 
@@ -76,12 +63,43 @@ final class SceneManager: ObservableObject {
         dioramaContainer.name = "DioramaContainer"
         immersiveContainer.name = "FullScaleContainer"
         dioramaContainer.addChild(worldRoot)
+
+        configureBaseMaterials()
+        applyTimeOfDayLighting()
+
         // Drain up to 6 subchunk mesh uploads per tick (~60Hz) to avoid 90fps frame spikes
         drainTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.flushPendingMeshes(limit: 6)
             }
         }
+    }
+
+    private func configureBaseMaterials() {
+        opaqueMaterial.roughness = .init(floatLiteral: 0.90)
+        opaqueMaterial.metallic = .init(floatLiteral: 0.0)
+
+        opaqueShadedMaterial.roughness = .init(floatLiteral: 0.94)
+        opaqueShadedMaterial.metallic = .init(floatLiteral: 0.0)
+
+        opaqueTorchlitMaterial.roughness = .init(floatLiteral: 0.88)
+        opaqueTorchlitMaterial.metallic = .init(floatLiteral: 0.0)
+
+        opaqueDarkMaterial.roughness = .init(floatLiteral: 0.96)
+        opaqueDarkMaterial.metallic = .init(floatLiteral: 0.0)
+
+        translucentMaterial.roughness = .init(floatLiteral: 0.22)
+        translucentMaterial.metallic = .init(floatLiteral: 0.0)
+        translucentMaterial.blending = .transparent(opacity: .init(scale: 0.58))
+
+        xrayDimmedMaterial.roughness = .init(floatLiteral: 0.95)
+        xrayDimmedMaterial.metallic = .init(floatLiteral: 0.0)
+        xrayDimmedMaterial.blending = .transparent(opacity: .init(scale: 0.12))
+    }
+
+    func resetDioramaView() {
+        dioramaScale = 0.0068
+        yawRadians = 0.0
     }
 
     func attachToDiorama() {
@@ -111,15 +129,8 @@ final class SceneManager: ObservableObject {
               let texture = try? TextureResource(image: cgImage, options: .init(semantic: .color)) else {
             return
         }
-
-        let baseColor = PhysicallyBasedMaterial.BaseColor(texture: .init(texture))
-        opaqueMaterial.baseColor = baseColor
-        translucentMaterial.baseColor = baseColor
-        xrayDimmedMaterial.baseColor = baseColor
-        infraHighlightMaterial.color = .init(texture: .init(texture))
-
-        // Re-apply updated shared materials to any already-mounted entities
-        applyXRayMaterials()
+        atlasTexture = texture
+        applyTimeOfDayLighting()
     }
 
     func enqueueSubchunk(_ packet: NearSubchunkPacket) {
@@ -135,6 +146,59 @@ final class SceneManager: ObservableObject {
         triangleCounts.removeAll()
         activeEntitiesCount = 0
         activeTriangles = 0
+    }
+
+    private func applyTimeOfDayLighting() {
+        let texParam: MaterialParameters.Texture? = atlasTexture.map { .init($0) }
+
+        let (dayTint, shadeTint, torchTint, torchEmissive, darkTint): (UIColor, UIColor, UIColor, Float, UIColor) = {
+            switch timeOfDay {
+            case .day:
+                return (
+                    UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+                    UIColor(red: 0.68, green: 0.70, blue: 0.76, alpha: 1.0),
+                    UIColor(red: 1.0, green: 0.90, blue: 0.74, alpha: 1.0),
+                    0.22,
+                    UIColor(red: 0.34, green: 0.36, blue: 0.42, alpha: 1.0)
+                )
+            case .sunset:
+                return (
+                    UIColor(red: 1.0, green: 0.84, blue: 0.68, alpha: 1.0),
+                    UIColor(red: 0.58, green: 0.50, blue: 0.58, alpha: 1.0),
+                    UIColor(red: 1.0, green: 0.86, blue: 0.64, alpha: 1.0),
+                    0.34,
+                    UIColor(red: 0.26, green: 0.24, blue: 0.34, alpha: 1.0)
+                )
+            case .night:
+                return (
+                    UIColor(red: 0.36, green: 0.42, blue: 0.60, alpha: 1.0),
+                    UIColor(red: 0.22, green: 0.26, blue: 0.40, alpha: 1.0),
+                    UIColor(red: 1.0, green: 0.84, blue: 0.58, alpha: 1.0),
+                    0.48,
+                    UIColor(red: 0.14, green: 0.16, blue: 0.24, alpha: 1.0)
+                )
+            }
+        }()
+
+        opaqueMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: dayTint, texture: texParam)
+        opaqueShadedMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: shadeTint, texture: texParam)
+        opaqueTorchlitMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: torchTint, texture: texParam)
+        opaqueTorchlitMaterial.emissiveColor = PhysicallyBasedMaterial.EmissiveColor(
+            color: UIColor(red: 1.0, green: 0.78, blue: 0.44, alpha: 1.0),
+            texture: texParam
+        )
+        opaqueTorchlitMaterial.emissiveIntensity = torchEmissive
+
+        opaqueDarkMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: darkTint, texture: texParam)
+        translucentMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: dayTint, texture: texParam)
+        xrayDimmedMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: .white, texture: texParam)
+
+        if let texParam {
+            emissiveMaterial.color = .init(tint: .white, texture: texParam)
+            infraHighlightMaterial.color = .init(tint: .white, texture: texParam)
+        }
+
+        applyXRayMaterials()
     }
 
     private func flushPendingMeshes(limit: Int) {
@@ -202,6 +266,14 @@ final class SceneManager: ObservableObject {
             switch layer {
             case .translucent:
                 return translucentMaterial
+            case .emissive:
+                return emissiveMaterial
+            case .opaqueShaded:
+                return opaqueShadedMaterial
+            case .opaqueTorchlit:
+                return opaqueTorchlitMaterial
+            case .opaqueDark:
+                return opaqueDarkMaterial
             default:
                 return opaqueMaterial
             }

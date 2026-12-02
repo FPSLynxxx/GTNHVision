@@ -12,6 +12,7 @@ struct DioramaView: View {
     @State private var pinchStartScale: Float = 0.0068
     @State private var frameSub: EventSubscription?
     @State private var didOpenControls: Bool = false
+    @State private var tabletopSun: DirectionalLight?
 
     var body: some View {
         RealityView { content in
@@ -20,6 +21,13 @@ struct DioramaView: View {
                 content.add(sceneManager.dioramaContainer)
             }
             updateDioramaTransform()
+
+            // Tabletop sun light with crisp miniature shadows
+            let sun = DirectionalLight()
+            sun.name = "TabletopSun"
+            content.add(sun)
+            tabletopSun = sun
+            updateTabletopSun(sun)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
                 if !sceneManager.isImmersiveOpen {
@@ -39,6 +47,9 @@ struct DioramaView: View {
                 sceneManager.attachToDiorama()
             }
             updateDioramaTransform()
+            if let sun = tabletopSun {
+                updateTabletopSun(sun)
+            }
         }
         .onAppear {
             if !didOpenControls {
@@ -102,5 +113,27 @@ struct DioramaView: View {
             rotation: rotY,
             translation: SIMD3<Float>(0, -0.06, 0)
         )
+    }
+
+    private func updateTabletopSun(_ sun: DirectionalLight) {
+        switch sceneManager.timeOfDay {
+        case .day:
+            sun.light.intensity = 2200
+            sun.light.color = .white
+            sun.look(at: .zero, from: SIMD3<Float>(0.6, 1.4, 0.7), relativeTo: nil)
+        case .sunset:
+            sun.light.intensity = 1600
+            sun.light.color = UIColor(red: 1.0, green: 0.72, blue: 0.48, alpha: 1.0)
+            sun.look(at: .zero, from: SIMD3<Float>(1.4, 0.45, 0.4), relativeTo: nil)
+        case .night:
+            sun.light.intensity = 550
+            sun.light.color = UIColor(red: 0.58, green: 0.68, blue: 1.0, alpha: 1.0)
+            sun.look(at: .zero, from: SIMD3<Float>(-0.8, 1.2, -0.6), relativeTo: nil)
+        }
+        if sceneManager.tabletopShadowsEnabled {
+            sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 2.5, depthBias: 0.004)
+        } else {
+            sun.shadow = nil
+        }
     }
 }

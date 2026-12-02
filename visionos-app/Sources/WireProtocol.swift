@@ -18,6 +18,18 @@ enum RenderLayer: UInt8, CaseIterable, Hashable {
     case euPower = 3
     case gtPipe = 4
     case ae2Network = 5
+    case emissive = 6
+    case opaqueShaded = 7
+    case opaqueTorchlit = 8
+    case opaqueDark = 9
+}
+
+enum TimeOfDay: String, CaseIterable, Identifiable {
+    case day = "Day"
+    case sunset = "Sunset"
+    case night = "Night"
+
+    var id: String { rawValue }
 }
 
 enum XRayFilter: String, CaseIterable, Identifiable {

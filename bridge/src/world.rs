@@ -391,9 +391,12 @@ fn classify_block(
         return Some(BlockCell::conduit(TileId::GtSteelPipe as u16, RenderLayer::GtPipe));
     }
 
-    // 3. Non-cube architectural & decorative block shapes
+    // 3. Emissive light sources & non-cube architectural shapes
     if block_part.contains("torch") || block_part.contains("lantern") {
-        return Some(BlockCell::shaped(TileId::Torch as u16, RenderLayer::Opaque, BlockShape::Torch));
+        return Some(BlockCell::shaped(TileId::Torch as u16, RenderLayer::Emissive, BlockShape::Torch));
+    }
+    if block_part.contains("lava") || block_part.contains("glowstone") || block_part.contains("sea_lantern") || block_part.contains("lamp") {
+        return Some(BlockCell::cube(tile, RenderLayer::Emissive));
     }
     if block_part.contains("slab") {
         let shape = if (meta & 8) != 0 { BlockShape::SlabTop } else { BlockShape::SlabBottom };
@@ -575,6 +578,14 @@ fn decode_mca_chunk(
             Some(NbtVal::ByteArray(b)) if b.len() >= 2048 => Some(b),
             _ => None,
         };
+        let sky_light_nibble = match map.get("SkyLight") {
+            Some(NbtVal::ByteArray(b)) if b.len() >= 2048 => Some(b),
+            _ => None,
+        };
+        let block_light_nibble = match map.get("BlockLight") {
+            Some(NbtVal::ByteArray(b)) if b.len() >= 2048 => Some(b),
+            _ => None,
+        };
 
         let mut grid = SubchunkGrid::new(0, cx, cy, cz);
         let mut non_empty = false;
@@ -611,6 +622,9 @@ fn decode_mca_chunk(
             let te_info = te_by_pos.get(&(wx, wy, wz));
 
             let meta = data_nibble.map(|d| nibble(d, idx)).unwrap_or(0);
+            let sky_l = sky_light_nibble.map(|s| nibble(s, idx)).unwrap_or(15);
+            let blk_l = block_light_nibble.map(|b| nibble(b, idx)).unwrap_or(0);
+            grid.set_light(x, y, z, sky_l, blk_l);
             if let Some(cell) = classify_block(block_id, meta, id_to_name, atlas, te_info) {
                 grid.set(x, y, z, Some(cell));
                 non_empty = true;

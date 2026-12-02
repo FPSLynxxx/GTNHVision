@@ -104,6 +104,49 @@ struct ControlPanelView: View {
 
             Divider()
 
+            // Section 2b: Lighting & Time of Day (Day / Sunset / Night + Tabletop Shadows)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Lighting & Sky")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    Button {
+                        sceneManager.tabletopShadowsEnabled.toggle()
+                    } label: {
+                        Text(sceneManager.tabletopShadowsEnabled ? "Shadows: On" : "Shadows: Off")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 28)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(sceneManager.tabletopShadowsEnabled ? Color.teal : Color.gray.opacity(0.35))
+                    .hoverEffect(.highlight)
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(TimeOfDay.allCases) { tod in
+                        let active = sceneManager.timeOfDay == tod
+                        Button {
+                            sceneManager.timeOfDay = tod
+                        } label: {
+                            Text(tod.rawValue)
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.white)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(active ? Color.orange : Color.gray.opacity(0.35))
+                        .hoverEffect(.highlight)
+                    }
+                }
+            }
+
+            Divider()
+
             // Section 3: X-Ray Infrastructure Filters
             VStack(alignment: .leading, spacing: 8) {
                 Text("X-Ray Filter")
