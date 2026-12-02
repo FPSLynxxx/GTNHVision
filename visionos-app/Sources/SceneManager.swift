@@ -51,7 +51,7 @@ final class SceneManager: ObservableObject {
     private var opaqueShadedMaterial = PhysicallyBasedMaterial()
     private var opaqueTorchlitMaterial = PhysicallyBasedMaterial()
     private var opaqueDarkMaterial = PhysicallyBasedMaterial()
-    private var emissiveMaterial = UnlitMaterial(color: .white)
+    private var emissiveMaterial = PhysicallyBasedMaterial()
     private var translucentMaterial = PhysicallyBasedMaterial()
     private var xrayDimmedMaterial = PhysicallyBasedMaterial()
     private var infraHighlightMaterial = UnlitMaterial(color: .white)
@@ -60,6 +60,7 @@ final class SceneManager: ObservableObject {
 
     init() {
         worldRoot.name = "GTNHWorldRoot"
+        worldRoot.components.set(GroundingShadowComponent(castsShadow: true))
         dioramaContainer.name = "DioramaContainer"
         immersiveContainer.name = "FullScaleContainer"
         dioramaContainer.addChild(worldRoot)
@@ -76,17 +77,28 @@ final class SceneManager: ObservableObject {
     }
 
     private func configureBaseMaterials() {
+        // Alpha cutout (opacityThreshold = 0.5) eliminates black outlines around transparent pixels
+        // on torches, leaves, glass frames, crop sticks, and modded TileEntities!
         opaqueMaterial.roughness = .init(floatLiteral: 0.90)
         opaqueMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueMaterial.opacityThreshold = 0.5
 
         opaqueShadedMaterial.roughness = .init(floatLiteral: 0.94)
         opaqueShadedMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueShadedMaterial.opacityThreshold = 0.5
 
         opaqueTorchlitMaterial.roughness = .init(floatLiteral: 0.88)
         opaqueTorchlitMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueTorchlitMaterial.opacityThreshold = 0.5
 
         opaqueDarkMaterial.roughness = .init(floatLiteral: 0.96)
         opaqueDarkMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueDarkMaterial.opacityThreshold = 0.5
+
+        emissiveMaterial.roughness = .init(floatLiteral: 1.0)
+        emissiveMaterial.metallic = .init(floatLiteral: 0.0)
+        emissiveMaterial.opacityThreshold = 0.5
+        emissiveMaterial.emissiveIntensity = 1.6
 
         translucentMaterial.roughness = .init(floatLiteral: 0.22)
         translucentMaterial.metallic = .init(floatLiteral: 0.0)
@@ -190,11 +202,12 @@ final class SceneManager: ObservableObject {
         opaqueTorchlitMaterial.emissiveIntensity = torchEmissive
 
         opaqueDarkMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: darkTint, texture: texParam)
+        emissiveMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: .white, texture: texParam)
+        emissiveMaterial.emissiveColor = PhysicallyBasedMaterial.EmissiveColor(color: .white, texture: texParam)
         translucentMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: dayTint, texture: texParam)
         xrayDimmedMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: .white, texture: texParam)
 
         if let texParam {
-            emissiveMaterial.color = .init(tint: .white, texture: texParam)
             infraHighlightMaterial.color = .init(tint: .white, texture: texParam)
         }
 

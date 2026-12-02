@@ -59,6 +59,7 @@ pub struct TextureAtlas {
     pub tile_px: u16,
     pub tiles_per_row: u16,
     pub png_bytes: Vec<u8>,
+    pub tile_names: Vec<String>,
     pub name_to_tile: HashMap<String, u16>,
     /// Lowercase `(modid -> Vec<(normalized_path_stem, tile_idx)>)` for fuzzy modded matching
     mod_textures: HashMap<String, Vec<(String, u16)>>,
@@ -71,6 +72,7 @@ impl TextureAtlas {
     /// razor-sharp Minecraft pixel art without linear blur.
     pub fn build(mods_dir: Option<&Path>, vanilla_jar: Option<&Path>) -> Result<Self> {
         let mut raw_tiles: Vec<RgbaImage> = Vec::new();
+        let mut tile_names: Vec<String> = Vec::new();
         let mut name_to_tile: HashMap<String, u16> = HashMap::new();
         let mut mod_textures: HashMap<String, Vec<(String, u16)>> = HashMap::new();
         let mut stem_to_tile: HashMap<String, u16> = HashMap::new();
@@ -122,13 +124,14 @@ impl TextureAtlas {
         for (id, name, img) in builtins {
             debug_assert_eq!(raw_tiles.len(), id as usize);
             raw_tiles.push(img);
+            tile_names.push(name.to_string());
             name_to_tile.insert(name.to_ascii_lowercase(), id as u16);
         }
 
         // 1b. Replace procedural vanilla tiles with REAL Minecraft 1.7.10 textures from client jar if available!
         if let Some(jar_path) = vanilla_jar {
             if jar_path.is_file() {
-                ingest_vanilla_jar_textures(jar_path, &mut raw_tiles, &mut name_to_tile);
+                ingest_vanilla_jar_textures(jar_path, &mut raw_tiles, &mut tile_names, &mut name_to_tile);
             } else {
                 warn!("Vanilla jar {:?} not found; using procedural vanilla fallbacks", jar_path);
             }
@@ -140,6 +143,7 @@ impl TextureAtlas {
                 ingest_mod_jar_textures(
                     dir,
                     &mut raw_tiles,
+                    &mut tile_names,
                     &mut name_to_tile,
                     &mut mod_textures,
                     &mut stem_to_tile,
@@ -194,6 +198,7 @@ impl TextureAtlas {
             tile_px: tile_px as u16,
             tiles_per_row: tiles_per_row as u16,
             png_bytes,
+            tile_names,
             name_to_tile,
             mod_textures,
             stem_to_tile,
@@ -346,6 +351,7 @@ fn normalize_token(s: &str) -> String {
 fn ingest_vanilla_jar_textures(
     jar_path: &Path,
     raw_tiles: &mut Vec<RgbaImage>,
+    tile_names: &mut Vec<String>,
     name_to_tile: &mut HashMap<String, u16>,
 ) {
     let Ok(file) = File::open(jar_path) else { return };
@@ -421,6 +427,7 @@ fn ingest_vanilla_jar_textures(
             if !name_to_tile.contains_key(&key) {
                 let idx = raw_tiles.len() as u16;
                 raw_tiles.push(tile);
+                tile_names.push(key.clone());
                 name_to_tile.insert(key, idx);
                 added += 1;
             }
@@ -435,6 +442,7 @@ fn ingest_vanilla_jar_textures(
 fn ingest_mod_jar_textures(
     mods_dir: &Path,
     raw_tiles: &mut Vec<RgbaImage>,
+    tile_names: &mut Vec<String>,
     name_to_tile: &mut HashMap<String, u16>,
     mod_textures: &mut HashMap<String, Vec<(String, u16)>>,
     stem_to_tile: &mut HashMap<String, u16>,
@@ -496,6 +504,7 @@ fn ingest_mod_jar_textures(
                 if !name_to_tile.contains_key(&key) {
                     let idx = raw_tiles.len() as u16;
                     raw_tiles.push(cropped);
+                    tile_names.push(name.clone());
                     name_to_tile.insert(key, idx);
                     let norm = normalize_token(&stem_raw);
                     if norm.len() >= 3 {

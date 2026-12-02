@@ -241,9 +241,11 @@ pub fn load_gtnh_world(
 
     let mut top_blocks: Vec<_> = block_name_counts.into_iter().collect();
     top_blocks.sort_by(|a, b| b.1.cmp(&a.1));
-    info!("Top 20 block registry names in base:");
+    info!("Top 20 block registry names in base (with resolved atlas tile):");
     for (name, cnt) in top_blocks.into_iter().take(20) {
-        info!("  {:>7}  {}", cnt, name);
+        let (tile_idx, matched) = atlas.resolve_registry_name(&name);
+        let tile_label = atlas.tile_names.get(tile_idx as usize).map(String::as_str).unwrap_or("?");
+        info!("  {:>7}  {:36} -> [{}] {} (matched={})", cnt, name, tile_idx, tile_label, matched);
     }
     let mut top_tes: Vec<_> = te_id_counts.into_iter().collect();
     top_tes.sort_by(|a, b| b.1.cmp(&a.1));

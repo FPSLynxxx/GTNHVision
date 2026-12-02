@@ -87,6 +87,11 @@ struct ImmersiveWorldView: View {
                 sun.light.color = UIColor(red: 0.55, green: 0.66, blue: 1.0, alpha: 1.0)
                 sun.look(at: .zero, from: SIMD3<Float>(-14, 18, -10), relativeTo: nil)
             }
+            if sceneManager.tabletopShadowsEnabled {
+                sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 48.0, depthBias: 0.04)
+            } else {
+                sun.shadow = nil
+            }
         }
     }
 }
