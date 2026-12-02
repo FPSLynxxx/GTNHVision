@@ -9,6 +9,7 @@ This document defines the architecture, engineering constraints, performance bud
 - **Game / Modpack:** GregTech: New Horizons (**GTNH 2.9.0**), Minecraft `1.7.10` running on modern Java (LWJGL3ify / Java 17–25), with `EndlessIDs`, GregTech 5 Unofficial (GTNH fork), AE2, and the **Distant Horizons** 1.7.10 backport.
 - **World Host:** Locally hosted GTNH 2.9.0 server (Crafty-4) at `K:\crafty-4\servers\27ec32fc-7049-4caa-8141-7f5a8ffc0630`.
   - **STRICT READ-ONLY SAFETY RULE:** **NEVER** modify, write, or delete any file inside `K:\crafty-4\servers\27ec32fc-7049-4caa-8141-7f5a8ffc0630` without first asking the user and receiving explicit permission. All `bridge/` reads (`level.dat`, `.mca`, `mods/*.jar`, `DistantHorizons.sqlite`) must open files strictly **read-only**.
+- **GTNH 2.9.0 Client Instance (Path A Dual-Mode Mod):** `C:\Users\refle\AppData\Roaming\PrismLauncher\instances\GT_New_Horizons_2.9.0_Java_17-26(1)\.minecraft\mods\gtnhvision.jar` (telemetry logs write to `...\logs\gtnh-vision-telemetry.jsonl`).
 - **Target Device:** Apple Vision Pro (`visionOS 2.0`, `arm64`, `RealityDevice14,1`) — 90 Hz stereo rendering.
 - **Dev & Deploy Pipeline (No Mac, No Paid Apple Developer Account):**
   - **Code & Bridge Host:** Windows (PowerShell 5.1).

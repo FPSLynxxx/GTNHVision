@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GTNH Vision — 1:1 visionOS Browser Preview</title>
+<style>
+  :root {
+    --glass-bg: rgba(28, 30, 38, 0.62);
+    --glass-border: rgba(255, 255, 255, 0.16);
+    --glass-blur: blur(22px) saturate(165%);
+    --text-primary: #f5f7fb;
+    --text-secondary: rgba(235, 240, 250, 0.65);
+    --accent-blue: #2f80ff;
+    --accent-indigo: #5e5ce6;
+    --accent-orange: #ff9f0a;
+    --accent-purple: #bf5af2;
+    --accent-teal: #30b0c7;
+    --accent-red: #ff453a;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 25%, #1d2230 0%, #0d1017 100%);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+  }
+
+  #viewport {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* Top-front Perf Pill (1:1 with DioramaView.swift topFront ornament) */
+  #perf-pill {
+    position: fixed;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: var(--glass-bg);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    z-index: 20;
+    white-space: nowrap;
+  }
+  .status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #ff9f0a;
+    box-shadow: 0 0 8px rgba(255,159,10,0.8);
+  }
+  .status-dot.connected {
+    background: #30d158;
+    box-shadow: 0 0 8px rgba(48,209,88,0.8);
+  }
+  .pill-sep {
+    width: 1px;
+    height: 14px;
+    background: rgba(255,255,255,0.2);
+  }
+
+  /* Detached Liquid Glass ControlPanel (1:1 with ControlPanelView.swift + DiscordWrapper scaling) */
+  #control-panel-shell {
+    position: fixed;
+    top: 68px;
+    left: 20px;
+    width: 310px;
+    min-width: 240px;
+    max-width: 540px;
+    resize: both;
+    overflow: hidden;
+    border-radius: 26px;
+    background: var(--glass-bg);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 18px 48px rgba(0,0,0,0.45);
+    z-index: 30;
+  }
+  #control-panel {
+    width: 310px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transform-origin: top left;
+  }
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: grab;
+    padding-bottom: 2px;
+  }
+  .panel-header:active { cursor: grabbing; }
+  .panel-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .section-label {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+  }
+  .divider {
+    height: 1px;
+    background: rgba(255,255,255,0.12);
+    width: 100%;
+  }
+  input[type="text"] {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.18);
+    background: rgba(0,0,0,0.32);
+    color: #fff;
+    font-size: 13px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    outline: none;
+    user-select: text;
+  }
+  input[type="text"]:focus {
+    border-color: var(--accent-blue);
+  }
+  .row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  button {
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 12px;
+    padding: 9px 10px;
+    background: rgba(255,255,255,0.12);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease, transform 0.08s ease;
+    white-space: nowrap;
+  }
+  button:hover { background: rgba(255,255,255,0.22); }
+  button:active { transform: scale(0.97); }
+  button.primary { background: var(--accent-blue); border-color: transparent; }
+  button.danger { background: var(--accent-red); border-color: transparent; }
+  button.indigo { background: var(--accent-indigo); border-color: transparent; }
+  button.orange { background: var(--accent-orange); border-color: transparent; }
+  button.purple { background: var(--accent-purple); border-color: transparent; }
+  button.teal { background: var(--accent-teal); border-color: transparent; }
+  button.small { padding: 6px 8px; font-size: 11.5px; border-radius: 9px; }
+
+  .footer-stats {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Optional Atlas Inspector Drawer */
+  #atlas-modal {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    width: 340px;
+    padding: 12px;
+    border-radius: 18px;
+    background: var(--glass-bg);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 40;
+  }
+  #atlas-modal img {
+    width: 100%;
+    height: 316px;
+    object-fit: contain;
+    image-rendering: pixelated;
+    background: repeating-conic-gradient(#222 0% 25%, #333 0% 50%) 50% / 16px 16px;
+    border-radius: 10px;
+  }
+  #help-hint {
+    position: fixed;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 11.5px;
+    color: rgba(255,255,255,0.55);
+    background: rgba(0,0,0,0.35);
+    padding: 5px 12px;
+    border-radius: 999px;
+    pointer-events: none;
+    z-index: 10;
+  }
+</style>
+</head>
+<body>
+
+<div id="viewport"></div>
+
+<!-- Top-Front Perf Pill -->
+<div id="perf-pill">
+  <span class="status-dot" id="pill-dot"></span>
+  <span id="pill-world">GTNH Vision</span>
+  <span class="pill-sep"></span>
+  <span id="pill-fps">0 fps · 0.0ms</span>
+  <span class="pill-sep"></span>
+  <span id="pill-meshes">0 meshes · 0k tris</span>
+  <span class="pill-sep"></span>
+  <span id="pill-scale">Scale: 100% (310x0)</span>
+</div>
+
+<!-- Detached Liquid Glass ControlPanel -->
+<div id="control-panel-shell">
+  <div id="control-panel">
+    <div class="panel-header" id="panel-drag-handle">
+      <div class="panel-title">
+        <span class="status-dot" id="panel-dot"></span>
+        <span id="panel-world">GTNH Vision</span>
+      </div>
+      <span id="panel-fps" style="font-size:11.5px;color:var(--text-secondary);">0 fps</span>
+    </div>
+
+    <!-- Section 1: Bridge Connection -->
+    <div class="section-label">GTNH Bridge</div>
+    <input id="host-input" type="text" value="127.0.0.1:8765" placeholder="Host:Port" />
+    <div class="row">
+      <button id="btn-connect" class="primary" style="flex:1">⚡ Connect</button>
+      <button id="btn-atlas" class="small" title="Inspect stitched TextureMap PNG">Atlas</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Section 2: 1:1 Space Toggle -->
+    <div class="row">
+      <button id="btn-mode" class="indigo" style="flex:1">🥽 1:1 Space</button>
+      <button id="btn-reset" style="width:90px">Reset</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Section 3: Lighting & Sky -->
+    <div class="row" style="justify-content:space-between">
+      <span class="section-label">Lighting &amp; Sky</span>
+      <button id="btn-shadows" class="small teal">Shadows: On</button>
+    </div>
+    <div class="grid-3">
+      <button class="tod-btn orange" data-tod="Day">Day</button>
+      <button class="tod-btn" data-tod="Sunset">Sunset</button>
+      <button class="tod-btn" data-tod="Night">Night</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Section 4: X-Ray Filters -->
+    <div class="section-label">X-Ray Filter</div>
+    <div class="grid-2">
+      <button class="xray-btn primary" data-xray="All">All</button>
+      <button class="xray-btn" data-xray="EU Power">EU Power</button>
+      <button class="xray-btn" data-xray="GT Pipes">GT Pipes</button>
+      <button class="xray-btn" data-xray="AE2">AE2</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Section 5: Y-Slice -->
+    <div class="row" style="justify-content:space-between">
+      <span class="section-label">Y-Slice</span>
+      <span id="yslice-label" style="font-size:12.5px;font-weight:700;font-variant-numeric:tabular-nums;">Y ≤ 256</span>
+    </div>
+    <div class="grid-2">
+      <button id="btn-yminus">−16</button>
+      <button id="btn-yplus">+16</button>
+    </div>
+    <div class="grid-4">
+      <button class="ypreset-btn small" data-y="3">64</button>
+      <button class="ypreset-btn small" data-y="4">80</button>
+      <button class="ypreset-btn small" data-y="6">112</button>
+      <button class="ypreset-btn small purple" data-y="15">All</button>
+    </div>
+
+    <div class="footer-stats">
+      <span id="footer-meshes">0 meshes · 0k tris</span>
+      <span id="footer-tps">20.0 TPS</span>
+    </div>
+  </div>
+</div>
+
+<!-- Raw Atlas Inspector -->
+<div id="atlas-modal">
+  <div class="row" style="justify-content:space-between">
+    <span class="section-label" id="atlas-info">Stitched Atlas (waiting...)</span>
+    <button id="btn-atlas-close" class="small">Close</button>
+  </div>
+  <img id="atlas-preview-img" alt="Atlas preview" />
+</div>
+
+<div id="help-hint">Tabletop: Left-drag orbit · Right-drag pan · Scroll zoom &nbsp;|&nbsp; 1:1 Space: WASD + Space/Shift fly · Drag look</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ============================================================================
+// 1. Three.js Scene (1:1 Parity with RealityKit DioramaView + ImmersiveWorldView)
+// ============================================================================
+const container = document.getElementById('viewport');
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 1000);
+camera.position.set(0, 0.65, 1.35);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.target.set(0, 0, 0);
+
+// Tabletop pedestal baseplate (matches .volumeBaseplateVisibility(.visible))
+const baseplateGeo = new THREE.CylinderGeometry(0.68, 0.70, 0.015, 48);
+const baseplateMat = new THREE.MeshStandardMaterial({
+  color: 0x222836,
+  roughness: 0.5,
+  metalness: 0.1,
+  transparent: true,
+  opacity: 0.45
+});
+const baseplate = new THREE.Mesh(baseplateGeo, baseplateMat);
+baseplate.position.y = -0.35;
+baseplate.receiveShadow = true;
+scene.add(baseplate);
+
+// World Root & Containers
+const worldRoot = new THREE.Group();
+scene.add(worldRoot);
+
+// Lighting (Day / Sunset / Night + Shadows)
+const hemiLight = new THREE.HemisphereLight(0xdbe8ff, 0x2a2d36, 0.85);
+scene.add(hemiLight);
+
+const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
+sunLight.position.set(12, 22, 10);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.near = 0.5;
+sunLight.shadow.camera.far = 120;
+const d = 32;
+sunLight.shadow.camera.left = -d;
+sunLight.shadow.camera.right = d;
+sunLight.shadow.camera.top = d;
+sunLight.shadow.camera.bottom = -d;
+sunLight.shadow.bias = -0.0005;
+scene.add(sunLight);
+
+// 360-degree Procedural Sky Dome (1:1 with SkyDomeBuilder.swift)
+const skyGeo = new THREE.SphereGeometry(450, 32, 16);
+const skyMat = new THREE.MeshBasicMaterial({ side: THREE.BackSide, depthWrite: false });
+const skyDome = new THREE.Mesh(skyGeo, skyMat);
+skyDome.visible = false;
+scene.add(skyDome);
+
+function makeSkyTexture(tod) {
+  const w = 512, h = 256;
+  const cvs = document.createElement('canvas');
+  cvs.width = w; cvs.height = h;
+  const ctx = cvs.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  const mix = (a, b, t) => a + (b - a) * t;
+  for (let y = 0; y < h; y++) {
+    const v = y / (h - 1);
+    const elev = (0.5 - v) * 2.0;
+    const up = Math.max(0, elev), down = Math.max(0, -elev);
+    for (let x = 0; x < w; x++) {
+      const u = x / (w - 1);
+      let r = 0, g = 0, b = 0;
+      if (tod === 'Day') {
+        if (elev >= 0) {
+          const t = Math.pow(up, 0.55);
+          r = mix(0.74, 0.30, t); g = mix(0.86, 0.58, t); b = mix(0.98, 0.98, t);
+          const du = Math.min(Math.abs(u - 0.25), 1 - Math.abs(u - 0.25));
+          const dist = Math.hypot(du * 2, elev - 0.45);
+          if (dist < 0.08) { const s = 1 - dist / 0.08; r = Math.min(1, r + s*0.65); g = Math.min(1, g + s*0.58); b = Math.min(1, b + s*0.35); }
+        } else {
+          const t = Math.pow(down, 0.6);
+          r = mix(0.68, 0.22, t); g = mix(0.78, 0.28, t); b = mix(0.90, 0.36, t);
+        }
+      } else if (tod === 'Sunset') {
+        if (elev >= 0) {
+          const t = Math.pow(up, 0.5);
+          r = mix(0.96, 0.18, t); g = mix(0.46, 0.14, t); b = mix(0.24, 0.36, t);
+        } else {
+          const t = Math.pow(down, 0.55);
+          r = mix(0.55, 0.10, t); g = mix(0.28, 0.08, t); b = mix(0.24, 0.14, t);
+        }
+      } else {
+        if (elev >= 0) {
+          const t = Math.pow(up, 0.5);
+          r = mix(0.08, 0.02, t); g = mix(0.11, 0.03, t); b = mix(0.22, 0.08, t);
+          const hsh = (((x * 374761393) ^ (y * 668265263)) * 1274126177) & 0xFFF;
+          if (hsh > 4075 && up > 0.08) { const s = hsh > 4088 ? 0.92 : 0.55; r = Math.max(r, s); g = Math.max(g, s); b = Math.max(b, Math.min(1, s + 0.08)); }
+        } else {
+          const t = Math.pow(down, 0.6);
+          r = mix(0.06, 0.01, t); g = mix(0.08, 0.02, t); b = mix(0.15, 0.04, t);
+        }
+      }
+      const i = (y * w + x) * 4;
+      img.data[i] = r * 255; img.data[i+1] = g * 255; img.data[i+2] = b * 255; img.data[i+3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(cvs);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// Shared Materials (1:1 with SceneManager.swift + alphaTest 0.5 cutout)
+const mats = {
+  opaque: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5 }),
+  shaded: new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0.0, alphaTest: 0.5 }),
+  torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, alphaTest: 0.5, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
+  dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, alphaTest: 0.5 }),
+  emissive: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5 }),
+  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.58, depthWrite: false }),
+  xrayDimmed: new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0.0, transparent: true, opacity: 0.12, depthWrite: false }),
+  infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5 }),
+};
+
+// ============================================================================
+// 2. State & Material Routing
+// ============================================================================
+const state = {
+  connected: false,
+  worldName: 'GTNH Vision',
+  isImmersive: false,
+  timeOfDay: 'Day',
+  shadows: true,
+  xray: 'All',
+  maxSubchunkY: 15,
+  origin: new THREE.Vector3(0, 65, 0),
+  atlasTexture: null,
+  meshes: new Map(), // key -> { mesh, cx, cy, cz, layer, tris }
+  totalTris: 0,
+  tps: 20.0,
+};
+
+function materialForLayer(layer) {
+  if (state.xray === 'All') {
+    if (layer === 2) return mats.translucent;
+    if (layer === 6) return mats.emissive;
+    if (layer === 7) return mats.shaded;
+    if (layer === 8) return mats.torchlit;
+    if (layer === 9) return mats.dark;
+    return mats.opaque;
+  }
+  if (state.xray === 'EU Power') return layer === 3 ? mats.infraHighlight : mats.xrayDimmed;
+  if (state.xray === 'GT Pipes') return layer === 4 ? mats.infraHighlight : mats.xrayDimmed;
+  if (state.xray === 'AE2') return layer === 5 ? mats.infraHighlight : mats.xrayDimmed;
+  return mats.opaque;
+}
+
+function applyLighting() {
+  const tod = state.timeOfDay;
+  if (tod === 'Day') {
+    mats.opaque.color.setRGB(1.0, 1.0, 1.0);
+    mats.shaded.color.setRGB(0.68, 0.70, 0.76);
+    mats.torchlit.color.setRGB(1.0, 0.90, 0.74);
+    mats.torchlit.emissiveIntensity = 0.22;
+    mats.dark.color.setRGB(0.34, 0.36, 0.42);
+    sunLight.color.setHex(0xffffff);
+    sunLight.intensity = 2.2;
+    sunLight.position.set(12, 22, 10);
+    hemiLight.intensity = 0.85;
+  } else if (tod === 'Sunset') {
+    mats.opaque.color.setRGB(1.0, 0.84, 0.68);
+    mats.shaded.color.setRGB(0.58, 0.50, 0.58);
+    mats.torchlit.color.setRGB(1.0, 0.86, 0.64);
+    mats.torchlit.emissiveIntensity = 0.34;
+    mats.dark.color.setRGB(0.26, 0.24, 0.34);
+    sunLight.color.setHex(0xffad6b);
+    sunLight.intensity = 1.6;
+    sunLight.position.set(24, 6, 8);
+    hemiLight.intensity = 0.6;
+  } else {
+    mats.opaque.color.setRGB(0.36, 0.42, 0.60);
+    mats.shaded.color.setRGB(0.22, 0.26, 0.40);
+    mats.torchlit.color.setRGB(1.0, 0.84, 0.58);
+    mats.torchlit.emissiveIntensity = 0.48;
+    mats.dark.color.setRGB(0.14, 0.16, 0.24);
+    sunLight.color.setHex(0x8ca8ff);
+    sunLight.intensity = 0.55;
+    sunLight.position.set(-14, 18, -10);
+    hemiLight.intensity = 0.35;
+  }
+  sunLight.castShadow = state.shadows;
+  skyMat.map = makeSkyTexture(tod);
+  skyMat.needsUpdate = true;
+}
+
+function applyXRay() {
+  for (const item of state.meshes.values()) {
+    item.mesh.material = materialForLayer(item.layer);
+  }
+}
+
+function applyYSlice() {
+  for (const item of state.meshes.values()) {
+    item.mesh.visible = item.cy <= state.maxSubchunkY;
+  }
+  document.getElementById('yslice-label').textContent = `Y ≤ ${(state.maxSubchunkY + 1) * 16}`;
+}
+
+function applyViewMode() {
+  if (state.isImmersive) {
+    worldRoot.scale.setScalar(1.0);
+    worldRoot.position.set(0, -1.6, 0);
+    baseplate.visible = false;
+    skyDome.visible = true;
+    camera.position.set(0, 1.8, 6);
+    controls.target.set(0, 1.5, 0);
+  } else {
+    worldRoot.scale.setScalar(0.012);
+    worldRoot.position.set(0, -0.05, 0);
+    baseplate.visible = true;
+    skyDome.visible = false;
+    camera.position.set(0, 0.65, 1.35);
+    controls.target.set(0, 0, 0);
+  }
+  controls.update();
+}
+
+function repositionAllMeshes() {
+  for (const item of state.meshes.values()) {
+    item.mesh.position.set(
+      item.cx * 16 - state.origin.x,
+      item.cy * 16 - state.origin.y,
+      item.cz * 16 - state.origin.z
+    );
+  }
+}
+
+applyLighting();
+applyViewMode();
+
+// ============================================================================
+// 3. Binary WebSocket Client (1:1 with WireProtocol.swift & protocol/SPEC.md)
+// ============================================================================
+let ws = null;
+
+function setConnectedUI(connected) {
+  state.connected = connected;
+  document.getElementById('pill-dot').classList.toggle('connected', connected);
+  document.getElementById('panel-dot').classList.toggle('connected', connected);
+  const btn = document.getElementById('btn-connect');
+  btn.textContent = connected ? '⚡ Disconnect' : '⚡ Connect';
+  btn.className = connected ? 'danger' : 'primary';
+}
+
+function clearSceneMeshes() {
+  for (const item of state.meshes.values()) {
+    worldRoot.remove(item.mesh);
+    item.mesh.geometry.dispose();
+  }
+  state.meshes.clear();
+  state.totalTris = 0;
+  updateStatsUI();
+}
+
+function connectWS() {
+  disconnectWS();
+  const host = document.getElementById('host-input').value.trim();
+  const url = `ws://${host}/ws`;
+  ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => setConnectedUI(true);
+  ws.onclose = () => setConnectedUI(false);
+  ws.onerror = () => setConnectedUI(false);
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      handleBinaryFrame(ev.data);
+    }
+  };
+}
+
+function disconnectWS() {
+  if (ws) {
+    ws.close();
+    ws = null;
+  }
+  setConnectedUI(false);
+}
+
+function handleBinaryFrame(buf) {
+  if (buf.byteLength < 5) return;
+  const view = new DataView(buf);
+  const msgType = view.getUint8(0);
+  const payloadLen = view.getUint32(1, true);
+  if (buf.byteLength < 5 + payloadLen) return;
+
+  if (msgType === 0x01) {
+    // HELLO_ATLAS
+    let off = 5;
+    const version = view.getUint32(off, true); off += 4;
+    const width = view.getUint32(off, true); off += 4;
+    const height = view.getUint32(off, true); off += 4;
+    const tilePx = view.getUint16(off, true); off += 2;
+    const tpr = view.getUint16(off, true); off += 2;
+    const nameLen = view.getUint32(off, true); off += 4;
+    const nameBytes = new Uint8Array(buf, off, nameLen); off += nameLen;
+    state.worldName = new TextDecoder().decode(nameBytes);
+    document.getElementById('pill-world').textContent = state.worldName;
+    document.getElementById('panel-world').textContent = state.worldName;
+
+    const pngLen = view.getUint32(off, true); off += 4;
+    const pngBytes = new Uint8Array(buf, off, pngLen);
+    const blob = new Blob([pngBytes], { type: 'image/png' });
+    const objUrl = URL.createObjectURL(blob);
+
+    document.getElementById('atlas-info').textContent = `Atlas ${width}x${height} (${(pngLen/1024).toFixed(0)} KB, v${version})`;
+    document.getElementById('atlas-preview-img').src = objUrl;
+
+    const loader = new THREE.TextureLoader();
+    loader.load(objUrl, (tex) => {
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.generateMipmaps = false;
+      state.atlasTexture = tex;
+      for (const m of Object.values(mats)) {
+        m.map = tex;
+        if (m === mats.torchlit) m.emissiveMap = tex;
+        m.needsUpdate = true;
+      }
+    });
+  } else if (msgType === 0x02) {
+    // NEAR_SUBCHUNK_MESH
+    let off = 5;
+    const dim = view.getInt32(off, true); off += 4;
+    const cx = view.getInt32(off, true); off += 4;
+    const cy = view.getInt32(off, true); off += 4;
+    const cz = view.getInt32(off, true); off += 4;
+    const layer = view.getUint8(off); off += 1;
+    const vCount = view.getUint32(off, true); off += 4;
+    const iCount = view.getUint32(off, true); off += 4;
+
+    const key = `${dim}:${cx}:${cy}:${cz}:${layer}`;
+    if (state.meshes.has(key)) {
+      const old = state.meshes.get(key);
+      state.totalTris -= old.tris;
+      worldRoot.remove(old.mesh);
+      old.mesh.geometry.dispose();
+      state.meshes.delete(key);
+    }
+    if (vCount === 0 || iCount === 0) {
+      updateStatsUI();
+      return;
+    }
+
+    const pos = new Float32Array(vCount * 3);
+    const norm = new Float32Array(vCount * 3);
+    const uv = new Float32Array(vCount * 2);
+    for (let i = 0; i < vCount; i++) {
+      pos[i*3] = view.getFloat32(off, true);
+      pos[i*3+1] = view.getFloat32(off+4, true);
+      pos[i*3+2] = view.getFloat32(off+8, true);
+      norm[i*3] = view.getFloat32(off+12, true);
+      norm[i*3+1] = view.getFloat32(off+16, true);
+      norm[i*3+2] = view.getFloat32(off+20, true);
+      uv[i*2] = view.getFloat32(off+24, true);
+      uv[i*2+1] = view.getFloat32(off+28, true);
+      off += 32;
+    }
+    const indices = new Uint32Array(iCount);
+    for (let i = 0; i < iCount; i++) {
+      indices[i] = view.getUint32(off, true);
+      off += 4;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+    const mesh = new THREE.Mesh(geo, materialForLayer(layer));
+    mesh.castShadow = layer !== 2;
+    mesh.receiveShadow = true;
+    mesh.position.set(
+      cx * 16 - state.origin.x,
+      cy * 16 - state.origin.y,
+      cz * 16 - state.origin.z
+    );
+    mesh.visible = cy <= state.maxSubchunkY;
+    worldRoot.add(mesh);
+
+    const tris = Math.floor(iCount / 3);
+    state.totalTris += tris;
+    state.meshes.set(key, { mesh, cx, cy, cz, layer, tris });
+    updateStatsUI();
+  } else if (msgType === 0x06) {
+    // TELEMETRY_TICK
+    const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
+    try {
+      const tick = JSON.parse(jsonStr);
+      state.tps = tick.tps ?? 20.0;
+      const newOrigin = new THREE.Vector3(tick.originX || 0, tick.originY || 65, tick.originZ || 0);
+      if (newOrigin.distanceTo(state.origin) > 0.5) {
+        state.origin.copy(newOrigin);
+        repositionAllMeshes();
+      }
+      document.getElementById('footer-tps').textContent = `${state.tps.toFixed(1)} TPS`;
+    } catch {}
+  }
+}
+
+function updateStatsUI() {
+  const txt = `${state.meshes.size} meshes · ${Math.floor(state.totalTris / 1000)}k tris`;
+  document.getElementById('pill-meshes').textContent = txt;
+  document.getElementById('footer-meshes').textContent = txt;
+}
+
+// ============================================================================
+// 4. UI Wiring + DiscordWrapper-Style Scaling + Dragging + WASD 1:1 Fly
+// ============================================================================
+document.getElementById('btn-connect').onclick = () => state.connected ? disconnectWS() : connectWS();
+document.getElementById('btn-atlas').onclick = () => {
+  const el = document.getElementById('atlas-modal');
+  el.style.display = el.style.display === 'flex' ? 'none' : 'flex';
+};
+document.getElementById('btn-atlas-close').onclick = () => {
+  document.getElementById('atlas-modal').style.display = 'none';
+};
+document.getElementById('btn-mode').onclick = () => {
+  state.isImmersive = !state.isImmersive;
+  const b = document.getElementById('btn-mode');
+  b.textContent = state.isImmersive ? '↩ Exit 1:1' : '🥽 1:1 Space';
+  b.className = state.isImmersive ? 'orange' : 'indigo';
+  applyViewMode();
+};
+document.getElementById('btn-reset').onclick = () => applyViewMode();
+document.getElementById('btn-shadows').onclick = () => {
+  state.shadows = !state.shadows;
+  const b = document.getElementById('btn-shadows');
+  b.textContent = state.shadows ? 'Shadows: On' : 'Shadows: Off';
+  b.className = state.shadows ? 'small teal' : 'small';
+  applyLighting();
+};
+
+document.querySelectorAll('.tod-btn').forEach(btn => {
+  btn.onclick = () => {
+    state.timeOfDay = btn.dataset.tod;
+    document.querySelectorAll('.tod-btn').forEach(b => b.classList.toggle('orange', b === btn));
+    applyLighting();
+  };
+});
+
+document.querySelectorAll('.xray-btn').forEach(btn => {
+  btn.onclick = () => {
+    state.xray = btn.dataset.xray;
+    document.querySelectorAll('.xray-btn').forEach(b => b.classList.toggle('primary', b === btn));
+    applyXRay();
+  };
+});
+
+document.getElementById('btn-yminus').onclick = () => {
+  state.maxSubchunkY = Math.max(0, state.maxSubchunkY - 1);
+  applyYSlice();
+};
+document.getElementById('btn-yplus').onclick = () => {
+  state.maxSubchunkY = Math.min(15, state.maxSubchunkY + 1);
+  applyYSlice();
+};
+document.querySelectorAll('.ypreset-btn').forEach(btn => {
+  btn.onclick = () => {
+    state.maxSubchunkY = parseInt(btn.dataset.y, 10);
+    document.querySelectorAll('.ypreset-btn').forEach(b => b.classList.toggle('purple', b === btn));
+    applyYSlice();
+  };
+});
+
+// DiscordWrapper-style ControlPanel scaling (resize: both + ResizeObserver + style.zoom + live Scale readout)
+const shell = document.getElementById('control-panel-shell');
+const panel = document.getElementById('control-panel');
+const BASE_W = 310;
+new ResizeObserver(entries => {
+  for (const e of entries) {
+    const w = Math.round(e.contentRect.width);
+    const h = Math.round(e.contentRect.height);
+    const scale = Math.max(0.75, Math.min(1.75, w / BASE_W));
+    panel.style.zoom = scale.toFixed(3);
+    document.getElementById('pill-scale').textContent = `Scale: ${Math.round(scale * 100)}% (${w}×${h})`;
+  }
+}).observe(shell);
+
+// Draggable detached ControlPanel
+let dragging = false, dragOffX = 0, dragOffY = 0;
+document.getElementById('panel-drag-handle').addEventListener('pointerdown', (e) => {
+  dragging = true;
+  const r = shell.getBoundingClientRect();
+  dragOffX = e.clientX - r.left;
+  dragOffY = e.clientY - r.top;
+});
+window.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  shell.style.left = `${Math.max(8, e.clientX - dragOffX)}px`;
+  shell.style.top = `${Math.max(8, e.clientY - dragOffY)}px`;
+});
+window.addEventListener('pointerup', () => dragging = false);
+
+// WASD fly in 1:1 Space
+const keys = new Set();
+window.addEventListener('keydown', e => { if (document.activeElement.tagName !== 'INPUT') keys.add(e.code); });
+window.addEventListener('keyup', e => keys.delete(e.code));
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ============================================================================
+// 5. Render Loop + 1 Hz Perf Telemetry
+// ============================================================================
+let lastTime = performance.now();
+let frames = 0, accumMs = 0, lastPerfEmit = performance.now();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.1, (now - lastTime) / 1000);
+  lastTime = now;
+
+  if (state.isImmersive && keys.size > 0) {
+    const speed = (keys.has('ControlLeft') ? 24 : 10) * dt;
+    const forward = new THREE.Vector3();
+    camera.getWorldDirection(forward);
+    const right = new THREE.Vector3().crossVectors(forward, camera.up).normalize();
+    const move = new THREE.Vector3();
+    if (keys.has('KeyW')) move.add(forward);
+    if (keys.has('KeyS')) move.sub(forward);
+    if (keys.has('KeyD')) move.add(right);
+    if (keys.has('KeyA')) move.sub(right);
+    if (keys.has('Space')) move.y += 1;
+    if (keys.has('ShiftLeft')) move.y -= 1;
+    if (move.lengthSq() > 0) {
+      move.normalize().multiplyScalar(speed);
+      camera.position.add(move);
+      controls.target.add(move);
+    }
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+
+  frames++;
+  accumMs += dt * 1000;
+  if (now - lastPerfEmit >= 1000) {
+    const avgMs = frames > 0 ? accumMs / frames : 0;
+    const fps = avgMs > 0 ? Math.min(240, 1000 / avgMs) : 0;
+    document.getElementById('pill-fps').textContent = `${fps.toFixed(0)} fps · ${avgMs.toFixed(1)}ms`;
+    document.getElementById('panel-fps').textContent = `${fps.toFixed(0)} fps`;
+    frames = 0;
+    accumMs = 0;
+    lastPerfEmit = now;
+  }
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
