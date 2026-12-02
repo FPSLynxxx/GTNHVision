@@ -9,9 +9,9 @@ struct DioramaView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
-    @State private var dioramaScale: Float = 0.0068 // Fits 7x7 chunks (even rotated 45 deg) cleanly inside 1.25m volume
-    @State private var yawRadians: Float = 0.45     // Strictly yaw-only: always level with horizon
-    @State private var dragStartYaw: Float = 0.45
+    @State private var dioramaScale: Float = 0.0068 // Fits 7x7 chunks cleanly inside 1.25m volume
+    @State private var yawRadians: Float = 0.0      // Axis-aligned (0 deg) on spawn; strictly yaw-only
+    @State private var dragStartYaw: Float = 0.0
     @State private var pinchStartScale: Float = 0.0068
     @State private var isImmersiveOpen: Bool = false
     @State private var showPerfHud: Bool = true
@@ -283,8 +283,8 @@ struct DioramaView: View {
                 Button {
                     dioramaScale = 0.0068
                     pinchStartScale = 0.0068
-                    yawRadians = 0.45
-                    dragStartYaw = 0.45
+                    yawRadians = 0.0
+                    dragStartYaw = 0.0
                 } label: {
                     Text("Reset View")
                         .font(.subheadline.bold())
