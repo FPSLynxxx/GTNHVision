@@ -128,22 +128,22 @@ final class SceneManager: ObservableObject {
         opaqueMaterial.roughness = .init(floatLiteral: 0.90)
         opaqueMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueMaterial.opacityThreshold = 0.5
-        opaqueMaterial.faceCulling = .none
+        opaqueMaterial.faceCulling = .back
 
         opaqueShadedMaterial.roughness = .init(floatLiteral: 0.94)
         opaqueShadedMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueShadedMaterial.opacityThreshold = 0.5
-        opaqueShadedMaterial.faceCulling = .none
+        opaqueShadedMaterial.faceCulling = .back
 
         opaqueTorchlitMaterial.roughness = .init(floatLiteral: 0.88)
         opaqueTorchlitMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueTorchlitMaterial.opacityThreshold = 0.5
-        opaqueTorchlitMaterial.faceCulling = .none
+        opaqueTorchlitMaterial.faceCulling = .back
 
         opaqueDarkMaterial.roughness = .init(floatLiteral: 0.96)
         opaqueDarkMaterial.metallic = .init(floatLiteral: 0.0)
         opaqueDarkMaterial.opacityThreshold = 0.5
-        opaqueDarkMaterial.faceCulling = .none
+        opaqueDarkMaterial.faceCulling = .back
 
         emissiveMaterial.roughness = .init(floatLiteral: 1.0)
         emissiveMaterial.metallic = .init(floatLiteral: 0.0)
