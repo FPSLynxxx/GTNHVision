@@ -1,5 +1,7 @@
 import SwiftUI
 import RealityKit
+import ARKit
+import QuartzCore
 import UIKit
 import simd
 
@@ -21,6 +23,9 @@ struct ImmersiveWorldView: View {
     @State private var sunLight: DirectionalLight?
     @State private var lastAppliedSky: TimeOfDay? = nil
     @State private var lastAppliedShadows: Bool? = nil
+    @State private var arSession = ARKitSession()
+    @State private var worldTracking = WorldTrackingProvider()
+    @State private var headAnchorTask: Task<Void, Never>? = nil
 
     var body: some View {
         RealityView { content, attachments in
@@ -57,10 +62,11 @@ struct ImmersiveWorldView: View {
             gestureTarget.components.set(CollisionComponent(shapes: walls))
             content.add(gestureTarget)
 
-            // 2c. Mount our detached SpatialWindowManager workspace (unbounded 360° room space!)
+            // 2c. Mount our detached SpatialWindowManager workspace (anchored to user's actual eye height & gaze!)
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = SIMD3<Float>(0, 1.42, -1.25)
-            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 1.0)
+            windowRig.workspaceRoot.position = SIMD3<Float>(0, 1.38, -1.18)
+            windowRig.workspaceRoot.orientation = simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
+            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.92)
             content.add(windowRig.workspaceRoot)
 
             // 2d. Head-tracked HUD Status Bar anchor so windows pinned to `.statusBar` follow your gaze cleanly!
@@ -73,7 +79,7 @@ struct ImmersiveWorldView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.34, 0.05),
+                dockPosition: SIMD3<Float>(0, -0.36, 0.04),
                 sceneManager: sceneManager,
                 isImmersive: true
             )
@@ -105,7 +111,7 @@ struct ImmersiveWorldView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.34, 0.05),
+                dockPosition: SIMD3<Float>(0, -0.36, 0.04),
                 sceneManager: sceneManager,
                 isImmersive: true
             )
@@ -130,11 +136,16 @@ struct ImmersiveWorldView: View {
             }
         }
         .onAppear {
+            windowManager.setActiveMode(.immersive)
             windowManager.onWindowClosed = { kind in
                 if kind == .inspector {
                     bridge.dismissInspector()
                 }
             }
+            windowManager.onRecenterWorkspace = {
+                recenterWorkspaceToHead()
+            }
+            startHeadTrackingAndCenterWorkspace()
         }
         // Quick gaze + single pinch: VR Tap-to-Inspect any block in 1:1 space (tap sky to dismiss unpinned WAILA)
         .simultaneousGesture(
@@ -225,6 +236,10 @@ struct ImmersiveWorldView: View {
                 }
         )
         .onDisappear {
+            headAnchorTask?.cancel()
+            headAnchorTask = nil
+            let sessionToStop = arSession
+            Task { await sessionToStop.stop() }
             frameSub?.cancel()
             frameSub = nil
             windowRig.teardown()
@@ -234,6 +249,43 @@ struct ImmersiveWorldView: View {
             sceneManager.attachToDiorama()
         }
         .persistentSystemOverlays(.hidden)
+    }
+
+    private func startHeadTrackingAndCenterWorkspace() {
+        headAnchorTask?.cancel()
+        headAnchorTask = Task { @MainActor in
+            guard WorldTrackingProvider.isSupported else { return }
+            do {
+                try await arSession.run([worldTracking])
+            } catch {
+                return
+            }
+            for _ in 0..<40 {
+                guard !Task.isCancelled else { return }
+                if worldTracking.state == .running, recenterWorkspaceToHead() {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    @discardableResult
+    private func recenterWorkspaceToHead() -> Bool {
+        guard worldTracking.state == .running,
+              let anchor = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) else {
+            return false
+        }
+        let m = anchor.originFromAnchorTransform
+        let headPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        let rawForward = SIMD3<Float>(-m.columns.2.x, 0, -m.columns.2.z)
+        guard simd_length(rawForward) > 0.001 else { return false }
+        let fwd = simd_normalize(rawForward)
+        let yaw = atan2(-fwd.x, -fwd.z)
+
+        windowRig.workspaceRoot.position = headPos + fwd * 1.18 + SIMD3<Float>(0, -0.06, 0)
+        windowRig.workspaceRoot.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        return true
     }
 
     private func applySkyAndSun(force: Bool) {

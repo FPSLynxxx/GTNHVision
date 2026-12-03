@@ -25,6 +25,11 @@ final class SpatialWindowManager: ObservableObject {
 
     /// Callback fired when a specific window is closed (e.g. WAILA Inspector sends `{"cancel":true}`).
     var onWindowClosed: ((SpatialWindowKind) -> Void)?
+    /// Callback fired when the user taps the Recenter UI button on the Dock Pill (1:1 Space).
+    var onRecenterWorkspace: (() -> Void)?
+
+    private(set) var activeMode: SpatialViewMode = .tabletop
+    private var savedModeLayouts: [SpatialViewMode: [String: SpatialWindowPlacement]] = [:]
 
     /// Physical gap between docked window borders in workspace-local meters (~1.4 cm).
     private let dockGapMeters: Float = 0.014
@@ -81,6 +86,43 @@ final class SpatialWindowManager: ObservableObject {
         windows.filter { $0.isOpen && $0.isMinimized }
     }
 
+    func setActiveMode(_ mode: SpatialViewMode) {
+        guard activeMode != mode else { return }
+        // Snapshot current mode's exact positions/scales/docks before switching
+        var snapshot: [String: SpatialWindowPlacement] = [:]
+        for win in windows {
+            snapshot[win.id] = SpatialWindowPlacement(
+                position: win.position,
+                userScale: win.userScale,
+                dockedTo: win.dockedTo
+            )
+        }
+        savedModeLayouts[activeMode] = snapshot
+        activeMode = mode
+
+        // Restore the target mode's previously saved layout (or ergonomic wing defaults on first entry)
+        if let restored = savedModeLayouts[mode] {
+            for i in windows.indices {
+                if let p = restored[windows[i].id] {
+                    windows[i].position = p.position
+                    windows[i].userScale = p.userScale
+                    windows[i].dockedTo = p.dockedTo
+                }
+            }
+        } else {
+            for i in windows.indices {
+                windows[i].position = windows[i].kind.defaultPosition
+                windows[i].userScale = 1.0
+                windows[i].dockedTo = nil
+            }
+        }
+        livePositions.removeAll()
+        liveScales.removeAll()
+        liveSnapPreview = nil
+        if activeSnapPreview != nil { activeSnapPreview = nil }
+        recomputeDockedLayout()
+    }
+
     func open(_ kind: SpatialWindowKind) {
         guard let idx = index(of: kind.rawValue) else { return }
         let wasClosed = !windows[idx].isOpen
@@ -88,13 +130,7 @@ final class SpatialWindowManager: ObservableObject {
         windows[idx].isMinimized = false
         windows[idx].zOrder = bumpZ()
         if wasClosed && windows[idx].dockedTo == nil {
-            // Place cleanly beside Controls if Controls is open and not already occupying default spot
-            if kind == .inspector, let ctrl = window(kind: .controls), ctrl.isVisibleInSpace {
-                let targetX = ctrl.position.x + ctrl.halfWidthMeters + dockGapMeters + windows[idx].halfWidthMeters + 0.04
-                windows[idx].position = SIMD3<Float>(targetX, ctrl.position.y + 0.04, ctrl.position.z)
-            } else {
-                windows[idx].position = kind.defaultPosition
-            }
+            windows[idx].position = kind.defaultPosition
         }
         recomputeDockedLayout()
     }
@@ -191,6 +227,10 @@ final class SpatialWindowManager: ObservableObject {
             windows[i].dockedTo = nil
             windows[i].isMinimized = false
         }
+        savedModeLayouts[activeMode] = nil
+        livePositions.removeAll()
+        liveScales.removeAll()
+        liveSnapPreview = nil
         activeSnapPreview = nil
     }
 

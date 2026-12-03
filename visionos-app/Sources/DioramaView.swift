@@ -41,20 +41,20 @@ struct DioramaView: View {
             pedestal.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.92, 0.04, 0.92))]))
             content.add(pedestal)
 
-            // Mount detached SpatialWindowManager workspace + top-rim status bar inside the tabletop volume
+            // Mount detached SpatialWindowManager workspace (left/right wings + bottom-center dock, matching 1:1!)
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.06, 0.34)
-            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.68)
+            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.02, 0.36)
+            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.78)
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.44, 0.34)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.43, 0.36)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, 0.46, 0.0),
+                dockPosition: SIMD3<Float>(0, -0.36, 0.04),
                 sceneManager: sceneManager,
                 isImmersive: false
             )
@@ -90,7 +90,7 @@ struct DioramaView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, 0.46, 0.0),
+                dockPosition: SIMD3<Float>(0, -0.36, 0.04),
                 sceneManager: sceneManager,
                 isImmersive: false
             )
@@ -115,6 +115,8 @@ struct DioramaView: View {
         }
         .onAppear {
             sceneManager.isTabletopOpen = true
+            windowManager.setActiveMode(.tabletop)
+            windowManager.onRecenterWorkspace = nil
             windowManager.onWindowClosed = { kind in
                 if kind == .inspector {
                     bridge.dismissInspector()

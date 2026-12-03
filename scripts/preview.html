@@ -631,6 +631,7 @@ function makeSkyTexture(tod) {
 // Shared Materials (1:1 with SceneManager.swift + alphaTest 0.5 cutout + real per-vertex RGB tints!)
 const mats = {
   opaque: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
+  cutout: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
   shaded: new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
   torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, alphaTest: 0.5, vertexColors: true, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
   dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
@@ -680,6 +681,7 @@ const state = {
 
 function materialForLayer(layer) {
   if (state.xray === 'All') {
+    if (layer === 1 || layer === 4 || layer === 5) return mats.cutout;
     if (layer === 2) return mats.translucent;
     if (layer === 6) return mats.emissive;
     if (layer === 7) return mats.shaded;

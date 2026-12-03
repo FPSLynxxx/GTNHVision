@@ -222,6 +222,20 @@ struct SpatialDockPillView: View {
                 .hoverEffect(.highlight)
             }
 
+            if sceneManager.isImmersiveOpen {
+                Button {
+                    windowManager.onRecenterWorkspace?()
+                } label: {
+                    Image(systemName: "viewfinder")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.cyan)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.bordered)
+                .hoverEffect(.highlight)
+                .help("Recenter UI in front of you")
+            }
+
             Button {
                 windowManager.resetLayout()
             } label: {

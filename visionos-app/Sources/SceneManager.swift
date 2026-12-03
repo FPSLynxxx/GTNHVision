@@ -359,8 +359,10 @@ final class SceneManager: ObservableObject {
 
         // Prefer a GPU-patchable visionOS 2.0 LowLevelTexture (mipmapLevelCount = 1) so 0x0C live animations
         // & newly discovered active-atlas tiles update in ~0.16ms with zero material/mesh rebuilds!
+        // Note: LowLevelTexture uses Metal's top-left origin without TextureResource(image:)'s implicit V-flip,
+        // so we flip rows vertically (`flipY: true`) to match standard OpenGL/RealityKit bottom-left UVs!
         if let device = mtlDevice, let queue = mtlCommandQueue,
-           let rgba = rasterizeRGBA8(cgImage: cgImage, width: w, height: h) {
+           let rgba = rasterizeRGBA8(cgImage: cgImage, width: w, height: h, flipY: true) {
             var llDesc = LowLevelTexture.Descriptor()
             llDesc.textureType = .type2D
             llDesc.pixelFormat = .rgba8Unorm_srgb
@@ -433,13 +435,15 @@ final class SceneManager: ObservableObject {
         for (dx, dy, w, h, cg) in patches {
             guard dx >= 0, dy >= 0, w > 0, h > 0,
                   dx + w <= atlasWidthPx, dy + h <= atlasHeightPx,
-                  let rgba = rasterizeRGBA8(cgImage: cg, width: w, height: h) else {
+                  let rgba = rasterizeRGBA8(cgImage: cg, width: w, height: h, flipY: true) else {
                 continue
             }
+            // Flip destination Y into LowLevelTexture's flipped row layout (top-down dy -> bottom-up mtlY)
+            let mtlY = atlasHeightPx - dy - h
             rgba.withUnsafeBytes { ptr in
                 guard let base = ptr.baseAddress else { return }
                 staging.replace(
-                    region: MTLRegionMake2D(dx, dy, w, h),
+                    region: MTLRegionMake2D(dx, mtlY, w, h),
                     mipmapLevel: 0,
                     withBytes: base,
                     bytesPerRow: w * 4
@@ -458,7 +462,7 @@ final class SceneManager: ObservableObject {
         cmdBuf.commit()
     }
 
-    private func rasterizeRGBA8(cgImage: CGImage, width: Int, height: Int) -> [UInt8]? {
+    private func rasterizeRGBA8(cgImage: CGImage, width: Int, height: Int, flipY: Bool) -> [UInt8]? {
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -475,6 +479,10 @@ final class SceneManager: ObservableObject {
                   ) else { return false }
             ctx.interpolationQuality = .none
             ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            if flipY {
+                ctx.translateBy(x: 0, y: CGFloat(height))
+                ctx.scaleBy(x: 1, y: -1)
+            }
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }
@@ -760,22 +768,25 @@ final class SceneManager: ObservableObject {
                     try? sg.setParameter(name: "EmissiveColor", value: .color(.black))
                     try? sg.setParameter(name: "EmissiveIntensity", value: .float(0.0))
                     try? sg.setParameter(name: "Roughness", value: .float(0.90))
-                    sg.faceCulling = .back
+                    // Keep cutout plants/crops & thin modded conduits/pipes/AE2 cables double-sided so crossed planes & inverted ISBRH quads never vanish
+                    sg.faceCulling = (layer == .cutout || layer == .gtPipe || layer == .ae2Network) ? .none : .back
                 }
                 tintedMaterialCache[cacheKey] = sg
                 return sg
             }
         }
 
-        if rgb == 0xFFFFFF {
-            return base
-        }
         if var pbr = base as? PhysicallyBasedMaterial {
-            var br: CGFloat = 1, bg: CGFloat = 1, bb: CGFloat = 1, ba: CGFloat = 1
-            pbr.baseColor.tint.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
-            let combined = UIColor(red: br * r, green: bg * g, blue: bb * b, alpha: ba)
-            let texParam: MaterialParameters.Texture? = atlasTexture.map { .init($0) }
-            pbr.baseColor = PhysicallyBasedMaterial.BaseColor(tint: combined, texture: texParam)
+            if layer == .cutout || layer == .gtPipe || layer == .ae2Network {
+                pbr.faceCulling = .none
+            }
+            if rgb != 0xFFFFFF {
+                var br: CGFloat = 1, bg: CGFloat = 1, bb: CGFloat = 1, ba: CGFloat = 1
+                pbr.baseColor.tint.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
+                let combined = UIColor(red: br * r, green: bg * g, blue: bb * b, alpha: ba)
+                let texParam: MaterialParameters.Texture? = atlasTexture.map { .init($0) }
+                pbr.baseColor = PhysicallyBasedMaterial.BaseColor(tint: combined, texture: texParam)
+            }
             tintedMaterialCache[cacheKey] = pbr
             return pbr
         }

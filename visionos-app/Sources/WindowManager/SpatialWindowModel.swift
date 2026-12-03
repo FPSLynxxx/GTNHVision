@@ -36,12 +36,12 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// Default spawn position in workspace-local meters (relative to the workspace root).
+    /// Default ergonomic wing spawn position in workspace-local meters (frames the center diorama cleanly).
     var defaultPosition: SIMD3<Float> {
         switch self {
-        case .controls: return SIMD3<Float>(-0.34, 0.0, 0.0)
-        case .inspector: return SIMD3<Float>(0.16, 0.06, 0.0)
-        case .alerts: return SIMD3<Float>(0.16, -0.22, 0.0)
+        case .controls: return SIMD3<Float>(-0.50, 0.02, 0.0)
+        case .inspector: return SIMD3<Float>(0.46, 0.08, 0.0)
+        case .alerts: return SIMD3<Float>(0.46, -0.22, 0.0)
         }
     }
 }
@@ -82,6 +82,19 @@ struct SnapCandidate: Equatable {
     let highlightCenter: SIMD3<Float>
     /// Size `(width, height, depth)` of the glowing cyan 3D snap seam bar in meters.
     let highlightSize: SIMD3<Float>
+}
+
+/// Which viewing space is currently hosting the window manager so each mode preserves its own layout.
+enum SpatialViewMode: Hashable {
+    case tabletop
+    case immersive
+}
+
+/// Saved per-mode placement snapshot so switching between Tabletop and 1:1 never scrambles windows.
+struct SpatialWindowPlacement: Equatable {
+    var position: SIMD3<Float>
+    var userScale: CGFloat
+    var dockedTo: DockLink?
 }
 
 /// How a spatial window is anchored in 3D space.
