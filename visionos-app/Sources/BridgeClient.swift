@@ -49,6 +49,8 @@ final class BridgeClient: ObservableObject {
     /// Debounced hands-free Crosshair WAILA auto-sync state for Virtual-Monitor Companion Mode.
     private var lastAutoInspectedCrosshair: SIMD3<Int32>? = nil
     private var crosshairDebounceTask: Task<Void, Never>? = nil
+    /// Dedicated FIFO background decode queue prevents spawning 300+ simultaneous detached tasks on initial burst!
+    private let wireDecodeQueue = DispatchQueue(label: "com.picode.gtnhvision.wireDecode", qos: .userInitiated)
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
@@ -312,22 +314,22 @@ final class BridgeClient: ObservableObject {
                 }
             }
         case .nearSubchunkMesh:
-            // Decode binary mesh buffers off the main thread before enqueueing on @MainActor
-            Task { @MainActor [weak self] in
-                let packet = await Task.detached(priority: .userInitiated) {
-                    WireDecoder.decodeNearSubchunk(payload)
-                }.value
-                guard let self, self.connectionGen == gen, let packet else { return }
-                self.sceneManager.enqueueSubchunk(packet)
+            // Decode binary mesh buffers on a bounded FIFO background queue (preserves order & avoids thread-pool storm!)
+            wireDecodeQueue.async { [weak self] in
+                guard let packet = WireDecoder.decodeNearSubchunk(payload) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGen == gen else { return }
+                    self.sceneManager.enqueueSubchunk(packet)
+                }
             }
         case .dhLodTileMesh:
-            // Decode Phase 3 Distant Horizons regional LOD tile off the main thread
-            Task { @MainActor [weak self] in
-                let packet = await Task.detached(priority: .utility) {
-                    WireDecoder.decodeDhLodTileMesh(payload)
-                }.value
-                guard let self, self.connectionGen == gen, let packet else { return }
-                self.sceneManager.enqueueDhLodTile(packet)
+            // Decode Phase 3 Distant Horizons regional LOD tile on the FIFO background queue
+            wireDecodeQueue.async { [weak self] in
+                guard let packet = WireDecoder.decodeDhLodTileMesh(payload) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGen == gen else { return }
+                    self.sceneManager.enqueueDhLodTile(packet)
+                }
             }
         case .meshUnload:
             if let packet = WireDecoder.decodeMeshUnload(payload) {
@@ -414,24 +416,24 @@ final class BridgeClient: ObservableObject {
                 onInspectResult?(result)
             }
         case .atlasTilePatch:
-            // Decode incremental active-atlas & animation tile PNGs off the main thread
-            Task { @MainActor [weak self] in
-                let decoded: [(Int, Int, Int, Int, CGImage)] = await Task.detached(priority: .userInitiated) {
-                    let patches = WireDecoder.decodeAtlasTilePatches(payload)
-                    var out: [(Int, Int, Int, Int, CGImage)] = []
-                    out.reserveCapacity(patches.count)
-                    for p in patches {
-                        if let ui = UIImage(data: p.pngData), let cg = ui.cgImage {
-                            out.append((p.destX, p.destY, p.width, p.height, cg))
-                        }
+            // Decode incremental active-atlas & animation tile PNGs on the FIFO background queue
+            wireDecodeQueue.async { [weak self] in
+                let patches = WireDecoder.decodeAtlasTilePatches(payload)
+                var decoded: [(Int, Int, Int, Int, CGImage)] = []
+                decoded.reserveCapacity(patches.count)
+                for p in patches {
+                    if let ui = UIImage(data: p.pngData), let cg = ui.cgImage {
+                        decoded.append((p.destX, p.destY, p.width, p.height, cg))
                     }
-                    return out
-                }.value
-                guard let self, self.connectionGen == gen, !decoded.isEmpty else { return }
-                if self.hasInstalledAtlasForSession {
-                    self.sceneManager.applyAtlasTilePatches(decoded)
-                } else if self.preAtlasPatchQueue.count < 32 {
-                    self.preAtlasPatchQueue.append(decoded)
+                }
+                guard !decoded.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGen == gen else { return }
+                    if self.hasInstalledAtlasForSession {
+                        self.sceneManager.applyAtlasTilePatches(decoded)
+                    } else if self.preAtlasPatchQueue.count < 32 {
+                        self.preAtlasPatchQueue.append(decoded)
+                    }
                 }
             }
         default:

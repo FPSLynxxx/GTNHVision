@@ -395,6 +395,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         }
 
         // 5. Phase 3 Distant Horizons multi-ring LOD streaming (strictly off-tick; active ONLY in 1:1 Immersive mode!)
+        if (justConnected && dhLodEngine.isDhEnabled()) {
+            dhLodEngine.replayCachedTiles(wsServer);
+        }
         dhLodEngine.onClientTick(mc.theWorld, dim, px, pz, chunkRadius, loadedSubchunks, wsServer);
     }
 

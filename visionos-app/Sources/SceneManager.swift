@@ -405,13 +405,16 @@ final class SceneManager: ObservableObject {
     private var pendingDhOrder: [DhLodKey] = []
     private var unloadedDhWhileAwaiting: Set<DhLodKey> = []
     private var runningDhTriangleTotal: Int = 0
-    private let maxActiveDhTiles: Int = 80
+    private let maxActiveDhTiles: Int = 160
     private var stockDhLodShader: ShaderGraphMaterial?
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
     private var hasFinishedShaderLoad: Bool = false
     private var lastDhFogCenter: SIMD3<Float> = .zero
     private var lastAtlasBlitSubmitTime: CFTimeInterval = 0
     private var pendingAtlasBlitWorkItem: DispatchWorkItem? = nil
+    private var hasPendingMirroredAtlasBlit: Bool = false
+    private var hasPendingNewAtlasSlot: Bool = false
+    private var pendingCollisionKeys: Set<SubchunkKey> = []
     private var entityColorBuckets: [SubchunkKey: [UInt32]] = [:]
     private var tintedMaterialCache: [String: RealityKit.Material] = [:]
     private var triangleCounts: [SubchunkKey: Int] = [:]
@@ -596,10 +599,10 @@ final class SceneManager: ObservableObject {
             await self?.loadStockMinecraftShaders()
         }
 
-        // Drain up to 3 subchunk mesh uploads per tick (~60Hz) to avoid 90fps frame spikes during initial load
+        // Drain up to 8 near subchunks + 10 DH tiles concurrently per wave (~60Hz) for ultra-fast world loading at 90fps!
         drainTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.triggerFlushPendingMeshes(limit: 3)
+                self?.triggerFlushPendingMeshes(limit: 8)
             }
         }
     }
@@ -610,7 +613,7 @@ final class SceneManager: ObservableObject {
     private func loadStockMinecraftShaders() async {
         defer {
             hasFinishedShaderLoad = true
-            triggerFlushPendingMeshes(limit: 4)
+            triggerFlushPendingMeshes(limit: 8)
         }
         do {
             var opq = try await ShaderGraphMaterial(named: "/Root/StockOpaque", from: "StockMinecraftMaterials.usda", in: .main)
@@ -1009,6 +1012,7 @@ final class SceneManager: ObservableObject {
             let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
             unloadedWhileAwaiting.insert(key)
             collisionTasks.removeValue(forKey: key)?.cancel()
+            pendingCollisionKeys.remove(key)
             lastCollisionBuildTime.removeValue(forKey: key)
             pendingByKey.removeValue(forKey: key)
             lowLevelMeshKeys.remove(key)
@@ -1161,6 +1165,10 @@ final class SceneManager: ObservableObject {
         lowLevelAtlasTexture = nil
         mirrorAtlasTexture = nil
         isAtlasBlitInFlight = false
+        hasPendingMirroredAtlasBlit = false
+        hasPendingNewAtlasSlot = false
+        pendingAtlasBlitWorkItem?.cancel()
+        pendingAtlasBlitWorkItem = nil
         queuedAtlasPatches.removeAll()
         var createdTexture: TextureResource? = nil
 
@@ -1292,6 +1300,8 @@ final class SceneManager: ObservableObject {
         )
         blit.endEncoding()
         isAtlasBlitInFlight = true
+        hasPendingMirroredAtlasBlit = false
+        hasPendingNewAtlasSlot = false
         lastAtlasBlitSubmitTime = CACurrentMediaTime()
         cmdBuf.addCompletedHandler { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -1321,10 +1331,15 @@ final class SceneManager: ObservableObject {
                 return
             }
             var updatedAny = false
+            var sawNewSlot = false
             for (dx, dy, w, h, cg) in patches {
                 guard dx >= 0, dy >= 0, w > 0, h > 0,
                       dx + w <= atlasWidthPx, dy + h <= atlasHeightPx else {
                     continue
+                }
+                let slotKey = (dx << 16) | dy
+                if seenAtlasPatchSlots.insert(slotKey).inserted {
+                    sawNewSlot = true
                 }
                 if patchScratchContext == nil || patchScratchWidth < w || patchScratchHeight < h {
                     let nw = max(w, patchScratchWidth, 64)
@@ -1356,16 +1371,29 @@ final class SceneManager: ObservableObject {
                 updatedAny = true
             }
             if updatedAny {
+                hasPendingMirroredAtlasBlit = true
+                if sawNewSlot {
+                    hasPendingNewAtlasSlot = true
+                }
+                let isLoadingMeshes = !pendingOrder.isEmpty || !pendingDhOrder.isEmpty
+                // Brand-new unseen block tiles flush promptly (0.15s); pure animation ticks defer during world load & throttle to 1.25s
+                // so 16 MB LowLevelTexture.replace never causes RAM sawtooth or 166ms frame hitches!
+                if !hasPendingNewAtlasSlot && isLoadingMeshes {
+                    return
+                }
+                let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 1.25
                 let now = CACurrentMediaTime()
                 let elapsed = now - lastAtlasBlitSubmitTime
-                if elapsed < 0.35 {
-                    // Coalesce rapid animated tile blits so we never spam 16 MB full-atlas GPU copies at 7 Hz!
+                if elapsed < minInterval {
                     if pendingAtlasBlitWorkItem == nil {
-                        let delay = max(0.05, 0.35 - elapsed)
+                        let delay = max(0.05, minInterval - elapsed)
                         let work = DispatchWorkItem { [weak self] in
                             Task { @MainActor [weak self] in
-                                self?.pendingAtlasBlitWorkItem = nil
-                                self?.commitMirroredAtlasBlit()
+                                guard let self else { return }
+                                self.pendingAtlasBlitWorkItem = nil
+                                if self.hasPendingMirroredAtlasBlit {
+                                    self.commitMirroredAtlasBlit()
+                                }
                             }
                         }
                         pendingAtlasBlitWorkItem = work
@@ -1373,6 +1401,8 @@ final class SceneManager: ObservableObject {
                     }
                     return
                 }
+                pendingAtlasBlitWorkItem?.cancel()
+                pendingAtlasBlitWorkItem = nil
                 commitMirroredAtlasBlit()
             }
             return
@@ -1432,6 +1462,7 @@ final class SceneManager: ObservableObject {
         unloadedWhileAwaiting.removeAll()
         for (_, task) in collisionTasks { task.cancel() }
         collisionTasks.removeAll()
+        pendingCollisionKeys.removeAll()
         lastCollisionBuildTime.removeAll()
         pendingByKey.removeAll()
         pendingOrder.removeAll()
@@ -1667,26 +1698,96 @@ final class SceneManager: ObservableObject {
         }
         // Wait ~150 ms for async StockMinecraftMaterials load before draining queued chunks so NO near-field
         // chunks ever get stranded on the PBR fallback (which renders pitch black when directional sun is down at night!).
-        guard hasFinishedShaderLoad, !isDrainingMeshes, (!pendingOrder.isEmpty || !pendingDhOrder.isEmpty) else { return }
+        guard hasFinishedShaderLoad, !isDrainingMeshes else { return }
+
+        if pendingOrder.isEmpty && pendingDhOrder.isEmpty {
+            // Once mesh queues are idle, flush deferred static collision BVHs (2/tick) & any deferred animation atlas blit!
+            drainDeferredCollisions(limit: 2)
+            if hasPendingMirroredAtlasBlit && !isAtlasBlitInFlight {
+                let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 1.25
+                if (CACurrentMediaTime() - lastAtlasBlitSubmitTime) >= minInterval {
+                    commitMirroredAtlasBlit()
+                }
+            }
+            return
+        }
+
         isDrainingMeshes = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isDrainingMeshes = false }
-            var processed = 0
-            var changed = false
-            while processed < limit && !self.pendingOrder.isEmpty {
+
+            var nearBatch: [NearSubchunkPacket] = []
+            nearBatch.reserveCapacity(limit)
+            while nearBatch.count < limit && !self.pendingOrder.isEmpty {
                 let key = self.pendingOrder.removeFirst()
-                guard let packet = self.pendingByKey.removeValue(forKey: key) else { continue }
-                await self.applySubchunkPacket(packet)
-                processed += 1
+                if let pkt = self.pendingByKey.removeValue(forKey: key) {
+                    nearBatch.append(pkt)
+                }
+            }
+
+            var dhBatch: [DhLodTilePacket] = []
+            dhBatch.reserveCapacity(10)
+            while dhBatch.count < 10 && !self.pendingDhOrder.isEmpty {
+                let dhKey = self.pendingDhOrder.removeFirst()
+                if let pkt = self.pendingDhByKey.removeValue(forKey: dhKey) {
+                    dhBatch.append(pkt)
+                }
+            }
+
+            let gen = self.worldGeneration
+            let canStock = self.isStockShaderReady
+
+            // Build all queued LowLevelMeshes CONCURRENTLY in parallel (eliminates serial ~12 ms/mesh await waterfall!)
+            var prebuiltNear: [SubchunkKey: (mesh: MeshResource, bounds: BoundingBox)] = [:]
+            if canStock && !nearBatch.isEmpty {
+                let candidates = nearBatch.filter { !$0.indices.isEmpty && self.stockMaterial(for: $0.key.layer) != nil }
+                if !candidates.isEmpty {
+                    await withTaskGroup(of: (SubchunkKey, MeshResource, BoundingBox)?.self) { group in
+                        for pkt in candidates {
+                            group.addTask { @MainActor in
+                                guard let built = await self.buildLowLevelStockMesh(pkt) else { return nil }
+                                return (pkt.key, built.mesh, built.bounds)
+                            }
+                        }
+                        for await item in group {
+                            if let (k, m, b) = item {
+                                prebuiltNear[k] = (m, b)
+                            }
+                        }
+                    }
+                }
+            }
+
+            var prebuiltDh: [DhLodKey: MeshResource] = [:]
+            if !dhBatch.isEmpty {
+                let dhCandidates = dhBatch.filter { !$0.indices.isEmpty && !$0.positions.isEmpty }
+                if !dhCandidates.isEmpty {
+                    await withTaskGroup(of: (DhLodKey, MeshResource)?.self) { group in
+                        for pkt in dhCandidates {
+                            group.addTask { @MainActor in
+                                guard let m = await self.buildLowLevelDhLodMesh(pkt) else { return nil }
+                                return (pkt.key, m)
+                            }
+                        }
+                        for await item in group {
+                            if let (k, m) = item {
+                                prebuiltDh[k] = m
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard gen == self.worldGeneration else { return }
+
+            var changed = false
+            for pkt in nearBatch {
+                await self.applySubchunkPacket(pkt, prebuiltStock: prebuiltNear[pkt.key])
                 changed = true
             }
-            var dhProcessed = 0
-            while dhProcessed < 2 && !self.pendingDhOrder.isEmpty {
-                let dhKey = self.pendingDhOrder.removeFirst()
-                guard let packet = self.pendingDhByKey.removeValue(forKey: dhKey) else { continue }
-                await self.applyDhLodTilePacket(packet)
-                dhProcessed += 1
+            for pkt in dhBatch {
+                await self.applyDhLodTilePacket(pkt, prebuiltMesh: prebuiltDh[pkt.key])
                 changed = true
             }
             if changed {
@@ -1698,11 +1799,45 @@ final class SceneManager: ObservableObject {
         }
     }
 
-    private func applySubchunkPacket(_ packet: NearSubchunkPacket) async {
+    private func drainDeferredCollisions(limit: Int) {
+        guard !pendingCollisionKeys.isEmpty else { return }
+        let gen = worldGeneration
+        var started = 0
+        while started < limit, let key = pendingCollisionKeys.first {
+            pendingCollisionKeys.remove(key)
+            guard let targetEntity = entities[key],
+                  let meshForCollision = targetEntity.model?.mesh else {
+                continue
+            }
+            collisionTasks.removeValue(forKey: key)?.cancel()
+            let detached = Task.detached(priority: .utility) { () -> ShapeResource? in
+                guard !Task.isCancelled else { return nil }
+                return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
+            }
+            collisionTasks[key] = Task { @MainActor [weak self, weak targetEntity] in
+                let shape = await withTaskCancellationHandler {
+                    await detached.value
+                } onCancel: {
+                    detached.cancel()
+                }
+                guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
+                self.collisionTasks.removeValue(forKey: key)
+                self.lastCollisionBuildTime[key] = CACurrentMediaTime()
+                targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
+            }
+            started += 1
+        }
+    }
+
+    private func applySubchunkPacket(
+        _ packet: NearSubchunkPacket,
+        prebuiltStock: (mesh: MeshResource, bounds: BoundingBox)? = nil
+    ) async {
         let key = packet.key
         let gen = worldGeneration
         if hasSeenDimension && key.dim != currentDimension { return }
         collisionTasks.removeValue(forKey: key)?.cancel()
+        pendingCollisionKeys.remove(key)
 
         if packet.indices.isEmpty {
             if let existing = entities.removeValue(forKey: key) {
@@ -1728,7 +1863,13 @@ final class SceneManager: ObservableObject {
         // FAST PATH: Single-draw-call LowLevelMesh + Stock Minecraft MaterialX shader
         // (hardware GL_NEAREST texel-center snap + lossless 4-corner per-vertex smooth AO!)
         if isStockShaderReady, let stockMat = stockMaterial(for: key.layer) {
-            if let built = await buildLowLevelStockMesh(packet) {
+            let built: (mesh: MeshResource, bounds: BoundingBox)?
+            if let prebuilt = prebuiltStock {
+                built = prebuilt
+            } else {
+                built = await buildLowLevelStockMesh(packet)
+            }
+            if let built {
                 // Re-verify generation, dimension & unload status after async await!
                 guard gen == worldGeneration,
                       (!hasSeenDimension || key.dim == currentDimension),
@@ -1886,29 +2027,34 @@ final class SceneManager: ObservableObject {
                 targetEntity.collision = nil
             }
         } else if targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0 {
-            let meshForCollision: MeshResource
-            if !usedStockPath && fallbackBucketCount > 1 {
-                var cDesc = MeshDescriptor(name: "col_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)")
-                cDesc.positions = MeshBuffer(packet.positions)
-                cDesc.primitives = .triangles(packet.indices)
-                meshForCollision = (try? MeshResource.generate(from: [cDesc])) ?? mesh
+            if usedStockPath && (!pendingOrder.isEmpty || !pendingDhOrder.isEmpty) {
+                // Defer BVH compilation until initial mesh burst finishes so 100% of CPU goes to fast world loading!
+                pendingCollisionKeys.insert(key)
             } else {
-                meshForCollision = mesh
-            }
-            let detached = Task.detached(priority: .utility) { () -> ShapeResource? in
-                guard !Task.isCancelled else { return nil }
-                return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
-            }
-            collisionTasks[key] = Task { @MainActor [weak self, weak targetEntity] in
-                let shape = await withTaskCancellationHandler {
-                    await detached.value
-                } onCancel: {
-                    detached.cancel()
+                let meshForCollision: MeshResource
+                if !usedStockPath && fallbackBucketCount > 1 {
+                    var cDesc = MeshDescriptor(name: "col_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)")
+                    cDesc.positions = MeshBuffer(packet.positions)
+                    cDesc.primitives = .triangles(packet.indices)
+                    meshForCollision = (try? MeshResource.generate(from: [cDesc])) ?? mesh
+                } else {
+                    meshForCollision = mesh
                 }
-                guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
-                self.collisionTasks.removeValue(forKey: key)
-                self.lastCollisionBuildTime[key] = CACurrentMediaTime()
-                targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
+                let detached = Task.detached(priority: .utility) { () -> ShapeResource? in
+                    guard !Task.isCancelled else { return nil }
+                    return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
+                }
+                collisionTasks[key] = Task { @MainActor [weak self, weak targetEntity] in
+                    let shape = await withTaskCancellationHandler {
+                        await detached.value
+                    } onCancel: {
+                        detached.cancel()
+                    }
+                    guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
+                    self.collisionTasks.removeValue(forKey: key)
+                    self.lastCollisionBuildTime[key] = CACurrentMediaTime()
+                    targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
+                }
             }
         }
         let newTris = packet.indices.count / 3
@@ -2033,7 +2179,10 @@ final class SceneManager: ObservableObject {
         )
     }
 
-    private func applyDhLodTilePacket(_ packet: DhLodTilePacket) async {
+    private func applyDhLodTilePacket(
+        _ packet: DhLodTilePacket,
+        prebuiltMesh: MeshResource? = nil
+    ) async {
         let key = packet.key
         let gen = worldGeneration
         if hasSeenDimension && key.dim != currentDimension { return }
@@ -2049,7 +2198,13 @@ final class SceneManager: ObservableObject {
             return
         }
 
-        guard let mesh = await buildLowLevelDhLodMesh(packet) else { return }
+        let resolvedMesh: MeshResource?
+        if let prebuiltMesh {
+            resolvedMesh = prebuiltMesh
+        } else {
+            resolvedMesh = await buildLowLevelDhLodMesh(packet)
+        }
+        guard let mesh = resolvedMesh else { return }
         guard gen == worldGeneration,
               (!hasSeenDimension || key.dim == currentDimension),
               !unloadedDhWhileAwaiting.contains(key) else {
