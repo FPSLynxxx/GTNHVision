@@ -1,0 +1,168 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "Root"
+{
+    def Material "VoxelOpaque"
+    {
+        asset inputs:AtlasTexture (
+            customData = {
+                dictionary realitykit = {
+                    float2 positionInSubgraph = (-700, 0)
+                }
+            }
+        )
+        color3f inputs:TintColor = (1, 1, 1)
+        color3f inputs:EmissiveColor = (0, 0, 0)
+        float inputs:EmissiveIntensity = 0.0
+        float inputs:Roughness = 0.90
+        token outputs:mtlx:surface.connect = </Root/VoxelOpaque/PreviewSurface.outputs:out>
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            float2 outputs:out
+        }
+
+        def Shader "SampleAtlas"
+        {
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/VoxelOpaque.inputs:AtlasTexture>
+            float2 inputs:texcoord.connect = </Root/VoxelOpaque/TexCoord.outputs:out>
+            string inputs:filtertype = "closest"
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
+        }
+
+        def Shader "SeparateRGBA"
+        {
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/VoxelOpaque/SampleAtlas.outputs:out>
+            float outputs:outr
+            float outputs:outg
+            float outputs:outb
+            float outputs:outa
+        }
+
+        def Shader "CombineRGB"
+        {
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/VoxelOpaque/SeparateRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/VoxelOpaque/SeparateRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/VoxelOpaque/SeparateRGBA.outputs:outb>
+            color3f outputs:out
+        }
+
+        def Shader "TintedColor"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/VoxelOpaque/CombineRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/VoxelOpaque.inputs:TintColor>
+            color3f outputs:out
+        }
+
+        def Shader "EmissiveBase"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/VoxelOpaque/CombineRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/VoxelOpaque.inputs:EmissiveColor>
+            color3f outputs:out
+        }
+
+        def Shader "EmissiveScaled"
+        {
+            uniform token info:id = "ND_multiply_color3FA"
+            color3f inputs:in1.connect = </Root/VoxelOpaque/EmissiveBase.outputs:out>
+            float inputs:in2.connect = </Root/VoxelOpaque.inputs:EmissiveIntensity>
+            color3f outputs:out
+        }
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "ND_UsdPreviewSurface_surfaceshader"
+            color3f inputs:diffuseColor.connect = </Root/VoxelOpaque/TintedColor.outputs:out>
+            color3f inputs:emissiveColor.connect = </Root/VoxelOpaque/EmissiveScaled.outputs:out>
+            float inputs:metallic = 0.0
+            float inputs:roughness.connect = </Root/VoxelOpaque.inputs:Roughness>
+            float inputs:opacity.connect = </Root/VoxelOpaque/SeparateRGBA.outputs:outa>
+            float inputs:opacityThreshold = 0.5
+            token outputs:out
+        }
+    }
+
+    def Material "VoxelTranslucent"
+    {
+        asset inputs:AtlasTexture
+        color3f inputs:TintColor = (1, 1, 1)
+        float inputs:OpacityScale = 0.68
+        float inputs:Roughness = 0.22
+        token outputs:mtlx:surface.connect = </Root/VoxelTranslucent/PreviewSurface.outputs:out>
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            float2 outputs:out
+        }
+
+        def Shader "SampleAtlas"
+        {
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/VoxelTranslucent.inputs:AtlasTexture>
+            float2 inputs:texcoord.connect = </Root/VoxelTranslucent/TexCoord.outputs:out>
+            string inputs:filtertype = "closest"
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
+        }
+
+        def Shader "SeparateRGBA"
+        {
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/VoxelTranslucent/SampleAtlas.outputs:out>
+            float outputs:outr
+            float outputs:outg
+            float outputs:outb
+            float outputs:outa
+        }
+
+        def Shader "CombineRGB"
+        {
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/VoxelTranslucent/SeparateRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/VoxelTranslucent/SeparateRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/VoxelTranslucent/SeparateRGBA.outputs:outb>
+            color3f outputs:out
+        }
+
+        def Shader "TintedColor"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/VoxelTranslucent/CombineRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/VoxelTranslucent.inputs:TintColor>
+            color3f outputs:out
+        }
+
+        def Shader "ScaledOpacity"
+        {
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/VoxelTranslucent/SeparateRGBA.outputs:outa>
+            float inputs:in2.connect = </Root/VoxelTranslucent.inputs:OpacityScale>
+            float outputs:out
+        }
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "ND_UsdPreviewSurface_surfaceshader"
+            color3f inputs:diffuseColor.connect = </Root/VoxelTranslucent/TintedColor.outputs:out>
+            float inputs:metallic = 0.0
+            float inputs:roughness.connect = </Root/VoxelTranslucent.inputs:Roughness>
+            float inputs:opacity.connect = </Root/VoxelTranslucent/ScaledOpacity.outputs:out>
+            token outputs:out
+        }
+    }
+}

@@ -177,6 +177,23 @@ final class BridgeClient: ObservableObject {
             if sceneManager.inspectedBlock != result {
                 sceneManager.setInspectedBlock(result)
             }
+        case .atlasTilePatch:
+            // Decode incremental active-atlas & animation tile PNGs off the main thread
+            Task { @MainActor [weak self] in
+                let decoded: [(Int, Int, Int, Int, CGImage)] = await Task.detached(priority: .userInitiated) {
+                    let patches = WireDecoder.decodeAtlasTilePatches(payload)
+                    var out: [(Int, Int, Int, Int, CGImage)] = []
+                    out.reserveCapacity(patches.count)
+                    for p in patches {
+                        if let ui = UIImage(data: p.pngData), let cg = ui.cgImage {
+                            out.append((p.destX, p.destY, p.width, p.height, cg))
+                        }
+                    }
+                    return out
+                }.value
+                guard let self, !decoded.isEmpty else { return }
+                self.sceneManager.applyAtlasTilePatches(decoded)
+            }
         default:
             break
         }

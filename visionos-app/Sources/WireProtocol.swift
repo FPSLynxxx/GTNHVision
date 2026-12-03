@@ -13,6 +13,7 @@ enum WireMsgType: UInt8 {
     case inspectResponse = 0x09
     case clientPerf = 0x0A
     case alertBeacons = 0x0B
+    case atlasTilePatch = 0x0C
 }
 
 enum RenderLayer: UInt8, CaseIterable, Hashable {
@@ -60,6 +61,14 @@ struct HelloAtlasPacket {
     let tilePx: UInt16
     let tilesPerRow: UInt16
     let worldName: String
+    let pngData: Data
+}
+
+struct AtlasTilePatch {
+    let destX: Int
+    let destY: Int
+    let width: Int
+    let height: Int
     let pngData: Data
 }
 
@@ -256,6 +265,27 @@ enum WireDecoder {
                 indices: indices
             )
         }
+    }
+
+    static func decodeAtlasTilePatches(_ payload: Data) -> [AtlasTilePatch] {
+        guard payload.count >= 2 else { return [] }
+        let count = Int(payload.readUInt16LE(at: 0))
+        var offset = 2
+        var patches: [AtlasTilePatch] = []
+        patches.reserveCapacity(count)
+        for _ in 0..<count {
+            guard offset + 12 <= payload.count else { break }
+            let dx = Int(payload.readUInt16LE(at: offset)); offset += 2
+            let dy = Int(payload.readUInt16LE(at: offset)); offset += 2
+            let w = Int(payload.readUInt16LE(at: offset)); offset += 2
+            let h = Int(payload.readUInt16LE(at: offset)); offset += 2
+            let pngLen = Int(payload.readUInt32LE(at: offset)); offset += 4
+            guard pngLen > 0, offset + pngLen <= payload.count else { break }
+            let png = payload.subdata(in: offset..<(offset + pngLen))
+            offset += pngLen
+            patches.append(AtlasTilePatch(destX: dx, destY: dy, width: w, height: h, pngData: png))
+        }
+        return patches
     }
 
     static func decodeMeshUnload(_ payload: Data) -> MeshUnloadPacket? {

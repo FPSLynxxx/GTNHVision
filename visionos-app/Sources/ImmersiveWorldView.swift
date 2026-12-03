@@ -6,7 +6,6 @@ import simd
 struct ImmersiveWorldView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
-    @EnvironmentObject private var profiler: PerfProfiler
     @EnvironmentObject private var windowManager: SpatialWindowManager
 
     @State private var windowRig = SpatialWindowRig()
@@ -20,7 +19,8 @@ struct ImmersiveWorldView: View {
     @State private var frameSub: EventSubscription?
     @State private var skyDome: ModelEntity?
     @State private var sunLight: DirectionalLight?
-    @State private var lastAppliedSky: TimeOfDay = .day
+    @State private var lastAppliedSky: TimeOfDay? = nil
+    @State private var lastAppliedShadows: Bool? = nil
 
     var body: some View {
         RealityView { content, attachments in
@@ -86,7 +86,7 @@ struct ImmersiveWorldView: View {
             applySkyAndSun(force: true)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
-                profiler.recordFrame(
+                bridge.profiler.recordFrame(
                     deltaTime: event.deltaTime,
                     activeMeshes: sceneManager.activeEntitiesCount,
                     activeTriangles: sceneManager.activeTriangles,
@@ -115,16 +115,16 @@ struct ImmersiveWorldView: View {
                 SpatialDockPillView(
                     windowManager: windowManager,
                     bridge: bridge,
-                    profiler: profiler,
+                    profiler: bridge.profiler,
                     sceneManager: sceneManager
                 )
             }
-            ForEach(windowManager.windows) { win in
+            ForEach(windowManager.visibleWindows) { win in
                 Attachment(id: win.id) {
                     SpatialManagedWindowView(window: win)
                         .environmentObject(bridge)
                         .environmentObject(sceneManager)
-                        .environmentObject(profiler)
+                        .environmentObject(bridge.profiler)
                         .environmentObject(windowManager)
                 }
             }
@@ -178,9 +178,11 @@ struct ImmersiveWorldView: View {
                     if let winId = activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                        windowRig.applyLiveTransforms(manager: windowManager)
                     } else if let winId = activeWindowResizeId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateResize(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                        windowRig.applyLiveTransforms(manager: windowManager)
                     } else {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
                         let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
@@ -236,8 +238,11 @@ struct ImmersiveWorldView: View {
 
     private func applySkyAndSun(force: Bool) {
         let tod = sceneManager.timeOfDay
+        let shadows = sceneManager.immersiveShadowsEnabled
+        if !force && lastAppliedSky == tod && lastAppliedShadows == shadows {
+            return
+        }
         if force || lastAppliedSky != tod {
-            lastAppliedSky = tod
             if let dome = skyDome, let tex = SkyDomeBuilder.makeSkyTexture(for: tod) {
                 var mat = UnlitMaterial(color: .white)
                 mat.faceCulling = .none
@@ -245,6 +250,8 @@ struct ImmersiveWorldView: View {
                 dome.model?.materials = [mat]
             }
         }
+        lastAppliedSky = tod
+        lastAppliedShadows = shadows
         if let sun = sunLight {
             switch tod {
             case .day:
@@ -260,7 +267,7 @@ struct ImmersiveWorldView: View {
                 sun.light.color = UIColor(red: 0.55, green: 0.66, blue: 1.0, alpha: 1.0)
                 sun.look(at: .zero, from: SIMD3<Float>(-14, 18, -10), relativeTo: nil)
             }
-            if sceneManager.tabletopShadowsEnabled {
+            if shadows {
                 sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 36.0, depthBias: 0.35)
             } else {
                 sun.shadow = nil

@@ -177,16 +177,23 @@ struct ControlPanelView: View {
                             .foregroundStyle(Color.secondary)
                         Spacer()
                         Button {
-                            sceneManager.tabletopShadowsEnabled.toggle()
+                            if sceneManager.isImmersiveOpen {
+                                sceneManager.immersiveShadowsEnabled.toggle()
+                            } else {
+                                sceneManager.tabletopShadowsEnabled.toggle()
+                            }
                         } label: {
-                            Text(sceneManager.tabletopShadowsEnabled ? "Shadows: On" : "Shadows: Off")
+                            let shadowsOn = sceneManager.isImmersiveOpen
+                                ? sceneManager.immersiveShadowsEnabled
+                                : sceneManager.tabletopShadowsEnabled
+                            Text(shadowsOn ? "Shadows: On" : "Shadows: Off")
                                 .font(.caption2.bold())
                                 .foregroundStyle(Color.white)
                                 .padding(.horizontal, 8)
                                 .frame(minHeight: 26)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(sceneManager.tabletopShadowsEnabled ? Color.teal : Color.gray.opacity(0.35))
+                        .tint((sceneManager.isImmersiveOpen ? sceneManager.immersiveShadowsEnabled : sceneManager.tabletopShadowsEnabled) ? Color.teal : Color.gray.opacity(0.35))
                         .hoverEffect(.highlight)
                     }
 

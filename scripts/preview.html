@@ -445,15 +445,15 @@ function dismissInspector() {
   showInspectorCard(null);
 }
 
-// Largest integer device-pixel scale that fits the viewport; larger images scroll at 1×.
+// Scale-to-fit with crisp pixel-art rendering and zero scrolling (1:1 with InspectorCardView.swift)
 function layoutInspectorImage() {
   const w = Number(inspectorImage.dataset.width), h = Number(inspectorImage.dataset.height);
   if (!(w > 0 && h > 0)) return;
-  const dpr = window.devicePixelRatio || 1;
-  const availW = Math.min(640, window.innerWidth - 40), availH = window.innerHeight - 120;
-  const scale = Math.max(1, Math.floor(Math.min(availW * dpr / w, availH * dpr / h)));
-  inspectorImage.style.width = `${w * scale / dpr}px`;
-  inspectorImage.style.height = `${h * scale / dpr}px`;
+  const maxW = Math.min(480, window.innerWidth - 48);
+  const maxH = Math.min(280, window.innerHeight - 140);
+  const scale = Math.min(maxW / w, maxH / h, 3.0);
+  inspectorImage.style.width = `${Math.max(1, Math.round(w * scale))}px`;
+  inspectorImage.style.height = `${Math.max(1, Math.round(h * scale))}px`;
 }
 window.addEventListener('resize', layoutInspectorImage);
 
@@ -671,6 +671,8 @@ const state = {
   maxSubchunkY: 15,
   origin: new THREE.Vector3(0, 65, 0),
   atlasTexture: null,
+  atlasCanvas: null,
+  atlasCtx: null,
   meshes: new Map(), // key -> { mesh, cx, cy, cz, layer, tris }
   totalTris: 0,
   tps: 20.0,
@@ -855,22 +857,33 @@ function handleBinaryFrame(buf) {
     const blob = new Blob([pngBytes], { type: 'image/png' });
     const objUrl = URL.createObjectURL(blob);
 
-    document.getElementById('atlas-info').textContent = `Atlas ${width}x${height} (${(pngLen/1024).toFixed(0)} KB, v${version})`;
+    document.getElementById('atlas-info').textContent = `Active Atlas ${width}x${height} (${(pngLen/1024).toFixed(0)} KB, v${version})`;
     document.getElementById('atlas-preview-img').src = objUrl;
 
-    const loader = new THREE.TextureLoader();
-    loader.load(objUrl, (tex) => {
+    createImageBitmap(blob).then((bmp) => {
+      const cvs = document.createElement('canvas');
+      cvs.width = width;
+      cvs.height = height;
+      const ctx = cvs.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      state.atlasCanvas = cvs;
+      state.atlasCtx = ctx;
+
+      const tex = new THREE.CanvasTexture(cvs);
       tex.magFilter = THREE.NearestFilter;
       tex.minFilter = THREE.NearestFilter;
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.generateMipmaps = false;
+      tex.needsUpdate = true;
       state.atlasTexture = tex;
       for (const m of Object.values(mats)) {
         m.map = tex;
         if (m === mats.torchlit) m.emissiveMap = tex;
         m.needsUpdate = true;
       }
-    });
+    }).catch(() => {});
   } else if (msgType === 0x02) {
     // NEAR_SUBCHUNK_MESH
     let off = 5;
@@ -1004,6 +1017,37 @@ function handleBinaryFrame(buf) {
       const batch = JSON.parse(jsonStr);
       updateAlertBeacons(batch.alerts || []);
     } catch {}
+  } else if (msgType === 0x0C) {
+    // ATLAS_TILE_PATCH (Active-only dynamic tiles + live fluid/machine texture animations!)
+    if (!state.atlasCtx || !state.atlasTexture || payloadLen < 2) return;
+    let off = 5;
+    const patchCount = view.getUint16(off, true); off += 2;
+    const jobs = [];
+    for (let i = 0; i < patchCount; i++) {
+      if (off + 12 > 5 + payloadLen) break;
+      const dx = view.getUint16(off, true); off += 2;
+      const dy = view.getUint16(off, true); off += 2;
+      const w = view.getUint16(off, true); off += 2;
+      const h = view.getUint16(off, true); off += 2;
+      const pngLen = view.getUint32(off, true); off += 4;
+      if (pngLen <= 0 || off + pngLen > 5 + payloadLen) break;
+      const tileBlob = new Blob([new Uint8Array(buf, off, pngLen)], { type: 'image/png' });
+      off += pngLen;
+      jobs.push(createImageBitmap(tileBlob).then(bmp => ({ dx, dy, w, h, bmp })).catch(() => null));
+    }
+    Promise.all(jobs).then((items) => {
+      let updated = false;
+      for (const it of items) {
+        if (!it) continue;
+        state.atlasCtx.clearRect(it.dx, it.dy, it.w, it.h);
+        state.atlasCtx.drawImage(it.bmp, it.dx, it.dy, it.w, it.h);
+        it.bmp.close();
+        updated = true;
+      }
+      if (updated && state.atlasTexture) {
+        state.atlasTexture.needsUpdate = true;
+      }
+    });
   }
 }
 

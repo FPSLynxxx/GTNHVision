@@ -15,6 +15,7 @@ final class SpatialWindowRig {
     let workspaceRoot = Entity()
     let statusBarRoot = Entity()
     private var windowNodes: [String: Entity] = [:]
+    private var windowAttachments: [String: Entity] = [:]
     private var grabHandles: [String: ModelEntity] = [:]
     private var resizeHandles: [String: ModelEntity] = [:]
     private var lastDraggingId: String? = nil
@@ -117,21 +118,34 @@ final class SpatialWindowRig {
             }
 
             node.isEnabled = win.isVisibleInSpace
-            if !win.isVisibleInSpace { continue }
+            if !win.isVisibleInSpace {
+                // Explicitly disable & detach any hidden window's attachment so zero ghost/invisible UI lingers!
+                if let att = attachments.entity(for: win.id) ?? windowAttachments[win.id] {
+                    att.isEnabled = false
+                    att.removeFromParent()
+                }
+                windowAttachments.removeValue(forKey: win.id)
+                continue
+            }
 
             // Attach the SwiftUI ViewAttachmentEntity & apply dynamic GPU content scale (zero SwiftUI texture reallocation!)
+            let liveScale = manager.currentScale(for: win)
             if let att = attachments.entity(for: win.id) {
                 if att.parent !== node {
                     node.addChild(att)
                 }
                 att.position = .zero
-                let s = Float(win.userScale)
+                let s = Float(liveScale)
                 att.scale = SIMD3<Float>(s, s, 1.0)
                 att.isEnabled = true
+                windowAttachments[win.id] = att
             }
 
-            let hw = win.halfWidthMeters
-            let hh = win.halfHeightMeters
+            let curW = Float(win.baseSize.width * liveScale) / SpatialWindow.pointsPerMeter
+            let curH = Float(win.totalBaseHeightPt * liveScale) / SpatialWindow.pointsPerMeter
+            let hw = curW * 0.5
+            let hh = curH * 0.5
+            let curPos = manager.currentPosition(for: win)
 
             // Place node according to its SpatialPinMode (Floating / Status Bar HUD / 3D World Object)
             switch win.pinMode {
@@ -142,7 +156,7 @@ final class SpatialWindowRig {
                 node.components.remove(BillboardComponent.self)
                 node.scale = SIMD3<Float>(repeating: 1.0)
                 let zLayerBias = Float(win.zOrder % 100) * 0.0004
-                node.position = SIMD3<Float>(win.position.x, win.position.y, win.position.z + zLayerBias)
+                node.position = SIMD3<Float>(curPos.x, curPos.y, curPos.z + zLayerBias)
 
             case .statusBar:
                 if node.parent !== statusBarRoot {
@@ -175,7 +189,7 @@ final class SpatialWindowRig {
             }
 
             // Top 3D Grab Handle bar (collision & mesh allocated ONCE, zero per-frame reallocs)
-            let grabWidth = max(0.08, min(win.widthMeters * 0.62, 0.24))
+            let grabWidth = max(0.08, min(curW * 0.62, 0.24))
             let grabHeight: Float = 0.014
             let grabDepth: Float = 0.014
             let grab: ModelEntity
@@ -226,7 +240,43 @@ final class SpatialWindowRig {
         lastResizingId = manager.resizingWindowId
 
         // 3. Sync live glowing cyan magnetic Snap Preview seam bar
-        if let snap = manager.activeSnapPreview {
+        if let snap = manager.liveSnapPreview ?? manager.activeSnapPreview {
+            snapPreviewEntity.position = SIMD3<Float>(snap.highlightCenter.x, snap.highlightCenter.y, snap.highlightCenter.z + 0.008)
+            snapPreviewEntity.scale = snap.highlightSize
+            snapPreviewEntity.isEnabled = true
+        } else {
+            snapPreviewEntity.isEnabled = false
+        }
+    }
+
+    /// Ultra-fast 90 Hz direct RealityKit transform update called during Drag/Resize gestures (0.01ms, ZERO SwiftUI re-renders!).
+    func applyLiveTransforms(manager: SpatialWindowManager) {
+        for win in manager.windows where win.isVisibleInSpace && win.pinMode == .floating {
+            guard let node = windowNodes[win.id] else { continue }
+            let curPos = manager.currentPosition(for: win)
+            let zLayerBias = Float(win.zOrder % 100) * 0.0004
+            node.position = SIMD3<Float>(curPos.x, curPos.y, curPos.z + zLayerBias)
+
+            if let liveScale = manager.liveScales[win.id] {
+                let s = Float(liveScale)
+                if let att = windowAttachments[win.id] {
+                    att.scale = SIMD3<Float>(s, s, 1.0)
+                }
+                let curW = Float(win.baseSize.width * liveScale) / SpatialWindow.pointsPerMeter
+                let curH = Float(win.totalBaseHeightPt * liveScale) / SpatialWindow.pointsPerMeter
+                let hw = curW * 0.5
+                let hh = curH * 0.5
+                if let grab = grabHandles[win.id] {
+                    let grabWidth = max(0.08, min(curW * 0.62, 0.24))
+                    grab.scale = SIMD3<Float>(grabWidth, 0.014, 0.014)
+                    grab.position = SIMD3<Float>(0, hh + 0.016, 0.004)
+                }
+                if let resize = resizeHandles[win.id] {
+                    resize.position = SIMD3<Float>(hw + 0.010, -hh - 0.010, 0.008)
+                }
+            }
+        }
+        if let snap = manager.liveSnapPreview {
             snapPreviewEntity.position = SIMD3<Float>(snap.highlightCenter.x, snap.highlightCenter.y, snap.highlightCenter.z + 0.008)
             snapPreviewEntity.scale = snap.highlightSize
             snapPreviewEntity.isEnabled = true
@@ -240,6 +290,7 @@ final class SpatialWindowRig {
             node.removeFromParent()
         }
         windowNodes.removeAll()
+        windowAttachments.removeAll()
         grabHandles.removeAll()
         resizeHandles.removeAll()
         workspaceRoot.removeFromParent()

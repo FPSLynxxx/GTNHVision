@@ -17,6 +17,12 @@ final class SpatialWindowManager: ObservableObject {
     @Published var draggingWindowId: String? = nil
     @Published var resizingWindowId: String? = nil
 
+    /// Non-published live drag/resize transforms mutated at 90 Hz directly onto RealityKit entities
+    /// without firing SwiftUI `objectWillChange` re-renders! Committed into `windows` on gesture end.
+    var livePositions: [String: SIMD3<Float>] = [:]
+    var liveScales: [String: CGFloat] = [:]
+    var liveSnapPreview: SnapCandidate? = nil
+
     /// Callback fired when a specific window is closed (e.g. WAILA Inspector sends `{"cancel":true}`).
     var onWindowClosed: ((SpatialWindowKind) -> Void)?
 
@@ -190,6 +196,14 @@ final class SpatialWindowManager: ObservableObject {
 
     // MARK: - 3D Grab & Edge-to-Edge Magnetic Snap / Dock
 
+    func currentPosition(for win: SpatialWindow) -> SIMD3<Float> {
+        livePositions[win.id] ?? win.position
+    }
+
+    func currentScale(for win: SpatialWindow) -> CGFloat {
+        liveScales[win.id] ?? win.userScale
+    }
+
     func beginDrag(id: String) {
         guard let idx = index(of: id) else { return }
         if windows[idx].pinMode != .floating {
@@ -197,8 +211,10 @@ final class SpatialWindowManager: ObservableObject {
         }
         focus(id: id)
         draggingWindowId = id
-        activeSnapPreview = nil
+        liveSnapPreview = nil
+        if activeSnapPreview != nil { activeSnapPreview = nil }
         dragStartPositions.removeAll()
+        livePositions.removeAll()
         dragWasDockedChild = windows[idx].dockedTo != nil
 
         // If this window is a cluster root (not docked to a parent), move all its docked descendants together.
@@ -211,6 +227,7 @@ final class SpatialWindowManager: ObservableObject {
         for cid in dragMovedClusterIds {
             if let w = window(id: cid) {
                 dragStartPositions[cid] = w.position
+                livePositions[cid] = w.position
             }
         }
     }
@@ -231,28 +248,39 @@ final class SpatialWindowManager: ObservableObject {
                     }
                 }
             } else {
-                // Slight visual tug before breakaway
-                windows[idx].position = startPos + deltaWorkspace * 0.25
+                // Slight visual tug before breakaway (zero SwiftUI re-renders!)
+                livePositions[id] = startPos + deltaWorkspace * 0.25
                 return
             }
         }
 
-        // Move dragged window (and its docked descendants) in full 3D space
+        // Move dragged window (and its docked descendants) in full 3D space via non-published livePositions
         let proposedPos = startPos + deltaWorkspace
-        windows[idx].position = proposedPos
+        livePositions[id] = proposedPos
         for cid in dragMovedClusterIds where cid != id {
-            if let cIdx = index(of: cid), let cStart = dragStartPositions[cid] {
-                windows[cIdx].position = cStart + deltaWorkspace
+            if let cStart = dragStartPositions[cid] {
+                livePositions[cid] = cStart + deltaWorkspace
             }
         }
 
         // Check magnetic snap against all other visible windows outside our moved cluster
-        activeSnapPreview = findBestSnapCandidate(for: id, proposedPos: proposedPos, excluding: dragMovedClusterIds)
+        let candidate = findBestSnapCandidate(for: id, proposedPos: proposedPos, excluding: dragMovedClusterIds)
+        liveSnapPreview = candidate
+        // Only publish to SwiftUI when snap target or edge actually changes (not every frame!)
+        if activeSnapPreview?.targetId != candidate?.targetId || activeSnapPreview?.edge != candidate?.edge {
+            activeSnapPreview = candidate
+        }
     }
 
     func endDrag(id: String) {
         guard draggingWindowId == id else { return }
-        if let snap = activeSnapPreview, snap.sourceId == id, let idx = index(of: id) {
+        // Commit livePositions into published `windows` once on gesture end
+        for (cid, pos) in livePositions {
+            if let cIdx = index(of: cid) {
+                windows[cIdx].position = pos
+            }
+        }
+        if let snap = liveSnapPreview, snap.sourceId == id, let idx = index(of: id) {
             let moveDelta = snap.snappedPosition - windows[idx].position
             windows[idx].position = snap.snappedPosition
             windows[idx].dockedTo = DockLink(
@@ -268,8 +296,10 @@ final class SpatialWindowManager: ObservableObject {
             }
             recomputeDockedLayout()
         }
+        livePositions.removeAll()
+        liveSnapPreview = nil
         draggingWindowId = nil
-        activeSnapPreview = nil
+        if activeSnapPreview != nil { activeSnapPreview = nil }
         dragStartPositions.removeAll()
         dragMovedClusterIds.removeAll()
         dragWasDockedChild = false
@@ -284,6 +314,10 @@ final class SpatialWindowManager: ObservableObject {
         resizeStartScale = windows[idx].userScale
         resizeStartPos = windows[idx].position
         resizeStartHalfSize = SIMD2<Float>(windows[idx].halfWidthMeters, windows[idx].halfHeightMeters)
+        livePositions.removeAll()
+        liveScales.removeAll()
+        livePositions[id] = resizeStartPos
+        liveScales[id] = resizeStartScale
     }
 
     func updateResize(id: String, deltaWorkspace: SIMD3<Float>) {
@@ -293,28 +327,31 @@ final class SpatialWindowManager: ObservableObject {
         let startH = max(0.05, resizeStartHalfSize.y * 2.0)
         let ratioX = (startW + deltaWorkspace.x) / startW
         let ratioY = (startH - deltaWorkspace.y) / startH
-        // Blend dominant axis smoothly so diagonal, horizontal, or vertical corner drags all feel natural
         let factor = CGFloat(abs(deltaWorkspace.x) >= abs(deltaWorkspace.y) ? ratioX : ratioY)
         let nextScale = min(max(resizeStartScale * factor, SpatialWindow.minScale), SpatialWindow.maxScale)
-        windows[idx].userScale = nextScale
 
-        // Keep top-left corner anchored while dragging bottom-right corner so handle tracks your hand 1:1
-        let newHalfW = windows[idx].halfWidthMeters
-        let newHalfH = windows[idx].halfHeightMeters
+        // Update non-published liveScales & livePositions at 90 Hz with ZERO SwiftUI re-renders!
+        liveScales[id] = nextScale
+        let win = windows[idx]
+        let newHalfW = Float(win.baseSize.width * nextScale) / SpatialWindow.pointsPerMeter * 0.5
+        let newHalfH = Float(win.totalBaseHeightPt * nextScale) / SpatialWindow.pointsPerMeter * 0.5
         let topLeftX = resizeStartPos.x - resizeStartHalfSize.x
         let topLeftY = resizeStartPos.y + resizeStartHalfSize.y
-        windows[idx].position = SIMD3<Float>(
+        livePositions[id] = SIMD3<Float>(
             topLeftX + newHalfW,
             topLeftY - newHalfH,
             resizeStartPos.z
         )
-
-        // Keep any docked neighbor windows seamlessly glued edge-to-edge as this window scales!
-        recomputeDockedLayout()
     }
 
     func endResize(id: String) {
         guard resizingWindowId == id else { return }
+        if let idx = index(of: id) {
+            if let s = liveScales[id] { windows[idx].userScale = s }
+            if let p = livePositions[id] { windows[idx].position = p }
+        }
+        livePositions.removeAll()
+        liveScales.removeAll()
         resizingWindowId = nil
         recomputeDockedLayout()
     }

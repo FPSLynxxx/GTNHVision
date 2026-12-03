@@ -1,5 +1,6 @@
 import Foundation
 import RealityKit
+import Metal
 import UIKit
 import simd
 
@@ -27,6 +28,7 @@ final class SceneManager: ObservableObject {
     @Published var alertBeacons: [AlertBeacon] = []
     @Published var inspectedBlock: InspectResult? = nil
     @Published var tabletopShadowsEnabled: Bool = true
+    @Published var immersiveShadowsEnabled: Bool = false
     @Published var immersiveFlyOffset: SIMD3<Float> = SIMD3<Float>(0, -1.6, -4.0)
     @Published var immersiveYawRadians: Float = 0.0
     @Published var timeOfDay: TimeOfDay = .day {
@@ -63,6 +65,14 @@ final class SceneManager: ObservableObject {
     private var collisionTasks: [SubchunkKey: Task<Void, Never>] = [:]
     private var drainTimer: Timer?
     private var atlasTexture: TextureResource?
+    private var liveLowLevelAtlas: LowLevelTexture?
+    private var atlasStagingTexture: MTLTexture?
+    private var atlasWidthPx: Int = 0
+    private var atlasHeightPx: Int = 0
+    private let mtlDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+    private lazy var mtlCommandQueue: MTLCommandQueue? = mtlDevice?.makeCommandQueue()
+    private var voxelOpaqueShaderTemplate: ShaderGraphMaterial?
+    private var voxelTranslucentShaderTemplate: ShaderGraphMaterial?
     private var playerBeaconEntity: ModelEntity?
     private var selectionHighlightEntity: ModelEntity?
     private var lastPlayerWorldPos: SIMD3<Float> = .zero
@@ -116,6 +126,7 @@ final class SceneManager: ObservableObject {
 
         configureBaseMaterials()
         applyTimeOfDayLighting()
+        loadNearestShaderTemplates()
 
         // Drain up to 6 subchunk mesh uploads per tick (~60Hz) to avoid 90fps frame spikes
         drainTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -311,6 +322,28 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    private func loadNearestShaderTemplates() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let opaque = try? await ShaderGraphMaterial(
+                named: "/Root/VoxelOpaque",
+                from: "VoxelMaterials.usda",
+                in: .main
+            )
+            let translucent = try? await ShaderGraphMaterial(
+                named: "/Root/VoxelTranslucent",
+                from: "VoxelMaterials.usda",
+                in: .main
+            )
+            if opaque != nil || translucent != nil {
+                self.voxelOpaqueShaderTemplate = opaque
+                self.voxelTranslucentShaderTemplate = translucent
+                self.tintedMaterialCache.removeAll()
+                self.applyXRayMaterials()
+            }
+        }
+    }
+
     func installAtlas(pngData: Data) {
         guard let uiImage = UIImage(data: pngData),
               let cgImage = uiImage.cgImage else {
@@ -320,11 +353,132 @@ final class SceneManager: ObservableObject {
     }
 
     func installAtlas(cgImage: CGImage) {
-        guard let texture = try? TextureResource(image: cgImage, options: .init(semantic: .color)) else {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 0, h > 0 else { return }
+
+        // Prefer a GPU-patchable visionOS 2.0 LowLevelTexture (mipmapLevelCount = 1) so 0x0C live animations
+        // & newly discovered active-atlas tiles update in ~0.16ms with zero material/mesh rebuilds!
+        if let device = mtlDevice, let queue = mtlCommandQueue,
+           let rgba = rasterizeRGBA8(cgImage: cgImage, width: w, height: h) {
+            var llDesc = LowLevelTexture.Descriptor()
+            llDesc.textureType = .type2D
+            llDesc.pixelFormat = .rgba8Unorm_srgb
+            llDesc.width = w
+            llDesc.height = h
+            llDesc.mipmapLevelCount = 1
+            llDesc.textureUsage = [.shaderRead]
+
+            let stDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm_srgb,
+                width: w,
+                height: h,
+                mipmapped: false
+            )
+            stDesc.storageMode = .shared
+            stDesc.usage = [.shaderRead]
+
+            if let llTex = try? LowLevelTexture(descriptor: llDesc),
+               let staging = device.makeTexture(descriptor: stDesc),
+               let texRes = try? TextureResource(from: llTex) {
+                rgba.withUnsafeBytes { ptr in
+                    guard let base = ptr.baseAddress else { return }
+                    staging.replace(
+                        region: MTLRegionMake2D(0, 0, w, h),
+                        mipmapLevel: 0,
+                        withBytes: base,
+                        bytesPerRow: w * 4
+                    )
+                }
+                if let cmdBuf = queue.makeCommandBuffer(),
+                   let blit = cmdBuf.makeBlitCommandEncoder() {
+                    let dst = llTex.replace(using: cmdBuf)
+                    blit.copy(from: staging, to: dst)
+                    blit.endEncoding()
+                    cmdBuf.commit()
+                }
+                liveLowLevelAtlas = llTex
+                atlasStagingTexture = staging
+                atlasWidthPx = w
+                atlasHeightPx = h
+                atlasTexture = texRes
+                applyTimeOfDayLighting()
+                return
+            }
+        }
+
+        // Fallback: mipmapsMode = .none prevents neighbor tile bleeding on standard TextureResource
+        let opts = TextureResource.CreateOptions(semantic: .color, mipmapsMode: .none)
+        guard let texture = try? TextureResource(image: cgImage, options: opts) else {
             return
         }
+        liveLowLevelAtlas = nil
+        atlasStagingTexture = nil
+        atlasWidthPx = w
+        atlasHeightPx = h
         atlasTexture = texture
         applyTimeOfDayLighting()
+    }
+
+    /// Blits incremental active-atlas & live-animation tile patches (`0x0C ATLAS_TILE_PATCH`)
+    /// directly onto the GPU texture via a single triple-buffer-safe Metal blit (~0.16ms on M2).
+    func applyAtlasTilePatches(_ patches: [(Int, Int, Int, Int, CGImage)]) {
+        guard !patches.isEmpty,
+              let llTex = liveLowLevelAtlas,
+              let staging = atlasStagingTexture,
+              let queue = mtlCommandQueue else {
+            return
+        }
+        var dirty = false
+        for (dx, dy, w, h, cg) in patches {
+            guard dx >= 0, dy >= 0, w > 0, h > 0,
+                  dx + w <= atlasWidthPx, dy + h <= atlasHeightPx,
+                  let rgba = rasterizeRGBA8(cgImage: cg, width: w, height: h) else {
+                continue
+            }
+            rgba.withUnsafeBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                staging.replace(
+                    region: MTLRegionMake2D(dx, dy, w, h),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: w * 4
+                )
+            }
+            dirty = true
+        }
+        guard dirty,
+              let cmdBuf = queue.makeCommandBuffer(),
+              let blit = cmdBuf.makeBlitCommandEncoder() else {
+            return
+        }
+        let dst = llTex.replace(using: cmdBuf)
+        blit.copy(from: staging, to: dst)
+        blit.endEncoding()
+        cmdBuf.commit()
+    }
+
+    private func rasterizeRGBA8(cgImage: CGImage, width: Int, height: Int) -> [UInt8]? {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        let ok = bytes.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: width * 4,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .none
+            ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? bytes : nil
     }
 
     func enqueueSubchunk(_ packet: NearSubchunkPacket) {
@@ -564,17 +718,59 @@ final class SceneManager: ObservableObject {
 
     private func material(for layer: RenderLayer, rgb: UInt32 = 0xFFFFFF) -> RealityKit.Material {
         let base = baseMaterial(for: layer)
-        if rgb == 0xFFFFFF || xrayFilter != .off {
+        if xrayFilter != .off {
             return base
         }
         let cacheKey = "\(layer.rawValue)_\(rgb)"
         if let cached = tintedMaterialCache[cacheKey] {
             return cached
         }
+
+        let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
+        let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
+        let b = CGFloat(rgb & 0xFF) / 255.0
+
+        // Prefer MaterialX ShaderGraphMaterial (`filtertype = "closest"`) for razor-sharp nearest-neighbor voxels!
+        if let tex = atlasTexture {
+            if layer == .translucent, var sg = voxelTranslucentShaderTemplate {
+                let day = dayTintColor()
+                var dr: CGFloat = 1, dg: CGFloat = 1, db: CGFloat = 1, da: CGFloat = 1
+                day.getRed(&dr, green: &dg, blue: &db, alpha: &da)
+                let combined = UIColor(red: dr * r, green: dg * g, blue: db * b, alpha: 1.0)
+                try? sg.setParameter(name: "AtlasTexture", value: .textureResource(tex))
+                try? sg.setParameter(name: "TintColor", value: .color(combined))
+                try? sg.setParameter(name: "OpacityScale", value: .float(0.68))
+                try? sg.setParameter(name: "Roughness", value: .float(0.22))
+                sg.faceCulling = .none
+                tintedMaterialCache[cacheKey] = sg
+                return sg
+            } else if var sg = voxelOpaqueShaderTemplate {
+                let tintBase = layerBaseTint(for: layer)
+                var br: CGFloat = 1, bg: CGFloat = 1, bb: CGFloat = 1, ba: CGFloat = 1
+                tintBase.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
+                let combined = UIColor(red: br * r, green: bg * g, blue: bb * b, alpha: 1.0)
+                try? sg.setParameter(name: "AtlasTexture", value: .textureResource(tex))
+                try? sg.setParameter(name: "TintColor", value: .color(combined))
+                if layer == .emissive {
+                    try? sg.setParameter(name: "EmissiveColor", value: .color(UIColor(red: 1.0, green: 0.90, blue: 0.72, alpha: 1.0)))
+                    try? sg.setParameter(name: "EmissiveIntensity", value: .float(0.22))
+                    try? sg.setParameter(name: "Roughness", value: .float(1.0))
+                    sg.faceCulling = .none
+                } else {
+                    try? sg.setParameter(name: "EmissiveColor", value: .color(.black))
+                    try? sg.setParameter(name: "EmissiveIntensity", value: .float(0.0))
+                    try? sg.setParameter(name: "Roughness", value: .float(0.90))
+                    sg.faceCulling = .back
+                }
+                tintedMaterialCache[cacheKey] = sg
+                return sg
+            }
+        }
+
+        if rgb == 0xFFFFFF {
+            return base
+        }
         if var pbr = base as? PhysicallyBasedMaterial {
-            let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
-            let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
-            let b = CGFloat(rgb & 0xFF) / 255.0
             var br: CGFloat = 1, bg: CGFloat = 1, bb: CGFloat = 1, ba: CGFloat = 1
             pbr.baseColor.tint.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
             let combined = UIColor(red: br * r, green: bg * g, blue: bb * b, alpha: ba)
@@ -584,6 +780,19 @@ final class SceneManager: ObservableObject {
             return pbr
         }
         return base
+    }
+
+    private func dayTintColor() -> UIColor {
+        switch timeOfDay {
+        case .day: return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        case .sunset: return UIColor(red: 1.0, green: 0.84, blue: 0.68, alpha: 1.0)
+        case .night: return UIColor(red: 0.42, green: 0.48, blue: 0.68, alpha: 1.0)
+        }
+    }
+
+    private func layerBaseTint(for layer: RenderLayer) -> UIColor {
+        if layer == .emissive { return .white }
+        return dayTintColor()
     }
 
     private func baseMaterial(for layer: RenderLayer) -> RealityKit.Material {

@@ -14,12 +14,11 @@ struct InspectorCardView: View {
 
     private static let maxTooltipWidth: CGFloat = 392
     private static let maxTooltipHeight: CGFloat = 212
-    private static let maxPixelScale = 4
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             tooltip
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
             // Viewer actions stay outside the WAILA tooltip PNG, never drawn into it.
             HStack(spacing: 10) {
@@ -79,28 +78,16 @@ struct InspectorCardView: View {
     }
 
     private func pixelImage(_ image: CGImage) -> some View {
-        let pixelWidth = image.width
-        let pixelHeight = image.height
-        let fitScale = min(
-            Int(Self.maxTooltipWidth) / max(pixelWidth, 1),
-            Int(Self.maxTooltipHeight) / max(pixelHeight, 1)
-        )
-        let scale = CGFloat(max(1, min(fitScale, Self.maxPixelScale)))
-        let width = CGFloat(pixelWidth) * scale
-        let height = CGFloat(pixelHeight) * scale
-
-        return ScrollView([.horizontal, .vertical]) {
-            Image(decorative: image, scale: 1)
-                .resizable()
-                .interpolation(.none)
-                .antialiased(false)
-                .frame(width: width, height: height)
-        }
-        .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
-        .frame(width: min(width, Self.maxTooltipWidth), height: min(height, Self.maxTooltipHeight))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(result.name)
-        .accessibilityAddTraits(.isImage)
+        // Scale cleanly to fit the inspector container with zero scrolling and crisp nearest-neighbor pixels
+        Image(decorative: image, scale: 1)
+            .resizable()
+            .interpolation(.none)
+            .antialiased(false)
+            .aspectRatio(contentMode: .fit)
+            .frame(maxWidth: Self.maxTooltipWidth, maxHeight: Self.maxTooltipHeight, alignment: .center)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(result.name)
+            .accessibilityAddTraits(.isImage)
     }
 
     private func unavailable(systemImage: String?, text: String) -> some View {

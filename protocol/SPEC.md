@@ -150,4 +150,17 @@ UTF-8 JSON payload. After a Start request the server sends an initial response, 
 
 No `wailaImage` and no `wailaError` means the capture is still loading. With `wailaError`, the tooltip is unavailable. Clients never recreate the tooltip from text or metadata.
 
-Clients show the PNG at the largest integer pixel scale that fits, with nearest-neighbor sampling and the native aspect ratio; images larger than the available area scroll at 1×. Viewer coordinates and Close/Fly controls appear outside the image.
+Clients display the PNG scaled cleanly to fit the inspector container (`aspectRatio(.fit)`, nearest-neighbor sampling, native aspect ratio, zero scrollbars). Viewer coordinates and Close/Fly controls appear outside the image.
+
+---
+
+### `0x0C` — `ATLAS_TILE_PATCH` (Server → AVP)
+
+Incremental tile update for the compact active-only texture atlas (`2048×2048`). Sent whenever a newly discovered block/fluid/TileEntity sprite is allocated into the active atlas, or when an active animated sprite (`water`, `lava`, flowing pipe fluids, active GTNH machines, Ender IO conduits, AE2 controllers) advances its animation frame.
+
+| Type | Field | Description |
+| :--- | :--- | :--- |
+| `u16` | `patch_count` | Number of tile patches in this frame |
+| `[TilePatch]` | `patches` | Repeated `patch_count` times: `u16 dest_x`, `u16 dest_y`, `u16 width`, `u16 height`, `u32 png_len`, `[u8] png_bytes` |
+
+*Clients blit each decoded PNG directly into `(dest_x, dest_y)` of the live GPU atlas texture (`LowLevelTexture` on Vision Pro, `CanvasTexture` on desktop preview) with zero mesh rebuilds.*

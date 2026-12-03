@@ -5,7 +5,6 @@ import simd
 struct DioramaView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
-    @EnvironmentObject private var profiler: PerfProfiler
     @EnvironmentObject private var windowManager: SpatialWindowManager
 
     @State private var windowRig = SpatialWindowRig()
@@ -16,6 +15,8 @@ struct DioramaView: View {
     @State private var pinchStartScale: Float? = nil
     @State private var frameSub: EventSubscription?
     @State private var tabletopSun: DirectionalLight?
+    @State private var lastAppliedTimeOfDay: TimeOfDay? = nil
+    @State private var lastAppliedShadows: Bool? = nil
 
     var body: some View {
         RealityView { content, attachments in
@@ -67,7 +68,7 @@ struct DioramaView: View {
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
                 if !sceneManager.isImmersiveOpen {
-                    profiler.recordFrame(
+                    bridge.profiler.recordFrame(
                         deltaTime: event.deltaTime,
                         activeMeshes: sceneManager.activeEntitiesCount,
                         activeTriangles: sceneManager.activeTriangles,
@@ -84,7 +85,7 @@ struct DioramaView: View {
             }
             updateDioramaTransform()
             if let sun = tabletopSun {
-                updateTabletopSun(sun)
+                updateTabletopSunIfNeeded(sun)
             }
             windowRig.sync(
                 manager: windowManager,
@@ -98,16 +99,16 @@ struct DioramaView: View {
                 SpatialDockPillView(
                     windowManager: windowManager,
                     bridge: bridge,
-                    profiler: profiler,
+                    profiler: bridge.profiler,
                     sceneManager: sceneManager
                 )
             }
-            ForEach(windowManager.windows) { win in
+            ForEach(windowManager.visibleWindows) { win in
                 Attachment(id: win.id) {
                     SpatialManagedWindowView(window: win)
                         .environmentObject(bridge)
                         .environmentObject(sceneManager)
-                        .environmentObject(profiler)
+                        .environmentObject(bridge.profiler)
                         .environmentObject(windowManager)
                 }
             }
@@ -169,9 +170,11 @@ struct DioramaView: View {
                     if let winId = activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                        windowRig.applyLiveTransforms(manager: windowManager)
                     } else if let winId = activeWindowResizeId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateResize(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                        windowRig.applyLiveTransforms(manager: windowManager)
                     } else {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
                         let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
@@ -239,7 +242,16 @@ struct DioramaView: View {
         )
     }
 
+    private func updateTabletopSunIfNeeded(_ sun: DirectionalLight) {
+        if lastAppliedTimeOfDay == sceneManager.timeOfDay && lastAppliedShadows == sceneManager.tabletopShadowsEnabled {
+            return
+        }
+        updateTabletopSun(sun)
+    }
+
     private func updateTabletopSun(_ sun: DirectionalLight) {
+        lastAppliedTimeOfDay = sceneManager.timeOfDay
+        lastAppliedShadows = sceneManager.tabletopShadowsEnabled
         switch sceneManager.timeOfDay {
         case .day:
             sun.light.intensity = 2200
