@@ -3,7 +3,7 @@ import CoreGraphics
 import simd
 
 /// Extensible registry of all managed spatial GUI/HUD/UI panels.
-/// Adding any future UI panel only requires adding a case here and providing its SwiftUI view.
+/// Sized to Apple visionOS HIG ergonomics (generous 44–60pt gaze-pinch targets & comfortable spacing).
 enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
     case controls = "controls"
     case inspector = "inspector"
@@ -35,30 +35,30 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         }
     }
 
-    /// Design-space point dimensions (at scale 1.0) used for dynamic proportional content scaling.
+    /// Design-space point dimensions (at scale 1.0) honoring Apple visionOS HIG target sizes & spacing.
     var baseSize: CGSize {
         switch self {
-        case .controls: return CGSize(width: 316, height: 590)
-        case .inspector: return CGSize(width: 420, height: 290)
-        case .alerts: return CGSize(width: 300, height: 280)
+        case .controls: return CGSize(width: 368, height: 640)
+        case .inspector: return CGSize(width: 468, height: 316)
+        case .alerts: return CGSize(width: 356, height: 320)
         }
     }
 
     /// Compact single-row HUD strip width (points) when pinned to `.statusBar`.
     var compactHudWidthPt: CGFloat {
         switch self {
-        case .controls: return 430
-        case .inspector: return 340
-        case .alerts: return 270
+        case .controls: return 480
+        case .inspector: return 380
+        case .alerts: return 310
         }
     }
 
     /// Default ergonomic wing spawn position in workspace-local meters (frames the center diorama cleanly).
     var defaultPosition: SIMD3<Float> {
         switch self {
-        case .controls: return SIMD3<Float>(-0.50, 0.02, 0.0)
-        case .inspector: return SIMD3<Float>(0.46, 0.08, 0.0)
-        case .alerts: return SIMD3<Float>(0.46, -0.22, 0.0)
+        case .controls: return SIMD3<Float>(-0.58, 0.02, 0.0)
+        case .inspector: return SIMD3<Float>(0.54, 0.10, 0.0)
+        case .alerts: return SIMD3<Float>(0.54, -0.24, 0.0)
         }
     }
 }
@@ -107,9 +107,7 @@ struct SnapCandidate: Equatable {
     let kind: SnapKind
     let alignOffset: Float
     let snappedPosition: SIMD3<Float>
-    /// Center of the glowing cyan 3D snap seam bar in workspace-local meters.
     let highlightCenter: SIMD3<Float>
-    /// Size `(width, height, depth)` of the glowing cyan 3D snap seam bar in meters.
     let highlightSize: SIMD3<Float>
 
     var edge: DockEdge? {
@@ -190,7 +188,7 @@ struct SpatialWindowPlacement: Equatable, Codable {
 enum SpatialPinMode: Equatable, Codable {
     /// Free-floating in the 3D workspace (can be grabbed, resized, tabbed, and snapped/docked edge-to-edge).
     case floating
-    /// Pinned to the persistent compact HUD Status Bar (head-tracked in 1:1 ImmersiveSpace, top rim in Tabletop).
+    /// Pinned to the persistent compact HUD Status Bar (gentle room-anchored lazy-follow in 1:1, top rim in Tabletop).
     case statusBar
     /// Pinned directly to a 3D Minecraft block / machine coordinate `(x, y, z)` in world space (billboarded + tethered).
     case worldObject(x: Int, y: Int, z: Int)
@@ -251,13 +249,13 @@ enum SpatialPinMode: Equatable, Codable {
 struct SpatialWindow: Identifiable, Equatable {
     /// Approximate RealityKit SwiftUI attachment conversion (~1360 pt per physical meter on visionOS).
     static let pointsPerMeter: Float = 1360.0
-    /// Chrome header height in design points (scales proportionally with `userScale`).
-    static let titleBarHeightPt: CGFloat = 44.0
+    /// Apple HIG ergonomic title bar height accommodating 44pt gaze-pinch chrome buttons.
+    static let titleBarHeightPt: CGFloat = 56.0
     /// Compact 1-row HUD strip height in design points when pinned to `.statusBar`.
-    static let compactHudHeightPt: CGFloat = 48.0
+    static let compactHudHeightPt: CGFloat = 58.0
     /// Minimum & maximum dynamic content scale bounds.
-    static let minScale: CGFloat = 0.55
-    static let maxScale: CGFloat = 2.10
+    static let minScale: CGFloat = 0.58
+    static let maxScale: CGFloat = 2.05
 
     let id: String
     let kind: SpatialWindowKind
@@ -271,9 +269,13 @@ struct SpatialWindow: Identifiable, Equatable {
     var dockedTo: DockLink?
     var tabParentId: String? = nil
     var activeTabId: String? = nil
-    /// Non-nil for multi-instance 3D pinned machine monitor cards (independent of the main WAILA inspector).
+    /// Non-nil for duplicated & locked WAILA instances (independent of the primary live WAILA Inspector).
     var pinnedInspectSnapshot: InspectResult? = nil
     var zOrder: Int
+
+    var isLockedCopy: Bool {
+        pinnedInspectSnapshot != nil
+    }
 
     var isPinnedCopy: Bool {
         pinnedInspectSnapshot != nil

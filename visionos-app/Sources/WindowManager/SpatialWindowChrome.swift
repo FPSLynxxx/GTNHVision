@@ -1,11 +1,10 @@
 import SwiftUI
 
-/// Shared Liquid Glass frame for every window hosted by `SpatialWindowManager`.
-/// Supports:
-/// - True compact single-row HUD capsule when pinned to `.statusBar`
-/// - Multi-tab Liquid Glass title bar with 1-pinch tab switching & tear-off
-/// - Dual bottom-left & bottom-right curved corner resize cues
-/// - Live magnetic edge-snap AND center-drop "Drop to Tab" highlights
+/// Native Apple visionOS HIG Liquid Glass window chrome:
+/// - Authentic translucent `.glassBackgroundEffect` (restrained subtle scrim, never heavy opaque paint)
+/// - Generous `44pt` circular/capsule gaze-pinch buttons with comfortable `10–12pt` spacing & `.hoverEffect(.highlight)`
+/// - Locked WAILA badge (`🔒 Locked`) for independent duplicated machine cards
+/// - True compact `58pt` single-row HUD capsule mode when pinned to `.statusBar`
 struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     let window: SpatialWindow
     let tabMembers: [SpatialWindow]
@@ -31,16 +30,16 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     }
 
     private var compactHudCapsule: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 12) {
             compactContent()
             unpinHudButton
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 16)
         .frame(width: window.displayBaseWidthPt, height: SpatialWindow.compactHudHeightPt, alignment: .leading)
-        .background(Color(red: 0.08, green: 0.11, blue: 0.18).opacity(0.76))
+        .background(Color.black.opacity(0.24))
         .clipShape(Capsule())
         .overlay(
-            Capsule().strokeBorder(Color.cyan.opacity(0.50), lineWidth: 1.2)
+            Capsule().strokeBorder(Color.cyan.opacity(0.50), lineWidth: 1.4)
         )
         .glassBackgroundEffect(in: Capsule())
     }
@@ -48,36 +47,38 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     private var unpinHudButton: some View {
         Button(action: onCyclePin) {
             Image(systemName: "pin.slash.fill")
-                .font(.caption2.bold())
+                .font(.callout.bold())
                 .foregroundStyle(Color.cyan)
-                .frame(width: 26, height: 26)
-                .background(Color.cyan.opacity(0.16), in: Circle())
+                .frame(width: 44, height: 44)
+                .background(Color.cyan.opacity(0.18), in: Circle())
         }
         .buttonStyle(.plain)
+        .contentShape(Circle())
         .hoverEffect(.highlight)
         .help("Unpin from HUD Status Bar")
     }
 
     private var fullWindowCard: some View {
-        let corner = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let corner = RoundedRectangle(cornerRadius: 28, style: .continuous)
         let strokeColor: Color = isTabMergeTarget
             ? Color.cyan
-            : (window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.18))
-        let strokeWidth: CGFloat = isTabMergeTarget ? 2.5 : (window.dockedTo != nil ? 1.5 : 1.0)
+            : (window.isLockedCopy
+               ? Color.cyan.opacity(0.65)
+               : (window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.20)))
+        let strokeWidth: CGFloat = isTabMergeTarget ? 3.0 : (window.isLockedCopy || window.dockedTo != nil ? 1.8 : 1.0)
 
         return VStack(spacing: 0) {
             titleBar
 
             Divider()
-                .overlay(Color.white.opacity(0.14))
+                .overlay(Color.white.opacity(0.16))
 
-            // Interior window body (scales dynamically on GPU via RealityKit `att.scale`)
             content()
                 .frame(width: window.baseSize.width, height: window.baseSize.height, alignment: .topLeading)
                 .clipped()
         }
         .frame(width: window.baseSize.width, height: window.totalBaseHeightPt, alignment: .topLeading)
-        .background(Color(red: 0.08, green: 0.10, blue: 0.16).opacity(0.74))
+        .background(Color.black.opacity(0.26))
         .overlay(alignment: .bottomLeading) {
             resizeCornerCue(isRight: false)
         }
@@ -100,56 +101,65 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     }
 
     private var titleBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 10) {
             if tabMembers.count > 1 {
                 tabStrip
             } else {
                 singleTitleHeader
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
 
             if isResizing {
                 Text("\(Int(round(window.userScale * 100)))%")
-                    .font(.caption2.monospacedDigit().bold())
+                    .font(.caption.monospacedDigit().bold())
                     .foregroundStyle(Color.cyan)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
                     .background(Color.black.opacity(0.45), in: Capsule())
             }
 
             pinButton
-            if !window.isPinnedCopy {
+            if !window.isLockedCopy {
                 minimizeButton
             }
             closeButton
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .frame(width: window.baseSize.width, height: SpatialWindow.titleBarHeightPt)
-        .background(Color.white.opacity(0.06))
+        .background(Color.white.opacity(0.05))
     }
 
     private var singleTitleHeader: some View {
-        HStack(spacing: 6) {
-            Image(systemName: window.isPinnedCopy ? "mappin.and.ellipse" : window.kind.systemImage)
-                .font(.caption.bold())
+        HStack(spacing: 8) {
+            Image(systemName: window.isLockedCopy ? "lock.fill" : window.kind.systemImage)
+                .font(.callout.bold())
                 .foregroundStyle(Color.cyan)
 
             Text(window.title)
-                .font(.subheadline.bold())
+                .font(.headline)
                 .foregroundStyle(Color.white)
                 .lineLimit(1)
+
+            if window.isLockedCopy {
+                Text("Locked")
+                    .font(.caption2.bold())
+                    .foregroundStyle(Color.black)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.cyan, in: Capsule())
+            }
 
             if window.dockedTo != nil {
                 Button(action: onUndock) {
                     Image(systemName: "link")
-                        .font(.caption2.bold())
+                        .font(.callout.bold())
                         .foregroundStyle(Color.cyan)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color.cyan.opacity(0.18), in: Capsule())
+                        .frame(width: 40, height: 40)
+                        .background(Color.cyan.opacity(0.20), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(Circle())
                 .hoverEffect(.highlight)
                 .help("Undock window")
             }
@@ -157,23 +167,23 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     }
 
     private var tabStrip: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             ForEach(tabMembers) { member in
                 let isSelected = member.id == activeTabId
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Button {
                         onSelectTab(member.id)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Image(systemName: member.kind.systemImage)
-                                .font(.caption2.bold())
+                                .font(.caption.bold())
                             Text(member.kind.shortTitle)
-                                .font(.caption2.bold())
+                                .font(.subheadline.bold())
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.85))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
+                        .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.9))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
                     }
                     .buttonStyle(.plain)
                     .hoverEffect(.highlight)
@@ -183,52 +193,53 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                             onDetachTab(member.id)
                         } label: {
                             Image(systemName: "arrow.up.forward.square")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(isSelected ? Color.black.opacity(0.75) : Color.cyan)
-                                .padding(.trailing, 5)
+                                .font(.caption.bold())
+                                .foregroundStyle(isSelected ? Color.black.opacity(0.8) : Color.cyan)
+                                .frame(width: 34, height: 34)
                         }
                         .buttonStyle(.plain)
                         .hoverEffect(.highlight)
-                        .help("Pop tab out into floating window")
+                        .help("Pop tab out")
                     }
                 }
-                .background(isSelected ? Color.cyan : Color.white.opacity(0.12), in: Capsule())
+                .background(isSelected ? Color.cyan : Color.white.opacity(0.14), in: Capsule())
             }
         }
     }
 
     private var tabMergeBadge: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Image(systemName: "square.stack.fill")
             Text("Drop to Stack as Tab")
-                .font(.caption.bold())
+                .font(.subheadline.bold())
         }
         .foregroundStyle(Color.black)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
         .background(Color.cyan, in: Capsule())
-        .shadow(color: Color.cyan.opacity(0.45), radius: 8)
+        .shadow(color: Color.cyan.opacity(0.45), radius: 10)
     }
 
     private var pinButton: some View {
         let isFloating = window.pinMode == .floating
         return Button(action: onCyclePin) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: window.pinMode.systemImage)
-                    .font(.caption2.bold())
+                    .font(.callout.bold())
                 if !isFloating {
                     Text(window.pinMode.label)
-                        .font(.caption2.bold())
+                        .font(.caption.bold())
                         .lineLimit(1)
                         .fixedSize()
                 }
             }
-            .foregroundStyle(isFloating ? Color.white.opacity(0.85) : Color.black)
-            .padding(.horizontal, isFloating ? 7 : 8)
-            .frame(minWidth: 28, minHeight: 28)
-            .background(isFloating ? Color.white.opacity(0.12) : Color.cyan, in: Capsule())
+            .foregroundStyle(isFloating ? Color.white : Color.black)
+            .padding(.horizontal, isFloating ? 11 : 12)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(isFloating ? Color.white.opacity(0.14) : Color.cyan, in: Capsule())
         }
         .buttonStyle(.plain)
+        .contentShape(Capsule())
         .hoverEffect(.highlight)
         .help("Pin to Status Bar HUD or 3D World Object")
     }
@@ -236,35 +247,37 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     private var minimizeButton: some View {
         Button(action: onMinimize) {
             Image(systemName: "minus")
-                .font(.caption.bold())
+                .font(.callout.bold())
                 .foregroundStyle(Color.white)
-                .frame(width: 28, height: 28)
-                .background(Color.white.opacity(0.12), in: Circle())
+                .frame(width: 44, height: 44)
+                .background(Color.white.opacity(0.14), in: Circle())
         }
         .buttonStyle(.plain)
+        .contentShape(Circle())
         .hoverEffect(.highlight)
     }
 
     private var closeButton: some View {
         Button(action: onClose) {
             Image(systemName: "xmark")
-                .font(.caption.bold())
+                .font(.callout.bold())
                 .foregroundStyle(Color.white)
-                .frame(width: 28, height: 28)
-                .background(Color.red.opacity(0.28), in: Circle())
+                .frame(width: 44, height: 44)
+                .background(Color.red.opacity(0.35), in: Circle())
         }
         .buttonStyle(.plain)
+        .contentShape(Circle())
         .hoverEffect(.highlight)
     }
 
     private func resizeCornerCue(isRight: Bool) -> some View {
         CornerArcShape(isRight: isRight)
             .stroke(
-                isResizing ? Color.cyan : Color.white.opacity(0.45),
-                style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                isResizing ? Color.cyan : Color.white.opacity(0.50),
+                style: StrokeStyle(lineWidth: 3.0, lineCap: .round)
             )
-            .frame(width: 16, height: 16)
-            .padding(7)
+            .frame(width: 20, height: 20)
+            .padding(9)
     }
 
     @ViewBuilder
@@ -272,18 +285,17 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
         let glow = Color.cyan
         switch edge {
         case .left:
-            HStack { Rectangle().fill(glow).frame(width: 5); Spacer() }
+            HStack { Rectangle().fill(glow).frame(width: 6); Spacer() }
         case .right:
-            HStack { Spacer(); Rectangle().fill(glow).frame(width: 5) }
+            HStack { Spacer(); Rectangle().fill(glow).frame(width: 6) }
         case .top:
-            VStack { Rectangle().fill(glow).frame(height: 5); Spacer() }
+            VStack { Rectangle().fill(glow).frame(height: 6); Spacer() }
         case .bottom:
-            VStack { Spacer(); Rectangle().fill(glow).frame(height: 5) }
+            VStack { Spacer(); Rectangle().fill(glow).frame(height: 6) }
         }
     }
 }
 
-/// Native visionOS-style subtle curved corner resize arc cue.
 private struct CornerArcShape: Shape {
     let isRight: Bool
 
@@ -306,7 +318,7 @@ private struct CornerArcShape: Shape {
     }
 }
 
-/// Floating Spatial Dock pill showing all managed windows, active 3D pins, Recenter UI, and Layout Presets.
+/// Floating Apple HIG Spatial Dock ornament with generous 44pt capsule targets & comfortable spacing.
 struct SpatialDockPillView: View {
     @ObservedObject var windowManager: SpatialWindowManager
     @ObservedObject var bridge: BridgeClient
@@ -314,12 +326,12 @@ struct SpatialDockPillView: View {
     @ObservedObject var sceneManager: SceneManager
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             statusReadout
 
             Divider()
-                .frame(height: 18)
-                .overlay(Color.white.opacity(0.22))
+                .frame(height: 24)
+                .overlay(Color.white.opacity(0.24))
 
             windowToggleButtons
 
@@ -333,20 +345,20 @@ struct SpatialDockPillView: View {
 
             presetsMenu
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
         .glassBackgroundEffect(in: Capsule())
     }
 
     private var statusReadout: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Circle()
                 .fill(bridge.isConnected ? Color.green : Color.orange)
-                .frame(width: 8, height: 8)
+                .frame(width: 10, height: 10)
 
             Text(String(format: "%.0f fps", profiler.fps))
-                .font(.caption.monospacedDigit().bold())
-                .foregroundStyle(Color.white.opacity(0.85))
+                .font(.subheadline.monospacedDigit().bold())
+                .foregroundStyle(Color.white.opacity(0.90))
         }
     }
 
@@ -360,30 +372,32 @@ struct SpatialDockPillView: View {
             Button {
                 windowManager.toggle(kind)
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 7) {
                     Image(systemName: kind.systemImage)
-                        .font(.caption2.bold())
+                        .font(.callout.bold())
                     Text(kind.shortTitle)
-                        .font(.caption.bold())
+                        .font(.subheadline.bold())
                         .lineLimit(1)
                         .fixedSize()
                     if alertCount > 0 {
                         Text("\(alertCount)")
-                            .font(.caption2.monospacedDigit().bold())
-                            .padding(.horizontal, 5)
+                            .font(.caption.monospacedDigit().bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
                             .background(Color.orange, in: Capsule())
                     } else if isMin {
                         Circle()
                             .fill(Color.cyan)
-                            .frame(width: 6, height: 6)
+                            .frame(width: 7, height: 7)
                     }
                 }
                 .foregroundStyle(Color.white)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 32)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .tint(isVisible ? Color.blue.opacity(0.8) : (isMin ? Color.cyan.opacity(0.35) : Color.gray.opacity(0.3)))
+            .buttonBorderShape(.capsule)
+            .tint(isVisible ? Color.blue.opacity(0.85) : (isMin ? Color.cyan.opacity(0.38) : Color.gray.opacity(0.32)))
             .hoverEffect(.highlight)
         }
     }
@@ -394,29 +408,30 @@ struct SpatialDockPillView: View {
                 Button(role: .destructive) {
                     windowManager.close(id: copy.id)
                 } label: {
-                    Label("Remove \(copy.title)", systemImage: "xmark.circle")
+                    Label("Close \(copy.title)", systemImage: "xmark.circle")
                 }
             }
             Divider()
             Button(role: .destructive) {
                 windowManager.clearAllPinnedCopies()
             } label: {
-                Label("Clear All 3D Pins", systemImage: "trash")
+                Label("Close All Locked WAILA Cards", systemImage: "trash")
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "mappin.and.ellipse")
-                    .font(.caption2.bold())
+            HStack(spacing: 6) {
+                Image(systemName: "lock.fill")
+                    .font(.callout.bold())
                 Text("\(windowManager.pinnedCopies.count)")
-                    .font(.caption2.monospacedDigit().bold())
+                    .font(.subheadline.monospacedDigit().bold())
             }
             .foregroundStyle(Color.cyan)
-            .padding(.horizontal, 8)
-            .frame(minHeight: 32)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
         }
         .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
         .hoverEffect(.highlight)
-        .help("Manage 3D pinned machine cards")
+        .help("Manage locked WAILA cards")
     }
 
     private var recenterButton: some View {
@@ -424,11 +439,12 @@ struct SpatialDockPillView: View {
             windowManager.onRecenterWorkspace?()
         } label: {
             Image(systemName: "viewfinder")
-                .font(.caption.bold())
+                .font(.callout.bold())
                 .foregroundStyle(Color.cyan)
-                .frame(width: 32, height: 32)
+                .frame(width: 44, height: 44)
         }
         .buttonStyle(.bordered)
+        .buttonBorderShape(.circle)
         .hoverEffect(.highlight)
         .help("Recenter UI in front of you")
     }
@@ -444,11 +460,12 @@ struct SpatialDockPillView: View {
             }
         } label: {
             Image(systemName: "rectangle.3.group")
-                .font(.caption.bold())
-                .foregroundStyle(Color.white.opacity(0.9))
-                .frame(width: 32, height: 32)
+                .font(.callout.bold())
+                .foregroundStyle(Color.white.opacity(0.92))
+                .frame(width: 44, height: 44)
         }
         .buttonStyle(.bordered)
+        .buttonBorderShape(.circle)
         .hoverEffect(.highlight)
         .help("Workspace layout presets")
     }

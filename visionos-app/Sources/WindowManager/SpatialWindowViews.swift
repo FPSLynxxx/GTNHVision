@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Routes each `SpatialWindow` (including tabbed stacks, compact `.statusBar` HUD strips,
-/// and multi-instance 3D pinned machine cards) to its SwiftUI content wrapped in `SpatialWindowChrome`.
+/// and independent duplicated & locked WAILA cards) to its SwiftUI content wrapped in `SpatialWindowChrome`.
 struct SpatialManagedWindowView: View {
     let window: SpatialWindow
     @EnvironmentObject private var bridge: BridgeClient
@@ -86,9 +86,12 @@ struct SpatialManagedWindowView: View {
                 InspectorCardView(
                     result: result,
                     isImmersive: sceneManager.isImmersiveOpen,
-                    isPinnedCopy: target.isPinnedCopy,
+                    isLockedCopy: target.isLockedCopy,
                     onFlyHere: {
                         sceneManager.flyImmersiveTo(x: result.x, y: result.y, z: result.z)
+                    },
+                    onDuplicateAndLock: {
+                        windowManager.duplicateAndLockInspector(result: result)
                     },
                     onPinCopyIn3D: {
                         windowManager.pinInspectorCopyIn3D(result: result)
@@ -98,15 +101,15 @@ struct SpatialManagedWindowView: View {
                     }
                 )
             } else {
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     ProgressView()
-                    Text("Tap any block to inspect its 1:1 WAILA tooltip")
+                    Text("Look at any block and pinch to inspect its 1:1 WAILA tooltip")
                         .font(.subheadline)
                         .foregroundStyle(Color.secondary)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(20)
+                .padding(24)
             }
         case .alerts:
             AlertsWindowView()
@@ -114,7 +117,7 @@ struct SpatialManagedWindowView: View {
     }
 }
 
-// MARK: - True Compact 1-Row Status Bar HUD Strips
+// MARK: - Apple HIG Compact 1-Row Status Bar HUD Strips (44pt Capsule Targets)
 
 private struct ControlsCompactHudStrip: View {
     @EnvironmentObject private var bridge: BridgeClient
@@ -125,20 +128,21 @@ private struct ControlsCompactHudStrip: View {
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Button {
                 toggleSpace()
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: sceneManager.isImmersiveOpen ? "arrow.down.right.and.arrow.up.left" : "visionpro")
                     Text(sceneManager.isImmersiveOpen ? "Exit 1:1" : "1:1")
-                        .font(.caption.bold())
+                        .font(.subheadline.bold())
                 }
                 .foregroundStyle(Color.white)
-                .padding(.horizontal, 8)
-                .frame(minHeight: 28)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 40)
             }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
             .tint(sceneManager.isImmersiveOpen ? Color.orange : Color.indigo)
             .hoverEffect(.highlight)
 
@@ -146,30 +150,33 @@ private struct ControlsCompactHudStrip: View {
                 cycleXRay()
             } label: {
                 Text("X-Ray: \(sceneManager.xrayFilter.rawValue)")
-                    .font(.caption2.bold())
+                    .font(.caption.bold())
                     .foregroundStyle(Color.white)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 28)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 40)
             }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
             .tint(sceneManager.xrayFilter == .off ? Color.gray.opacity(0.35) : Color.blue)
             .hoverEffect(.highlight)
 
-            HStack(spacing: 3) {
-                Button("-") {
+            HStack(spacing: 6) {
+                Button("−") {
                     sceneManager.maxSubchunkY = max(0, sceneManager.maxSubchunkY - 1)
                 }
                 .buttonStyle(.bordered)
-                .frame(width: 26, height: 26)
+                .buttonBorderShape(.circle)
+                .frame(width: 40, height: 40)
                 Text("Y≤\((sceneManager.maxSubchunkY + 1) * 16)")
-                    .font(.caption2.monospacedDigit().bold())
+                    .font(.caption.monospacedDigit().bold())
                     .foregroundStyle(Color.white)
-                    .frame(minWidth: 42)
+                    .frame(minWidth: 48)
                 Button("+") {
                     sceneManager.maxSubchunkY = min(15, sceneManager.maxSubchunkY + 1)
                 }
                 .buttonStyle(.bordered)
-                .frame(width: 26, height: 26)
+                .buttonBorderShape(.circle)
+                .frame(width: 40, height: 40)
             }
 
             Spacer(minLength: 0)
@@ -212,17 +219,17 @@ private struct InspectorCompactHudStrip: View {
 
     var body: some View {
         let res = snapshot ?? sceneManager.inspectedBlock
-        HStack(spacing: 8) {
-            Image(systemName: "cube.transparent")
-                .font(.caption.bold())
+        HStack(spacing: 10) {
+            Image(systemName: snapshot != nil ? "lock.fill" : "cube.transparent")
+                .font(.callout.bold())
                 .foregroundStyle(Color.cyan)
             if let res {
                 Text(res.name)
-                    .font(.caption.bold())
+                    .font(.subheadline.bold())
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
                 Text("(\(res.x), \(res.y), \(res.z))")
-                    .font(.caption2.monospacedDigit())
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(Color.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
@@ -230,14 +237,16 @@ private struct InspectorCompactHudStrip: View {
                     Button("Fly") {
                         sceneManager.flyImmersiveTo(x: res.x, y: res.y, z: res.z)
                     }
-                    .font(.caption2.bold())
+                    .font(.subheadline.bold())
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
                     .tint(Color.cyan)
+                    .frame(minHeight: 40)
                     .hoverEffect(.highlight)
                 }
             } else {
-                Text("Tap any block to inspect")
-                    .font(.caption)
+                Text("Pinch any block to inspect")
+                    .font(.subheadline)
                     .foregroundStyle(Color.secondary)
                 Spacer(minLength: 0)
             }
@@ -250,35 +259,39 @@ private struct AlertsCompactHudStrip: View {
 
     var body: some View {
         let count = sceneManager.alertBeacons.count
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Image(systemName: count == 0 ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                .font(.callout)
                 .foregroundStyle(count == 0 ? Color.green : Color.orange)
-            Text(count == 0 ? "All Machines OK" : "\(count) Fault\(count == 1 ? "" : "s")")
-                .font(.caption.bold())
+            Text(count == 0 ? "All OK" : "\(count) Alert\(count == 1 ? "" : "s")")
+                .font(.subheadline.bold())
                 .foregroundStyle(count == 0 ? Color.green : Color.orange)
                 .lineLimit(1)
             Spacer(minLength: 0)
             Button(sceneManager.showAlertBeacons ? "Beacons" : "Muted") {
                 sceneManager.showAlertBeacons.toggle()
             }
-            .font(.caption2.bold())
+            .font(.caption.bold())
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
             .tint(sceneManager.showAlertBeacons ? Color.orange : Color.gray.opacity(0.35))
+            .frame(minHeight: 40)
             .hoverEffect(.highlight)
         }
     }
 }
 
-// MARK: - Full Alerts Window Body
+// MARK: - Full Machine Alerts Window Body (Apple HIG 44pt Targets)
 
 struct AlertsWindowView: View {
     @EnvironmentObject private var sceneManager: SceneManager
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: sceneManager.alertBeacons.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                        .font(.callout)
                         .foregroundStyle(sceneManager.alertBeacons.isEmpty ? Color.green : Color.orange)
                     Text(sceneManager.alertBeacons.isEmpty
                          ? "All Machines OK"
@@ -291,66 +304,69 @@ struct AlertsWindowView: View {
                     sceneManager.showAlertBeacons.toggle()
                 } label: {
                     Text(sceneManager.showAlertBeacons ? "Beacons: On" : "Beacons: Off")
-                        .font(.caption2.bold())
+                        .font(.caption.bold())
                         .foregroundStyle(Color.white)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 28)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .tint(sceneManager.showAlertBeacons ? Color.orange : Color.gray.opacity(0.35))
                 .hoverEffect(.highlight)
             }
 
             Divider()
-                .overlay(Color.white.opacity(0.14))
+                .overlay(Color.white.opacity(0.16))
 
             if sceneManager.alertBeacons.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.title2)
+                        .font(.title)
                         .foregroundStyle(Color.green.opacity(0.85))
-                    Text("No GregTech maintenance or structure faults detected.")
-                        .font(.caption)
+                    Text("No GregTech power fails, maintenance, or structure faults detected.")
+                        .font(.subheadline)
                         .foregroundStyle(Color.secondary)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         ForEach(sceneManager.alertBeacons) { alert in
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(alert.severity == "fault" ? Color.red : Color.orange)
-                                    .frame(width: 8, height: 8)
-                                VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 10) {
+                                Image(systemName: alert.kind == "powerfail" ? "bolt.trianglebadge.exclamationmark.fill" : "exclamationmark.circle.fill")
+                                    .font(.callout)
+                                    .foregroundStyle(alert.severity == "fault" ? Color.red : Color.orange)
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(alert.label)
-                                        .font(.caption.bold())
+                                        .font(.subheadline.bold())
                                         .foregroundStyle(Color.white)
                                         .lineLimit(1)
                                     Text("\(alert.detail) · \(alert.x), \(alert.y), \(alert.z)")
-                                        .font(.caption2.monospacedDigit())
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(Color.secondary)
                                         .lineLimit(1)
                                 }
-                                Spacer(minLength: 4)
+                                Spacer(minLength: 6)
                                 if sceneManager.isImmersiveOpen {
                                     Button("Fly") {
                                         sceneManager.flyImmersiveTo(x: alert.x, y: alert.y, z: alert.z)
                                     }
-                                    .font(.caption2.bold())
+                                    .font(.subheadline.bold())
                                     .buttonStyle(.bordered)
+                                    .buttonBorderShape(.capsule)
+                                    .frame(minWidth: 56, minHeight: 40)
                                     .hoverEffect(.highlight)
                                 }
                             }
-                            .padding(8)
-                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(10)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
                         }
                     }
                 }
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

@@ -17,7 +17,8 @@ struct GTNHVisionApp: App {
                 .volumeBaseplateVisibility(.visible)
         }
         .windowStyle(.volumetric)
-        .defaultSize(width: 1.55, height: 1.05, depth: 1.35, in: .meters)
+        // Roomier Tabletop volume (2.00m x 1.35m x 1.85m) so you can pull the base close and pan freely without edge clipping
+        .defaultSize(width: 2.00, height: 1.35, depth: 1.85, in: .meters)
         .volumeWorldAlignment(.gravityAligned)
 
         // 2. 1:1 Scale ImmersiveSpace Fly-Through hosting the exact same SpatialWindowManager (360° unbounded!)

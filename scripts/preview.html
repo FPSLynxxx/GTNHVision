@@ -1751,12 +1751,14 @@ function buildInspectorBody() {
     <div class="row" style="justify-content:space-between;">
       <span style="font-size:11.5px;color:var(--text-secondary);font-family:ui-monospace,monospace;">${r.x}, ${r.y}, ${r.z}</span>
       <div class="row" style="gap:6px;">
-        <button id="insp-pin3d" class="small cyan" title="Pin an independent 3D copy above this block">📍 Pin 3D</button>
-        <button id="insp-fly" class="small primary">◎ Fly Here</button>
+        <button id="insp-dup-lock" class="small cyan" title="Duplicate and lock to this block without locking WAILA">🔒 Duplicate &amp; Lock</button>
+        <button id="insp-pin3d" class="small" title="Pin an independent 3D copy tethered above this block">📍 Pin 3D</button>
+        <button id="insp-fly" class="small primary">◎ Fly</button>
       </div>
     </div>
   `;
-  wrap.querySelector('#insp-pin3d').onclick = () => pinInspectorCopyIn3D(r);
+  wrap.querySelector('#insp-dup-lock').onclick = () => pinInspectorCopyIn3D(r, true);
+  wrap.querySelector('#insp-pin3d').onclick = () => pinInspectorCopyIn3D(r, false);
   wrap.querySelector('#insp-fly').onclick = () => flyToBlock(r.x, r.y, r.z);
   return wrap;
 }
@@ -1796,7 +1798,7 @@ function buildAlertsBody() {
       row.innerHTML = `
         <span class="alert-dot ${a.severity === 'fault' ? 'fault' : 'maintenance'}"></span>
         <div class="alert-meta">
-          <div class="alert-label">${escapeHtml(a.label)}</div>
+          <div class="alert-label">${a.kind === 'powerfail' ? '⚡ ' : ''}${escapeHtml(a.label)}</div>
           <div class="alert-detail">${escapeHtml(a.detail)} · ${a.x}, ${a.y}, ${a.z}</div>
         </div>
         <button class="small">Fly</button>
@@ -1811,14 +1813,17 @@ function buildAlertsBody() {
 // ============================================================================
 // 5. Multi-Instance 3D Pinned Machine Cards + Cyan Tether Lines
 // ============================================================================
-function pinInspectorCopyIn3D(result) {
-  const id = `pin-${result.x}-${result.y}-${result.z}`;
+let lockedCopySeq = 0;
+function pinInspectorCopyIn3D(result, floatingLocked = false) {
+  const id = floatingLocked
+    ? `lock-${result.x}-${result.y}-${result.z}-${++lockedCopySeq}`
+    : `pin-${result.x}-${result.y}-${result.z}`;
   let item = state.pinnedCopies.get(id);
   if (!item) {
     const el = document.createElement('div');
     el.className = 'pinned-3d-card';
     document.getElementById('pinned-3d-layer').appendChild(el);
-    item = { id, result, el };
+    item = { id, result, el, floatingLocked, x: Math.max(40, window.innerWidth - 360 - (lockedCopySeq % 4) * 28), y: 420 + (lockedCopySeq % 4) * 32 };
     state.pinnedCopies.set(id, item);
   } else {
     item.result = result;
@@ -1831,17 +1836,43 @@ function renderPinnedCard(item) {
   const r = item.result;
   const hasImg = typeof r.wailaImage === 'string' && r.wailaImage.length > 0;
   item.el.innerHTML = `
-    <div class="pinned-3d-header">
-      <span style="color:var(--accent-cyan);">📍</span>
+    <div class="pinned-3d-header" style="${item.floatingLocked ? 'cursor:grab;' : ''}">
+      <span style="color:var(--accent-cyan);">${item.floatingLocked ? '🔒' : '📍'}</span>
       <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.name)}</span>
       <span style="font-size:10px;color:var(--text-secondary);font-family:monospace;">${r.x},${r.y},${r.z}</span>
-      <button class="win-chrome-btn close-btn" style="width:20px;height:20px;min-width:20px;padding:0;font-size:10px;">✕</button>
+      <button class="win-chrome-btn cyan-btn" data-act="toggle-tether" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Toggle 3D tether vs floating">${item.floatingLocked ? '📍' : '🔓'}</button>
+      <button class="win-chrome-btn close-btn" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;">✕</button>
     </div>
     <div class="pinned-3d-body">
-      ${hasImg ? `<img src="data:image/png;base64,${r.wailaImage}" alt="Pinned WAILA" />` : `<div style="font-size:11px;color:var(--text-secondary);">No WAILA image</div>`}
+      ${hasImg ? `<img src="data:image/png;base64,${r.wailaImage}" alt="Locked WAILA" />` : `<div style="font-size:11px;color:var(--text-secondary);">No WAILA image</div>`}
     </div>
   `;
+  item.el.querySelector('[data-act="toggle-tether"]').onclick = () => {
+    item.floatingLocked = !item.floatingLocked;
+    renderPinnedCard(item);
+  };
   item.el.querySelector('.close-btn').onclick = () => removePinnedCopy(item.id);
+  if (item.floatingLocked) {
+    item.el.style.transform = 'none';
+    item.el.style.left = `${item.x}px`;
+    item.el.style.top = `${item.y}px`;
+    const hdr = item.el.querySelector('.pinned-3d-header');
+    hdr.onpointerdown = (ev) => {
+      if (ev.target.closest('button')) return;
+      const sx = ev.clientX, sy = ev.clientY, ox = item.x, oy = item.y;
+      const onMove = (me) => {
+        item.x = Math.max(8, ox + me.clientX - sx);
+        item.y = Math.max(8, oy + me.clientY - sy);
+        item.el.style.left = `${item.x}px`;
+        item.el.style.top = `${item.y}px`;
+      };
+      const onUp = () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    };
+  } else {
+    item.el.style.transform = 'translate(-50%, -100%)';
+  }
 }
 
 function removePinnedCopy(id) {
@@ -1871,6 +1902,10 @@ function updatePinnedCardsProjection() {
   const tmpTop = new THREE.Vector3();
 
   for (const item of state.pinnedCopies.values()) {
+    if (item.floatingLocked) {
+      item.el.style.display = 'block';
+      continue;
+    }
     const r = item.result;
     tmpBlock.set(r.x + 0.5 - state.origin.x, r.y + 0.9 - state.origin.y, r.z + 0.5 - state.origin.z);
     worldRoot.localToWorld(tmpBlock);

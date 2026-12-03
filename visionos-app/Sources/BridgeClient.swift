@@ -8,7 +8,9 @@ final class BridgeClient: ObservableObject {
     @Published var isConnected: Bool = false
     @Published var statusText: String = "Disconnected"
     @Published var worldName: String = "GTNH Vision"
-    @Published var telemetry: TelemetryTick?
+    /// Non-published live telemetry snapshot so 1 Hz ticks never force full RealityView body re-evaluations!
+    var telemetry: TelemetryTick?
+    @Published var tpsDisplay: Float = 20.0
 
     let sceneManager = SceneManager()
     let profiler = PerfProfiler()
@@ -161,12 +163,13 @@ final class BridgeClient: ObservableObject {
             }
         case .telemetryTick:
             if let tick = try? JSONDecoder().decode(TelemetryTick.self, from: payload) {
-                if telemetry != tick {
-                    telemetry = tick
-                    sceneManager.setWorldOrigin(
-                        SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
-                    )
+                telemetry = tick
+                if abs(tpsDisplay - tick.tps) >= 0.2 {
+                    tpsDisplay = tick.tps
                 }
+                sceneManager.setWorldOrigin(
+                    SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
+                )
             }
         case .alertBeacons:
             if let batch = try? JSONDecoder().decode(AlertBeaconBatch.self, from: payload) {

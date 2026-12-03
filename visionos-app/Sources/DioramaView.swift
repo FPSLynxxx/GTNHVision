@@ -21,45 +21,44 @@ struct DioramaView: View {
     var body: some View {
         RealityView { content, attachments in
             sceneManager.attachToDiorama()
-            // Always detach from any stale torn-down scene before re-adding so reopening Tabletop after 1:1 works 100%!
             sceneManager.dioramaContainer.removeFromParent()
             content.add(sceneManager.dioramaContainer)
             updateDioramaTransform()
 
-            // Permanent subtle 3D pedestal disc (interactive fallback handle below the blocks, never blocking gaze-taps)
+            // Subtle 3D pedestal disc positioned cleanly at the bottom of the expanded 2.00m x 1.35m x 1.85m volume
             var pedMat = PhysicallyBasedMaterial()
             pedMat.baseColor = .init(tint: UIColor(red: 0.14, green: 0.17, blue: 0.24, alpha: 1.0))
             pedMat.roughness = .init(floatLiteral: 0.45)
-            pedMat.blending = .transparent(opacity: .init(scale: 0.42))
+            pedMat.blending = .transparent(opacity: .init(scale: 0.36))
             let pedestal = ModelEntity(
-                mesh: .generateCylinder(height: 0.012, radius: 0.46),
+                mesh: .generateCylinder(height: 0.012, radius: 0.56),
                 materials: [pedMat]
             )
             pedestal.name = "TabletopPedestal"
-            pedestal.position = SIMD3<Float>(0, -0.36, 0)
+            pedestal.position = SIMD3<Float>(0, -0.52, 0.08)
             pedestal.components.set(InputTargetComponent())
-            pedestal.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.92, 0.04, 0.92))]))
+            pedestal.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(1.12, 0.04, 1.12))]))
             content.add(pedestal)
 
-            // Mount detached SpatialWindowManager workspace (left/right wings + bottom-center dock, matching 1:1!)
+            // Mount detached SpatialWindowManager workspace comfortably inside the expanded volume
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.02, 0.36)
+            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.02, 0.52)
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.78)
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.43, 0.36)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.54, 0.52)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.36, 0.04),
+                dockPosition: SIMD3<Float>(0, -0.46, 0.04),
                 sceneManager: sceneManager,
-                isImmersive: false
+                isImmersive: false,
+                force: true
             )
 
-            // Tabletop sun light with crisp miniature shadows
             let sun = DirectionalLight()
             sun.name = "TabletopSun"
             content.add(sun)
@@ -97,7 +96,7 @@ struct DioramaView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.36, 0.04),
+                dockPosition: SIMD3<Float>(0, -0.46, 0.04),
                 sceneManager: sceneManager,
                 isImmersive: false
             )
@@ -140,14 +139,12 @@ struct DioramaView: View {
             sceneManager.dioramaContainer.removeFromParent()
             sceneManager.isTabletopOpen = false
         }
-        // Quick gaze + single pinch: VR Tap-to-Inspect any block on the tabletop
+        // Quick gaze + pinch: VR Tap-to-Inspect any block on the tabletop
         .simultaneousGesture(
             SpatialTapGesture()
                 .targetedToAnyEntity()
                 .onEnded { value in
-                    if SpatialWindowRig.isWindowChromeEntity(value.entity) {
-                        return
-                    }
+                    if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
                     if value.entity.name == "TabletopPedestal" {
                         if windowManager.window(kind: .inspector)?.pinMode == .floating {
                             windowManager.close(.inspector)
@@ -162,7 +159,7 @@ struct DioramaView: View {
                     windowManager.open(.inspector)
                 }
         )
-        // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize handles first, otherwise pans the tabletop hologram
+        // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize handles first, otherwise pans freely within expanded bounds
         .simultaneousGesture(
             DragGesture()
                 .targetedToAnyEntity()
@@ -191,10 +188,11 @@ struct DioramaView: View {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
                         let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
                         let start = dragStartOffset ?? sceneManager.dioramaOffset
+                        // Expanded Tabletop bounds so you can pull the base right up close without cutting off!
                         sceneManager.dioramaOffset = SIMD3<Float>(
-                            min(max(start.x + delta.x, -0.45), 0.45),
-                            min(max(start.y + delta.y, -0.35), 0.35),
-                            min(max(start.z + delta.z, -0.45), 0.45)
+                            min(max(start.x + delta.x, -0.92), 0.92),
+                            min(max(start.y + delta.y, -0.58), 0.58),
+                            min(max(start.z + delta.z, -0.88), 0.88)
                         )
                     }
                 }
@@ -209,7 +207,7 @@ struct DioramaView: View {
                     dragStartOffset = nil
                 }
         )
-        // 2-hand double-pinch & rotate: spin the tabletop hologram smoothly around Y
+        // 2-hand rotate: spin the tabletop hologram smoothly around Y
         .simultaneousGesture(
             RotateGesture3D(constrainedToAxis: .y)
                 .targetedToAnyEntity()
@@ -226,7 +224,7 @@ struct DioramaView: View {
                     rotateStartYaw = nil
                 }
         )
-        // 2-hand pinch & scale: zoom the tabletop hologram
+        // 2-hand magnify: zoom in much closer on your machines without needing to move the system window!
         .simultaneousGesture(
             MagnifyGesture()
                 .targetedToAnyEntity()
@@ -237,7 +235,7 @@ struct DioramaView: View {
                     }
                     let base = pinchStartScale ?? sceneManager.dioramaScale
                     let next = base * Float(value.magnification)
-                    sceneManager.dioramaScale = min(max(next, 0.003), 0.10)
+                    sceneManager.dioramaScale = min(max(next, 0.003), 0.18)
                 }
                 .onEnded { _ in
                     pinchStartScale = nil

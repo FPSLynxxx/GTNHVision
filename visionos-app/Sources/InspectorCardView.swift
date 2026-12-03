@@ -1,66 +1,100 @@
 import SwiftUI
 import ImageIO
 
-/// Shows the actual WAILA tooltip image captured by the Minecraft client, pixel for pixel,
-/// hosted inside `SpatialWindowChrome` (which dynamically scales this entire view as you resize).
+/// Displays the 1:1 WAILA tooltip PNG scaled cleanly to fit with zero scrolling,
+/// plus Apple visionOS HIG 44pt capsule actions: `Duplicate & Lock`, `Pin 3D`, and `Fly Here`.
 struct InspectorCardView: View {
     let result: InspectResult
     let isImmersive: Bool
-    var isPinnedCopy: Bool = false
+    var isLockedCopy: Bool = false
     let onFlyHere: () -> Void
+    var onDuplicateAndLock: (() -> Void)? = nil
     var onPinCopyIn3D: (() -> Void)? = nil
     let onDismiss: () -> Void
 
-    /// Decoded tooltip, keyed by the base64 payload it came from so decoding only runs when the payload changes.
     @State private var decoded: DecodedTooltip?
 
-    private static let maxTooltipWidth: CGFloat = 392
-    private static let maxTooltipHeight: CGFloat = 212
+    private static let maxTooltipWidth: CGFloat = 436
+    private static let maxTooltipHeight: CGFloat = 216
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             tooltip
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
-            // Viewer actions stay outside the WAILA tooltip PNG, never drawn into it.
             HStack(spacing: 10) {
-                Text("\(result.x), \(result.y), \(result.z)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(Color.secondary)
-                Spacer(minLength: 0)
-                if !isPinnedCopy, let onPinCopyIn3D {
-                    Button(action: onPinCopyIn3D) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "mappin.and.ellipse")
-                            Text("Pin 3D")
-                                .font(.caption.bold())
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(minHeight: 34)
+                HStack(spacing: 5) {
+                    if isLockedCopy {
+                        Image(systemName: "lock.fill")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.cyan)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(Color.cyan)
-                    .hoverEffect(.highlight)
-                    .help("Pin an independent 3D copy above this block")
+                    Text("\(result.x), \(result.y), \(result.z)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
                 }
+
+                Spacer(minLength: 4)
+
+                if !isLockedCopy {
+                    if let onDuplicateAndLock {
+                        Button(action: onDuplicateAndLock) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "lock.doc.fill")
+                                Text("Duplicate & Lock")
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(Color.cyan.opacity(0.85))
+                        .hoverEffect(.highlight)
+                        .help("Create an independent copy locked to this block without locking WAILA")
+                    }
+
+                    if let onPinCopyIn3D {
+                        Button(action: onPinCopyIn3D) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "mappin.and.ellipse")
+                                Text("Pin 3D")
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, 11)
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .tint(Color.cyan)
+                        .hoverEffect(.highlight)
+                        .help("Pin an independent copy in 3D space above this block")
+                    }
+                }
+
                 if isImmersive {
                     Button(action: onFlyHere) {
                         HStack(spacing: 5) {
                             Image(systemName: "scope")
-                            Text("Fly Here")
+                            Text("Fly")
                                 .font(.caption.bold())
                         }
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 34)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color.cyan)
+                    .buttonBorderShape(.capsule)
+                    .tint(Color.blue)
                     .accessibilityLabel("Fly Here (1:1)")
                     .hoverEffect(.highlight)
                 }
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task(id: result.wailaImage) {
             guard let base64 = result.wailaImage else {
@@ -83,7 +117,6 @@ struct InspectorCardView: View {
         } else if result.wailaImage == nil {
             unavailable(systemImage: nil, text: "Waiting for 1:1 WAILA tooltip…")
         } else if let decoded {
-            // While a changed payload decodes, keep the previous frame instead of flashing a placeholder.
             if let image = decoded.image {
                 pixelImage(image)
             } else {
@@ -95,7 +128,6 @@ struct InspectorCardView: View {
     }
 
     private func pixelImage(_ image: CGImage) -> some View {
-        // Scale cleanly to fit the inspector container with zero scrolling and crisp nearest-neighbor pixels
         Image(decorative: image, scale: 1)
             .resizable()
             .interpolation(.none)
@@ -115,11 +147,11 @@ struct InspectorCardView: View {
                 ProgressView()
             }
             Text(text)
-                .font(.caption)
+                .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(Color.secondary)
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: Self.maxTooltipWidth, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(result.name). \(text)")
