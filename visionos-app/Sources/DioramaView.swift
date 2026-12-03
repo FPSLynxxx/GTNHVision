@@ -41,10 +41,10 @@ struct DioramaView: View {
             content.add(sceneManager.dioramaContainer)
             sceneManager.applyDioramaTransform()
 
-            // Mount detached SpatialWindowManager workspace & Dock Grab Handle BEHIND and ABOVE
-            // the enlarged 2.80m Tabletop render sphere so the centered world stays 100% unobstructed!
+            // Mount detached SpatialWindowManager workspace & Dock Grab Handle at Tabletop's saved anchor
+            // (defaults to BEHIND and ABOVE the enlarged 2.80m sphere, independent of 1:1 Immersive!)
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.24, -0.34)
+            windowRig.workspaceRoot.position = windowManager.workspaceAnchor(for: .tabletop)
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.80)
             content.add(windowRig.workspaceRoot)
 
@@ -152,7 +152,13 @@ struct DioramaView: View {
                 sceneManager.resetDioramaView()
             }
             windowManager.setActiveMode(.tabletop)
-            windowManager.onRecenterWorkspace = nil
+            windowManager.onRecenterWorkspace = {
+                windowManager.resetWorkspaceAnchor(for: .tabletop)
+            }
+            windowManager.onWorkspaceAnchorChanged = { mode, anchor in
+                guard mode == .tabletop else { return }
+                windowRig.orbitWorkspaceInTabletop(to: anchor)
+            }
             windowManager.onWindowClosed = { kind in
                 if kind == .inspector {
                     bridge.dismissInspector()
@@ -291,6 +297,7 @@ struct DioramaView: View {
                         rs.isDraggingDockWorkspace = false
                         rs.dockDragStartWorkspacePos = nil
                         windowRig.isDraggingDock = false
+                        windowManager.setWorkspaceAnchor(windowRig.workspaceRoot.position, for: .tabletop)
                     } else if let winId = rs.activeWindowDragId {
                         windowManager.endDrag(id: winId)
                         rs.activeWindowDragId = nil

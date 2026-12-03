@@ -300,10 +300,26 @@ struct ControlPanelView: View {
     }
 
     private var savedLayoutsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Custom HUD Layouts")
-                .font(.caption.bold())
-                .foregroundStyle(Color.secondary)
+        let activeModeLabel = windowManager.activeMode == .tabletop ? "Tabletop" : "1:1 Immersive"
+        let sortedLayouts = windowManager.savedLayouts.sorted { a, b in
+            let aMatches = (a.mode ?? windowManager.activeMode) == windowManager.activeMode
+            let bMatches = (b.mode ?? windowManager.activeMode) == windowManager.activeMode
+            if aMatches != bMatches { return aMatches }
+            return a.createdAt > b.createdAt
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Custom HUD Layouts")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Text(activeModeLabel)
+                    .font(.caption2.bold())
+                    .foregroundStyle(windowManager.activeMode == .tabletop ? Color.cyan : Color.indigo)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((windowManager.activeMode == .tabletop ? Color.cyan : Color.indigo).opacity(0.18), in: Capsule())
+            }
 
             HStack(spacing: 8) {
                 TextField("Layout name…", text: $newLayoutName)
@@ -324,9 +340,9 @@ struct ControlPanelView: View {
                 .hoverEffect(.highlight)
             }
 
-            if !windowManager.savedLayouts.isEmpty {
+            if !sortedLayouts.isEmpty {
                 VStack(spacing: 6) {
-                    ForEach(windowManager.savedLayouts) { layout in
+                    ForEach(sortedLayouts) { layout in
                         HStack(spacing: 8) {
                             Button {
                                 windowManager.loadSavedLayout(id: layout.id)
@@ -337,6 +353,14 @@ struct ControlPanelView: View {
                                     Text(layout.name)
                                         .font(.caption.bold())
                                         .lineLimit(1)
+                                    if let m = layout.mode {
+                                        Text(m == .tabletop ? "TT" : "1:1")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(m == .tabletop ? Color.cyan : Color.indigo)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background((m == .tabletop ? Color.cyan : Color.indigo).opacity(0.22), in: Capsule())
+                                    }
                                     Spacer(minLength: 4)
                                     Text("\(Int(round(layout.globalUIScale * 100)))%")
                                         .font(.caption2.monospacedDigit())

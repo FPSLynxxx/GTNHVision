@@ -66,15 +66,31 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         }
     }
 
-    /// Default ergonomic wing spawn position in workspace-local meters (frames the center diorama cleanly).
-    var defaultPosition: SIMD3<Float> {
-        switch self {
-        case .controls: return SIMD3<Float>(-0.58, 0.02, 0.0)
-        case .inspector: return SIMD3<Float>(0.54, 0.10, 0.0)
-        case .alerts: return SIMD3<Float>(0.54, -0.24, 0.0)
-        case .dashboards: return SIMD3<Float>(0.0, 0.14, 0.0)
-        case .environment: return SIMD3<Float>(-0.18, 0.16, 0.0)
+    /// Default ergonomic wing spawn position in workspace-local meters for the given viewing space.
+    func defaultPosition(for mode: SpatialViewMode) -> SIMD3<Float> {
+        switch mode {
+        case .tabletop:
+            switch self {
+            case .controls: return SIMD3<Float>(-0.72, 0.08, 0.0)
+            case .inspector: return SIMD3<Float>(0.70, 0.14, 0.0)
+            case .alerts: return SIMD3<Float>(0.70, -0.22, 0.0)
+            case .dashboards: return SIMD3<Float>(0.0, 0.34, -0.04)
+            case .environment: return SIMD3<Float>(-0.24, 0.34, -0.04)
+            }
+        case .immersive:
+            switch self {
+            case .controls: return SIMD3<Float>(-0.56, 0.02, 0.0)
+            case .inspector: return SIMD3<Float>(0.54, 0.10, 0.0)
+            case .alerts: return SIMD3<Float>(0.54, -0.24, 0.0)
+            case .dashboards: return SIMD3<Float>(0.0, 0.10, 0.0)
+            case .environment: return SIMD3<Float>(-0.16, 0.14, 0.0)
+            }
         }
+    }
+
+    /// Default ergonomic wing spawn position in workspace-local meters (Tabletop fallback).
+    var defaultPosition: SIMD3<Float> {
+        defaultPosition(for: .tabletop)
     }
 }
 
@@ -266,6 +282,10 @@ struct SavedSpatialLayout: Identifiable, Equatable, Codable {
     var placements: [String: SpatialWindowPlacement]
     var lockedElements: [PersistedLockedElement]
     var poppedDashboards: [PersistedPoppedDashboard]
+    /// Viewing space this layout was captured in (`nil` for legacy layouts saved before per-mode separation).
+    var mode: SpatialViewMode? = nil
+    /// Persisted workspace root anchor for this mode (`[x, y, z]` volume-local in Tabletop; `[right, up, forward]` head-relative in 1:1).
+    var workspaceOffset: [Float]? = nil
 }
 
 /// How a spatial window is anchored in 3D space.

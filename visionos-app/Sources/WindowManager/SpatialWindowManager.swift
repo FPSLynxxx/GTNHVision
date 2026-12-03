@@ -31,14 +31,25 @@ final class SpatialWindowManager: ObservableObject {
     var onWindowClosed: ((SpatialWindowKind) -> Void)?
     /// Callback fired when the user taps the Recenter UI button on the Dock Pill (1:1 Space).
     var onRecenterWorkspace: (() -> Void)?
+    /// Callback fired when a mode's workspace root anchor changes (e.g. loading a saved layout or resetting workspace).
+    var onWorkspaceAnchorChanged: ((SpatialViewMode, SIMD3<Float>) -> Void)?
 
-    private(set) var activeMode: SpatialViewMode = .tabletop
+    @Published private(set) var activeMode: SpatialViewMode = .tabletop
     private var savedModeLayouts: [SpatialViewMode: [String: SpatialWindowPlacement]] = [:]
+    private var savedModeGlobalScales: [SpatialViewMode: CGFloat] = [:]
+    private var savedWorkspaceAnchors: [SpatialViewMode: SIMD3<Float>] = [:]
     private static let persistenceKey = "gtnhvision.spatialLayouts.v3"
     private static let lockedPersistenceKey = "gtnhvision.lockedElements.v1"
     private static let poppedDashboardsPersistenceKey = "gtnhvision.poppedDashboards.v1"
     private static let namedLayoutsPersistenceKey = "gtnhvision.namedLayouts.v1"
     private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
+    private static let modeGlobalScaleKey = "gtnhvision.modeGlobalUIScale.v1"
+    private static let modeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v1"
+
+    /// Default Tabletop workspace root position in volume-local meters (behind & above the enlarged 2.80m sphere).
+    static let defaultTabletopWorkspaceAnchor = SIMD3<Float>(0, 0.24, -0.34)
+    /// Default Immersive workspace root offset relative to head gaze `(right, up, forwardMeters)`.
+    static let defaultImmersiveWorkspaceAnchor = SIMD3<Float>(0, -0.05, 1.48)
 
     /// Horizontal gap between left/right docked windows (~2.4 cm: crisp breathing room, zero corner overlap).
     private let dockGapX: Float = 0.024
@@ -90,14 +101,39 @@ final class SpatialWindowManager: ObservableObject {
         }
         if !ephemeral {
             loadPersistedLayouts()
-            loadPersistedGlobalScale()
-            applySavedLayoutIfPresent(for: .tabletop)
+            loadPersistedModeGlobalScales()
+            loadPersistedWorkspaceAnchors()
             loadPersistedLockedElements()
             loadPersistedPoppedDashboards()
             loadNamedLayouts()
+            globalUIScale = savedModeGlobalScales[.tabletop] ?? 1.0
+            applySavedLayoutIfPresent(for: .tabletop)
         }
         recomputeDockedLayout()
         captureUnscaledRootPositions()
+    }
+
+    // MARK: - Per-Mode Workspace Anchors (Tabletop Volume Position vs. 1:1 Head-Relative Offset)
+
+    func defaultWorkspaceAnchor(for mode: SpatialViewMode) -> SIMD3<Float> {
+        mode == .tabletop ? Self.defaultTabletopWorkspaceAnchor : Self.defaultImmersiveWorkspaceAnchor
+    }
+
+    func workspaceAnchor(for mode: SpatialViewMode) -> SIMD3<Float> {
+        savedWorkspaceAnchors[mode] ?? defaultWorkspaceAnchor(for: mode)
+    }
+
+    func setWorkspaceAnchor(_ anchor: SIMD3<Float>, for mode: SpatialViewMode, notify: Bool = false) {
+        savedWorkspaceAnchors[mode] = anchor
+        persistWorkspaceAnchors()
+        if notify {
+            onWorkspaceAnchorChanged?(mode, anchor)
+        }
+    }
+
+    func resetWorkspaceAnchor(for mode: SpatialViewMode) {
+        let def = defaultWorkspaceAnchor(for: mode)
+        setWorkspaceAnchor(def, for: mode, notify: true)
     }
 
     // MARK: - Global UI Scale (Zoom-Aware Snap Repositioning) & Custom Renaming
@@ -123,9 +159,8 @@ final class SpatialWindowManager: ObservableObject {
         let oldScaleF = Float(max(oldScale, 0.01))
         let newScaleF = Float(newScale)
         globalUIScale = newScale
-        if !ephemeral {
-            UserDefaults.standard.set(Double(globalUIScale), forKey: Self.globalScaleKey)
-        }
+        savedModeGlobalScales[activeMode] = newScale
+        persistModeGlobalScales()
 
         // 1. Scale floating root positions from unscaled baseline AND scale docked alignOffsets
         for i in windows.indices {
@@ -241,15 +276,39 @@ final class SpatialWindowManager: ObservableObject {
     func setActiveMode(_ mode: SpatialViewMode) {
         guard activeMode != mode else { return }
         snapshotCurrentModeLayout()
+        savedModeGlobalScales[activeMode] = globalUIScale
         activeMode = mode
+        globalUIScale = savedModeGlobalScales[mode] ?? 1.0
 
-        if !applySavedLayoutIfPresent(for: mode) {
-            for i in windows.indices where !windows[i].isDynamicInstance {
-                windows[i].position = windows[i].kind.defaultPosition
-                windows[i].userScale = 1.0
-                windows[i].dockedTo = nil
-                windows[i].tabParentId = nil
-                windows[i].activeTabId = nil
+        let hadSaved = applySavedLayoutIfPresent(for: mode)
+        if !hadSaved {
+            var dynamicStagger: Int = 0
+            for i in windows.indices {
+                if !windows[i].isDynamicInstance {
+                    windows[i].position = windows[i].kind.defaultPosition(for: mode)
+                    windows[i].userScale = 1.0
+                    windows[i].dockedTo = nil
+                    windows[i].tabParentId = nil
+                    windows[i].activeTabId = nil
+                } else {
+                    // Place dynamic GUIs & locked pins cleanly for this mode without inheriting the other mode's coords
+                    windows[i].dockedTo = nil
+                    windows[i].tabParentId = nil
+                    windows[i].activeTabId = nil
+                    if case .worldObject = windows[i].pinMode {
+                        // Keep 3D world-anchored pins tethered to their Minecraft block
+                    } else {
+                        let base = windows[i].kind.defaultPosition(for: mode)
+                        let s = Float(dynamicStagger % 4)
+                        dynamicStagger += 1
+                        let proposed = SIMD3<Float>(base.x + 0.05 * s, base.y - 0.06 * s, base.z + 0.02)
+                        windows[i].position = clampPositionIfTabletop(
+                            proposed,
+                            halfW: effectiveHalfWidthMeters(for: windows[i]),
+                            halfH: effectiveHalfHeightMeters(for: windows[i])
+                        )
+                    }
+                }
             }
         }
         livePositions.removeAll()
@@ -257,6 +316,10 @@ final class SpatialWindowManager: ObservableObject {
         liveSnapPreview = nil
         if activeSnapPreview != nil { activeSnapPreview = nil }
         recomputeDockedLayout()
+        for win in windows where win.isDynamicInstance && win.isVisibleInSpace && win.pinMode == .floating && win.dockedTo == nil {
+            resolveNonDockedOverlaps(movingId: win.id)
+        }
+        captureUnscaledRootPositions()
         markLayoutDirty()
     }
 
@@ -274,7 +337,7 @@ final class SpatialWindowManager: ObservableObject {
             windows[hostIdx].zOrder = bumpZ()
         } else if wasClosed && windows[idx].dockedTo == nil {
             windows[idx].position = clampPositionIfTabletop(
-                kind.defaultPosition,
+                kind.defaultPosition(for: activeMode),
                 halfW: effectiveHalfWidthMeters(for: windows[idx]),
                 halfH: effectiveHalfHeightMeters(for: windows[idx])
             )
@@ -290,6 +353,7 @@ final class SpatialWindowManager: ObservableObject {
         if win.isLockedCopy {
             detachChildren(of: id)
             windows.remove(at: idx)
+            removeWindowFromAllModeLayouts(id: id)
             markLayoutDirty()
             persistLayouts()
             return
@@ -329,6 +393,7 @@ final class SpatialWindowManager: ObservableObject {
 
         if isPoppedDash {
             windows.remove(at: idx)
+            removeWindowFromAllModeLayouts(id: id)
             if activeSnapPreview?.sourceId == id || activeSnapPreview?.targetId == id {
                 activeSnapPreview = nil
             }
@@ -651,6 +716,7 @@ final class SpatialWindowManager: ObservableObject {
         for id in removedIds {
             detachChildren(of: id)
             unscaledRootPositions.removeValue(forKey: id)
+            removeWindowFromAllModeLayouts(id: id)
         }
         windows.removeAll { $0.isLockedCopy }
         recomputeDockedLayout()
@@ -747,33 +813,33 @@ final class SpatialWindowManager: ObservableObject {
             windows[i].isMinimized = false
             windows[i].userScale = 1.0
             windows[i].pinMode = .floating
-            windows[i].position = windows[i].kind.defaultPosition
+            windows[i].position = windows[i].kind.defaultPosition(for: activeMode)
         }
 
         switch preset {
         case .defaultLayout:
             if let c = index(of: SpatialWindowKind.controls.rawValue) {
                 windows[c].isOpen = true
-                windows[c].position = SIMD3<Float>(-0.58, 0.02, 0.0)
+                windows[c].position = SpatialWindowKind.controls.defaultPosition(for: activeMode)
             }
             if let w = index(of: SpatialWindowKind.inspector.rawValue) {
                 windows[w].isOpen = false
-                windows[w].position = SIMD3<Float>(0.54, 0.10, 0.0)
+                windows[w].position = SpatialWindowKind.inspector.defaultPosition(for: activeMode)
             }
             if let a = index(of: SpatialWindowKind.alerts.rawValue) {
                 windows[a].isOpen = false
-                windows[a].position = SIMD3<Float>(0.54, -0.24, 0.0)
+                windows[a].position = SpatialWindowKind.alerts.defaultPosition(for: activeMode)
             }
 
         case .factoryMonitor:
             if let c = index(of: SpatialWindowKind.controls.rawValue) {
                 windows[c].isOpen = true
-                windows[c].position = SIMD3<Float>(-0.58, 0.02, 0.0)
+                windows[c].position = SpatialWindowKind.controls.defaultPosition(for: activeMode)
                 windows[c].userScale = 0.94
             }
             if let w = index(of: SpatialWindowKind.inspector.rawValue) {
                 windows[w].isOpen = true
-                windows[w].position = SIMD3<Float>(0.56, 0.16, 0.0)
+                windows[w].position = SpatialWindowKind.inspector.defaultPosition(for: activeMode)
                 windows[w].userScale = 0.92
             }
             if let a = index(of: SpatialWindowKind.alerts.rawValue) {
@@ -798,7 +864,7 @@ final class SpatialWindowManager: ObservableObject {
             if let w = index(of: SpatialWindowKind.inspector.rawValue) {
                 windows[w].isOpen = false
                 windows[w].pinMode = .floating
-                windows[w].position = SIMD3<Float>(0.52, 0.08, 0.0)
+                windows[w].position = SpatialWindowKind.inspector.defaultPosition(for: activeMode)
             }
         }
 
@@ -813,6 +879,7 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     func resetLayout() {
+        resetWorkspaceAnchor(for: activeMode)
         applyPreset(.defaultLayout)
     }
 
@@ -855,7 +922,12 @@ final class SpatialWindowManager: ObservableObject {
             )
         }
 
-        if let existingIdx = savedLayouts.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+        let anchor = workspaceAnchor(for: activeMode)
+        let anchorArr: [Float] = [anchor.x, anchor.y, anchor.z]
+
+        if let existingIdx = savedLayouts.firstIndex(where: {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame && ($0.mode ?? activeMode) == activeMode
+        }) {
             let updated = SavedSpatialLayout(
                 id: savedLayouts[existingIdx].id,
                 name: name,
@@ -863,7 +935,9 @@ final class SpatialWindowManager: ObservableObject {
                 globalUIScale: Double(globalUIScale),
                 placements: placements,
                 lockedElements: lockedToSave,
-                poppedDashboards: poppedToSave
+                poppedDashboards: poppedToSave,
+                mode: activeMode,
+                workspaceOffset: anchorArr
             )
             savedLayouts[existingIdx] = updated
             persistNamedLayouts()
@@ -876,7 +950,9 @@ final class SpatialWindowManager: ObservableObject {
                 globalUIScale: Double(globalUIScale),
                 placements: placements,
                 lockedElements: lockedToSave,
-                poppedDashboards: poppedToSave
+                poppedDashboards: poppedToSave,
+                mode: activeMode,
+                workspaceOffset: anchorArr
             )
             savedLayouts.append(created)
             persistNamedLayouts()
@@ -888,8 +964,12 @@ final class SpatialWindowManager: ObservableObject {
         guard let layout = savedLayouts.first(where: { $0.id == id }) else { return }
         areAllElementsHidden = false
         globalUIScale = min(max(CGFloat(layout.globalUIScale), 0.75), 1.60)
-        if !ephemeral {
-            UserDefaults.standard.set(Double(globalUIScale), forKey: Self.globalScaleKey)
+        savedModeGlobalScales[activeMode] = globalUIScale
+        persistModeGlobalScales()
+
+        if let arr = layout.workspaceOffset, arr.count == 3,
+           (layout.mode == nil || layout.mode == activeMode) {
+            setWorkspaceAnchor(SIMD3<Float>(arr[0], arr[1], arr[2]), for: activeMode, notify: true)
         }
 
         // Restore static core windows (apply userScale BEFORE clamping position, and close core windows absent from older layouts!)
@@ -920,11 +1000,15 @@ final class SpatialWindowManager: ObservableObject {
         // Restore locked WAILA cards
         for item in layout.lockedElements {
             guard index(of: item.id) == nil else { continue }
+            let scale = min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale)
+            let halfW = Float(SpatialWindowKind.inspector.baseSize.width * scale * globalUIScale) / SpatialWindow.pointsPerMeter * 0.5
+            let halfH = Float((SpatialWindowKind.inspector.baseSize.height + SpatialWindow.titleBarHeightPt) * scale * globalUIScale) / SpatialWindow.pointsPerMeter * 0.5
+            let clampedPos = clampPositionIfTabletop(item.position, halfW: halfW, halfH: halfH)
             windows.append(SpatialWindow(
                 id: item.id, kind: .inspector, title: item.title, customTitle: item.customTitle,
                 baseSize: SpatialWindowKind.inspector.baseSize,
-                userScale: min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale),
-                position: item.position, isOpen: true, isMinimized: false,
+                userScale: scale,
+                position: clampedPos, isOpen: true, isMinimized: false,
                 pinMode: item.pinMode, dockedTo: item.dockedTo,
                 tabParentId: nil, activeTabId: nil, pinnedInspectSnapshot: item.snapshot,
                 poppedDashboardId: nil, validationError: nil, zOrder: bumpZ()
@@ -933,11 +1017,15 @@ final class SpatialWindowManager: ObservableObject {
         // Restore popped-out Custom GUIs (preserving tabParentId!)
         for item in layout.poppedDashboards {
             guard index(of: item.id) == nil else { continue }
+            let scale = min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale)
+            let halfW = Float(SpatialWindowKind.dashboards.baseSize.width * scale * globalUIScale) / SpatialWindow.pointsPerMeter * 0.5
+            let halfH = Float((SpatialWindowKind.dashboards.baseSize.height + SpatialWindow.titleBarHeightPt) * scale * globalUIScale) / SpatialWindow.pointsPerMeter * 0.5
+            let clampedPos = clampPositionIfTabletop(item.position, halfW: halfW, halfH: halfH)
             windows.append(SpatialWindow(
                 id: item.id, kind: .dashboards, title: item.title, customTitle: item.customTitle,
                 baseSize: SpatialWindowKind.dashboards.baseSize,
-                userScale: min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale),
-                position: item.position, isOpen: true, isMinimized: item.isMinimized,
+                userScale: scale,
+                position: clampedPos, isOpen: true, isMinimized: item.isMinimized,
                 pinMode: item.pinMode, dockedTo: item.dockedTo,
                 tabParentId: item.tabParentId, activeTabId: nil, pinnedInspectSnapshot: nil,
                 poppedDashboardId: item.dashboardId, validationError: nil, zOrder: bumpZ()
@@ -1522,9 +1610,16 @@ final class SpatialWindowManager: ObservableObject {
 
     // MARK: - Persistence (`UserDefaults`)
 
+    private func removeWindowFromAllModeLayouts(id: String) {
+        for mode in [SpatialViewMode.tabletop, .immersive] {
+            savedModeLayouts[mode]?.removeValue(forKey: id)
+        }
+    }
+
     private func snapshotCurrentModeLayout() {
         var snapshot: [String: SpatialWindowPlacement] = [:]
-        for win in windows where !win.isDynamicInstance {
+        // Capture EVERY window: core menus, popped-out Custom GUIs, AND locked/pinned WAILA cards!
+        for win in windows {
             snapshot[win.id] = SpatialWindowPlacement(
                 position: win.position,
                 userScale: win.userScale,
@@ -1542,20 +1637,40 @@ final class SpatialWindowManager: ObservableObject {
     @discardableResult
     private func applySavedLayoutIfPresent(for mode: SpatialViewMode) -> Bool {
         guard let restored = savedModeLayouts[mode], !restored.isEmpty else { return false }
-        for i in windows.indices where !windows[i].isDynamicInstance {
+        var dynamicStagger: Int = 0
+        for i in windows.indices {
             if let p = restored[windows[i].id] {
+                windows[i].userScale = min(max(CGFloat(p.userScale), SpatialWindow.minScale), SpatialWindow.maxScale)
                 windows[i].position = clampPositionIfTabletop(
                     p.position,
-                    halfW: windows[i].halfWidthMeters,
-                    halfH: windows[i].halfHeightMeters
+                    halfW: effectiveHalfWidthMeters(for: windows[i]),
+                    halfH: effectiveHalfHeightMeters(for: windows[i])
                 )
-                windows[i].userScale = min(max(CGFloat(p.userScale), SpatialWindow.minScale), SpatialWindow.maxScale)
                 windows[i].dockedTo = p.dockedTo
                 windows[i].pinMode = p.pinMode
                 windows[i].isOpen = p.isOpen
                 windows[i].isMinimized = p.isMinimized
                 windows[i].tabParentId = p.tabParentId
                 windows[i].customTitle = p.customTitle
+            } else if windows[i].isDynamicInstance {
+                // Newly created GUI/pin has no saved placement in this mode yet: keep 3D world pins on their block,
+                // otherwise spawn at a clean mode-local default instead of leaking the other mode's position!
+                windows[i].dockedTo = nil
+                windows[i].tabParentId = nil
+                windows[i].activeTabId = nil
+                if case .worldObject = windows[i].pinMode {
+                    // Keep 3D block pin tethered cleanly in both modes until user repositions it here
+                } else {
+                    let base = windows[i].kind.defaultPosition(for: mode)
+                    let s = Float(dynamicStagger % 4)
+                    dynamicStagger += 1
+                    let proposed = SIMD3<Float>(base.x + 0.05 * s, base.y - 0.06 * s, base.z + 0.02)
+                    windows[i].position = clampPositionIfTabletop(
+                        proposed,
+                        halfW: effectiveHalfWidthMeters(for: windows[i]),
+                        halfH: effectiveHalfHeightMeters(for: windows[i])
+                    )
+                }
             }
         }
         return true
@@ -1623,10 +1738,55 @@ final class SpatialWindowManager: ObservableObject {
         }
     }
 
-    private func loadPersistedGlobalScale() {
-        let saved = UserDefaults.standard.double(forKey: Self.globalScaleKey)
-        if saved >= 0.75 && saved <= 1.60 {
-            globalUIScale = CGFloat(saved)
+    private func persistModeGlobalScales() {
+        guard !ephemeral else { return }
+        var map: [String: Double] = [:]
+        for (m, s) in savedModeGlobalScales {
+            map[m.rawValue] = Double(s)
+        }
+        if let data = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(data, forKey: Self.modeGlobalScaleKey)
+        }
+    }
+
+    private func loadPersistedModeGlobalScales() {
+        if let data = UserDefaults.standard.data(forKey: Self.modeGlobalScaleKey),
+           let decoded = try? JSONDecoder().decode([String: Double].self, from: data) {
+            for (k, v) in decoded {
+                if let mode = SpatialViewMode(rawValue: k), v >= 0.75 && v <= 1.60 {
+                    savedModeGlobalScales[mode] = CGFloat(v)
+                }
+            }
+            return
+        }
+        // Migrate legacy single global scale into both modes as initial baseline
+        let legacy = UserDefaults.standard.double(forKey: Self.globalScaleKey)
+        if legacy >= 0.75 && legacy <= 1.60 {
+            savedModeGlobalScales[.tabletop] = CGFloat(legacy)
+            savedModeGlobalScales[.immersive] = CGFloat(legacy)
+        }
+    }
+
+    private func persistWorkspaceAnchors() {
+        guard !ephemeral else { return }
+        var map: [String: [Float]] = [:]
+        for (m, pos) in savedWorkspaceAnchors {
+            map[m.rawValue] = [pos.x, pos.y, pos.z]
+        }
+        if let data = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(data, forKey: Self.modeWorkspaceAnchorKey)
+        }
+    }
+
+    private func loadPersistedWorkspaceAnchors() {
+        guard let data = UserDefaults.standard.data(forKey: Self.modeWorkspaceAnchorKey),
+              let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) else {
+            return
+        }
+        for (k, arr) in decoded where arr.count == 3 {
+            if let mode = SpatialViewMode(rawValue: k) {
+                savedWorkspaceAnchors[mode] = SIMD3<Float>(arr[0], arr[1], arr[2])
+            }
         }
     }
 

@@ -331,7 +331,12 @@ struct ImmersiveWorldView: View {
                 bridge.connect()
             }
             windowManager.onRecenterWorkspace = {
-                recenterWorkspaceToHead(immediate: false)
+                windowManager.resetWorkspaceAnchor(for: .immersive)
+                recenterWorkspaceToHead(immediate: false, useDefaultOffset: true)
+            }
+            windowManager.onWorkspaceAnchorChanged = { mode, _ in
+                guard mode == .immersive else { return }
+                recenterWorkspaceToHead(immediate: false, useDefaultOffset: false)
             }
             sceneManager.onToggleTabletopFullScale = {
                 toggleTabletopAndFullScale()
@@ -431,6 +436,7 @@ struct ImmersiveWorldView: View {
                         rs.isDraggingDockWorkspace = false
                         rs.dockDragStartWorkspacePos = nil
                         windowRig.isDraggingDock = false
+                        saveImmersiveWorkspaceAnchorFromCurrentPose()
                     } else if let winId = rs.activeWindowDragId {
                         windowManager.endDrag(id: winId)
                         rs.activeWindowDragId = nil
@@ -517,14 +523,17 @@ struct ImmersiveWorldView: View {
             sceneManager.isImmersiveOpen = false
             sceneManager.onToggleTabletopFullScale = nil
             sceneManager.onResetMixedTabletop = nil
-            windowManager.onRecenterWorkspace = nil
-            windowManager.setActiveMode(.tabletop)
+            if windowManager.activeMode == .immersive {
+                windowManager.onRecenterWorkspace = nil
+                windowManager.onWorkspaceAnchorChanged = nil
+                windowManager.setActiveMode(.tabletop)
+            }
             sceneManager.attachToDiorama()
             bridge.sendCameraFocus(
                 dim: sceneManager.currentDimension,
                 x: 0, y: 8, z: 0,
                 immersive: false,
-                nearRadius: 8,
+                nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
                 dhEnabled: false
             )
             // Digital Crown or system exit from FullScaleSpace: reopen Shared-Space TabletopVolume cleanly!
@@ -691,8 +700,20 @@ struct ImmersiveWorldView: View {
         }
     }
 
+    private func saveImmersiveWorkspaceAnchorFromCurrentPose() {
+        let fwd = simd_length(rs.latestHeadForwardXZ) > 0.001
+            ? simd_normalize(rs.latestHeadForwardXZ)
+            : SIMD3<Float>(0, 0, -1)
+        let right = SIMD3<Float>(-fwd.z, 0, fwd.x)
+        let delta = windowRig.workspaceRoot.position - rs.latestHeadWorldPos
+        let rightOffset = min(max(simd_dot(delta, right), -1.6), 1.6)
+        let upOffset = min(max(delta.y, -0.65), 0.85)
+        let fwdDist = min(max(simd_dot(delta, fwd), 0.90), 2.55)
+        windowManager.setWorkspaceAnchor(SIMD3<Float>(rightOffset, upOffset, fwdDist), for: .immersive)
+    }
+
     @discardableResult
-    private func recenterWorkspaceToHead(immediate: Bool = false) -> Bool {
+    private func recenterWorkspaceToHead(immediate: Bool = false, useDefaultOffset: Bool = false) -> Bool {
         guard rs.worldTracking.state == .running,
               let anchor = rs.worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) else {
             return false
@@ -702,13 +723,19 @@ struct ImmersiveWorldView: View {
         let rawForward = SIMD3<Float>(-m.columns.2.x, 0, -m.columns.2.z)
         guard simd_length(rawForward) > 0.001 else { return false }
         let fwd = simd_normalize(rawForward)
+        let right = SIMD3<Float>(-fwd.z, 0, fwd.x)
         rs.latestHeadWorldPos = headPos
         rs.latestHeadForwardXZ = fwd
         let yaw = atan2(-fwd.x, -fwd.z)
 
-        // Ergonomic Apple HIG 1.48m reading distance right in front of the user's natural line of sight
-        let targetPos = headPos + fwd * 1.48 + SIMD3<Float>(0, -0.05, 0)
-        let targetRot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        // Apply Immersive's own saved head-relative `(right, up, forward)` offset (independent of Tabletop!)
+        let offset = useDefaultOffset
+            ? SpatialWindowManager.defaultImmersiveWorkspaceAnchor
+            : windowManager.workspaceAnchor(for: .immersive)
+        let targetPos = headPos + right * offset.x + SIMD3<Float>(0, offset.y, 0) + fwd * offset.z
+        let toHead = headPos - targetPos
+        let faceYaw = simd_length(SIMD2<Float>(toHead.x, toHead.z)) > 0.05 ? atan2(toHead.x, toHead.z) : yaw
+        let targetRot = simd_quatf(angle: faceYaw, axis: SIMD3<Float>(0, 1, 0))
         windowRig.animateWorkspace(toPosition: targetPos, orientation: targetRot, immediate: immediate)
         windowRig.updateLazyFollowStatusBar(headPos: headPos, headForwardXZ: fwd, headYaw: yaw, force: immediate)
         return true
