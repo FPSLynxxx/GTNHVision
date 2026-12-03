@@ -64,6 +64,16 @@ final class CustomDashboardStore: ObservableObject {
                 case .serverTps: sample = Double(tick.tps)
                 case .serverMspt: sample = Double(tick.mspt)
                 case .alertCount: sample = Double(alertCount)
+                case .chunkPollution: sample = tick.pollution.flatMap { $0 >= 0 ? Double($0) : nil }
+                case .worldTime:
+                    if let wt = tick.worldTime {
+                        let angle = (Double(((wt % 24000) + 24000) % 24000) / 24000.0) * Double.pi * 2.0
+                        sample = max(0.0, sin(angle)) * 100.0
+                    } else {
+                        sample = nil
+                    }
+                case .weather: sample = Double(tick.rainStrength ?? 0.0) * 100.0
+                case .biome: sample = Double(tick.biomeHumidity ?? 0.0) * 100.0
                 }
                 if let sample {
                     appendHistory(widgetId: widget.id, value: sample)
@@ -155,6 +165,53 @@ final class CustomDashboardStore: ObservableObject {
                     accentColor: count == 0 ? Color.green : Color.orange,
                     history: hist,
                     boundCoords: sceneManager.alertBeacons.first.map { ($0.x, $0.y, $0.z) }
+                )
+
+            case .worldTime:
+                return DashboardWidgetReading(
+                    primaryText: "\(sceneManager.formattedWorldClock) · \(sceneManager.dayPhaseLabel)",
+                    secondaryText: "Day \(sceneManager.dayCount) · Solar \(sceneManager.solarEfficiencyPercent)%",
+                    progressRatio: Double(sceneManager.solarEfficiencyPercent) / 100.0,
+                    accentColor: sceneManager.solarEfficiencyPercent > 40 ? Color.yellow : Color.indigo,
+                    history: hist,
+                    boundCoords: nil
+                )
+
+            case .weather:
+                let hazard = sceneManager.isRainHazardActive
+                return DashboardWidgetReading(
+                    primaryText: sceneManager.effectiveWeather.rawValue,
+                    secondaryText: hazard ? "Rain Hazard: Check GT Machines" : sceneManager.dimensionName,
+                    progressRatio: Double(sceneManager.rainStrength),
+                    accentColor: hazard ? Color.orange : Color.cyan,
+                    history: hist,
+                    boundCoords: nil
+                )
+
+            case .biome:
+                let hum = Int(round(min(max(sceneManager.biomeHumidity, 0), 1) * 100))
+                let temp = sceneManager.biomeTemp <= 0.15 ? "Cold" : (sceneManager.biomeTemp >= 1.0 ? "Hot" : "Temperate")
+                return DashboardWidgetReading(
+                    primaryText: sceneManager.biomeName,
+                    secondaryText: "\(temp) · \(hum)% Humidity",
+                    progressRatio: Double(min(max(sceneManager.biomeHumidity, 0), 1)),
+                    accentColor: Color.green,
+                    history: hist,
+                    boundCoords: nil
+                )
+
+            case .chunkPollution:
+                let pol = sceneManager.pollutionDisplay
+                let ratio: Double? = sceneManager.chunkPollution >= 0
+                    ? min(Double(sceneManager.chunkPollution) / 1_000_000.0, 1.0)
+                    : nil
+                return DashboardWidgetReading(
+                    primaryText: pol.valueText,
+                    secondaryText: pol.tierLabel,
+                    progressRatio: ratio,
+                    accentColor: pol.color,
+                    history: hist,
+                    boundCoords: nil
                 )
             }
 

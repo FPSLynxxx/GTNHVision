@@ -62,11 +62,15 @@ enum DashboardAccent: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-/// Global server telemetry metrics (never auto-scans factory power/tanks — those are ALWAYS manually assigned!).
+/// Global server & environment telemetry metrics (never auto-scans factory power/tanks — those are ALWAYS manually assigned!).
 enum SystemMetricKind: String, CaseIterable, Codable, Identifiable {
     case serverTps
     case serverMspt
     case alertCount
+    case worldTime
+    case weather
+    case biome
+    case chunkPollution
 
     var id: String { rawValue }
 
@@ -75,6 +79,10 @@ enum SystemMetricKind: String, CaseIterable, Codable, Identifiable {
         case .serverTps: return "Server TPS"
         case .serverMspt: return "Server MSPT"
         case .alertCount: return "GT Fault / Maint Alerts"
+        case .worldTime: return "World Clock & Solar %"
+        case .weather: return "Live Weather & Rain Alert"
+        case .biome: return "Biome Temp & Humidity"
+        case .chunkPollution: return "GTNH Chunk Pollution (gibbl)"
         }
     }
 }

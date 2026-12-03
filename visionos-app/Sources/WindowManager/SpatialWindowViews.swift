@@ -107,6 +107,19 @@ struct SpatialManagedWindowView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Color.secondary)
             }
+        case .environment:
+            HStack(spacing: 8) {
+                Image(systemName: sceneManager.effectiveWeather.systemImage)
+                    .foregroundStyle(sceneManager.isRainHazardActive ? Color.orange : Color.yellow)
+                Text("\(sceneManager.formattedWorldClock) · Day \(sceneManager.dayCount)")
+                    .font(.subheadline.monospacedDigit().bold())
+                    .foregroundStyle(Color.white)
+                Text("· \(sceneManager.effectiveWeather.rawValue) · \(sceneManager.biomeName)")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
         }
     }
 
@@ -156,6 +169,8 @@ struct SpatialManagedWindowView: View {
                 store: dashboardStore,
                 lockedDashboardId: target.poppedDashboardId
             )
+        case .environment:
+            EnvironmentWindowView()
         }
     }
 }

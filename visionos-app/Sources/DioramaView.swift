@@ -21,7 +21,9 @@ struct DioramaView: View {
     @State private var frameSub: EventSubscription?
     @State private var tabletopSun: DirectionalLight?
     @State private var tabletopFillLight: DirectionalLight?
-    @State private var lastAppliedTimeOfDay: TimeOfDay? = nil
+    @State private var tabletopWeatherRoot = Entity()
+    @State private var lastAppliedWeather: WeatherKind? = nil
+    @State private var lastAppliedWeatherFx: Bool? = nil
     @State private var lastAppliedShadows: Bool? = nil
 
     var body: some View {
@@ -63,6 +65,10 @@ struct DioramaView: View {
             fill.look(at: .zero, from: SIMD3<Float>(-0.9, 0.8, -1.0), relativeTo: nil)
             content.add(fill)
             tabletopFillLight = fill
+            tabletopWeatherRoot.name = "TabletopWeatherFX"
+            tabletopWeatherRoot.position = SIMD3<Float>(0, 0.56, 0.08)
+            tabletopWeatherRoot.removeFromParent()
+            content.add(tabletopWeatherRoot)
             updateTabletopSun(sun)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
@@ -362,39 +368,30 @@ struct DioramaView: View {
     }
 
     private func updateTabletopSunIfNeeded(_ sun: DirectionalLight) {
-        if lastAppliedTimeOfDay == sceneManager.timeOfDay && lastAppliedShadows == sceneManager.tabletopShadowsEnabled {
-            return
-        }
         updateTabletopSun(sun)
     }
 
     private func updateTabletopSun(_ sun: DirectionalLight) {
-        lastAppliedTimeOfDay = sceneManager.timeOfDay
-        lastAppliedShadows = sceneManager.tabletopShadowsEnabled
-        switch sceneManager.timeOfDay {
-        case .day:
-            sun.light.intensity = 2200
-            sun.light.color = .white
-            sun.look(at: .zero, from: SIMD3<Float>(0.6, 1.4, 0.7), relativeTo: nil)
-            tabletopFillLight?.light.intensity = 1150
-            tabletopFillLight?.light.color = UIColor(red: 0.86, green: 0.91, blue: 1.0, alpha: 1.0)
-        case .sunset:
-            sun.light.intensity = 1600
-            sun.light.color = UIColor(red: 1.0, green: 0.72, blue: 0.48, alpha: 1.0)
-            sun.look(at: .zero, from: SIMD3<Float>(1.4, 0.45, 0.4), relativeTo: nil)
-            tabletopFillLight?.light.intensity = 820
-            tabletopFillLight?.light.color = UIColor(red: 0.74, green: 0.68, blue: 0.92, alpha: 1.0)
-        case .night:
-            sun.light.intensity = 550
-            sun.light.color = UIColor(red: 0.58, green: 0.68, blue: 1.0, alpha: 1.0)
-            sun.look(at: .zero, from: SIMD3<Float>(-0.8, 1.2, -0.6), relativeTo: nil)
-            tabletopFillLight?.light.intensity = 380
-            tabletopFillLight?.light.color = UIColor(red: 0.46, green: 0.54, blue: 0.80, alpha: 1.0)
+        let l = sceneManager.computeSunLighting(distance: 1.6)
+        sun.light.intensity = l.intensity * 0.92
+        sun.light.color = l.color
+        sun.look(at: .zero, from: l.pos, relativeTo: nil)
+        tabletopFillLight?.light.intensity = l.fillIntensity * 0.92
+        tabletopFillLight?.light.color = l.fillColor
+
+        if lastAppliedShadows != sceneManager.tabletopShadowsEnabled {
+            lastAppliedShadows = sceneManager.tabletopShadowsEnabled
+            sun.shadow = sceneManager.tabletopShadowsEnabled
+                ? DirectionalLightComponent.Shadow(maximumDistance: 2.5, depthBias: 0.03)
+                : nil
         }
-        if sceneManager.tabletopShadowsEnabled {
-            sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 2.5, depthBias: 0.03)
-        } else {
-            sun.shadow = nil
+        let activeW: WeatherKind = (sceneManager.weatherFxEnabled && sceneManager.currentDimension == 0)
+            ? sceneManager.effectiveWeather
+            : .clear
+        if lastAppliedWeather != activeW || lastAppliedWeatherFx != sceneManager.weatherFxEnabled {
+            lastAppliedWeather = activeW
+            lastAppliedWeatherFx = sceneManager.weatherFxEnabled
+            SkyDomeBuilder.configureWeatherEmitter(on: tabletopWeatherRoot, weather: activeW, isTabletop: true)
         }
     }
 }

@@ -287,9 +287,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             scanDisplayTileChanges(mc.theWorld, px >> 4, pz >> 4);
 
             String dimName = resolveDimensionName(mc.theWorld, dim);
+            String envFields = sampleEnvironmentFieldsJson(mc.theWorld, px, py, pz);
             String json = String.format(
                     Locale.US,
-                    "{\"world\":\"GTNH 2.9.0 (Live Client)\",\"mode\":\"client-v3-active-atlas\",\"dim\":%d,\"dimName\":\"%s\",\"tps\":%.1f,\"mspt\":%.1f,\"nearSubchunks\":%d,\"dhTiles\":0,\"totalTriangles\":%d,\"originX\":%d,\"originY\":%d,\"originZ\":%d}",
+                    "{\"world\":\"GTNH 2.9.0 (Live Client)\",\"mode\":\"client-v3-active-atlas\",\"dim\":%d,\"dimName\":\"%s\",\"tps\":%.1f,\"mspt\":%.1f,\"nearSubchunks\":%d,\"dhTiles\":0,\"totalTriangles\":%d,\"originX\":%d,\"originY\":%d,\"originZ\":%d%s}",
                     dim,
                     escapeJson(dimName),
                     measuredTps,
@@ -298,7 +299,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     totalTriangles,
                     px,
                     py,
-                    pz);
+                    pz,
+                    envFields);
             wsServer.broadcast(WireProtocol.encodeTelemetryJson(json));
         }
 
@@ -2655,6 +2657,102 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (dim == -1) return "Nether";
         if (dim == 1) return "The End";
         return "Dimension " + dim;
+    }
+
+    private static java.lang.reflect.Method gtPollutionGetMethod;
+    private static boolean gtPollutionResolved = false;
+
+    /**
+     * Pure-Java read-only environment telemetry for real-time Day/Night cycle, Weather, Biome (CropsNH/Forestry),
+     * local sky/block light, and GTNH chunk pollution (gibbl). Runs at 1 Hz with zero tick impact.
+     */
+    private static String sampleEnvironmentFieldsJson(World world, int px, int py, int pz) {
+        if (world == null) return "";
+        try {
+            long rawTime = world.getWorldTime();
+            long dayTicks = ((rawTime % 24000L) + 24000L) % 24000L;
+            int dayCount = (int) Math.max(0L, rawTime / 24000L) + 1;
+            int moonPhase = (int) (((rawTime / 24000L) % 8L + 8L) % 8L);
+            float rain = Math.max(0.0f, Math.min(1.0f, world.getRainStrength(1.0f)));
+            float thunder = world.isThundering() ? Math.max(0.5f, rain) : 0.0f;
+
+            String biomeName = "Plains";
+            float biomeTemp = 0.8f;
+            float biomeHumidity = 0.4f;
+            boolean canSnow = false;
+            try {
+                net.minecraft.world.biome.BiomeGenBase bg = world.getBiomeGenForCoords(px, pz);
+                if (bg != null) {
+                    if (bg.biomeName != null && !bg.biomeName.isEmpty()) biomeName = bg.biomeName;
+                    biomeTemp = bg.temperature;
+                    biomeHumidity = bg.rainfall;
+                    canSnow = bg.getEnableSnow() || bg.temperature <= 0.15f;
+                }
+            } catch (Throwable ignored) {}
+
+            int cy = Math.max(1, Math.min(254, py));
+            int skyLight = 15;
+            int blockLight = 0;
+            try {
+                skyLight = world.getSavedLightValue(net.minecraft.world.EnumSkyBlock.Sky, px, cy, pz);
+                blockLight = world.getSavedLightValue(net.minecraft.world.EnumSkyBlock.Block, px, cy, pz);
+            } catch (Throwable ignored) {}
+
+            int pollution = readGtnhChunkPollution(world, px >> 4, pz >> 4);
+
+            return String.format(
+                    Locale.US,
+                    ",\"worldTime\":%d,\"dayCount\":%d,\"moonPhase\":%d,\"rainStrength\":%.2f,\"thunderStrength\":%.2f,\"biome\":\"%s\",\"biomeTemp\":%.2f,\"biomeHumidity\":%.2f,\"canSnow\":%s,\"skyLight\":%d,\"blockLight\":%d,\"pollution\":%d",
+                    dayTicks,
+                    dayCount,
+                    moonPhase,
+                    rain,
+                    thunder,
+                    escapeJson(biomeName),
+                    biomeTemp,
+                    biomeHumidity,
+                    canSnow ? "true" : "false",
+                    skyLight,
+                    blockLight,
+                    pollution);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static int readGtnhChunkPollution(World world, int chunkX, int chunkZ) {
+        try {
+            if (!gtPollutionResolved) {
+                gtPollutionResolved = true;
+                String[] candidates = {
+                    "gregtech.common.pollution.Pollution",
+                    "gregtech.common.GT_Pollution"
+                };
+                for (String clsName : candidates) {
+                    try {
+                        Class<?> cls = Class.forName(clsName);
+                        for (java.lang.reflect.Method m : cls.getMethods()) {
+                            if (m.getName().equals("getPollution") && java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                                Class<?>[] p = m.getParameterTypes();
+                                if (p.length == 1 && p[0].getName().contains("ChunkPosition")) {
+                                    gtPollutionGetMethod = m;
+                                    break;
+                                }
+                            }
+                        }
+                        if (gtPollutionGetMethod != null) break;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (gtPollutionGetMethod != null) {
+                Class<?> paramCls = gtPollutionGetMethod.getParameterTypes()[0];
+                Object posArg = paramCls.getConstructor(int.class, int.class, int.class)
+                        .newInstance(chunkX, 0, chunkZ);
+                Object res = gtPollutionGetMethod.invoke(null, posArg);
+                if (res instanceof Number) return ((Number) res).intValue();
+            }
+        } catch (Throwable ignored) {}
+        return -1;
     }
 
     /**

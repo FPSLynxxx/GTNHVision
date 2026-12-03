@@ -252,4 +252,27 @@ final class GTNHVisionTests: XCTestCase {
         mgr.deleteSavedLayout(id: saved.id)
         XCTAssertFalse(mgr.savedLayouts.contains { $0.id == saved.id })
     }
+
+    // MARK: - 5. Live Environment Telemetry (Clock, Weather, Rain Hazard, Pollution)
+
+    @MainActor
+    func testEnvironmentTelemetryClockWeatherAndPollution() {
+        let sm = SceneManager()
+        let tick = TelemetryTick(
+            world: "GTNH", mode: "client", dim: 0, dimName: "Overworld",
+            tps: 20.0, mspt: 11.0, nearSubchunks: 10, dhTiles: 0, totalTriangles: 1000,
+            originX: 0, originY: 72, originZ: 0,
+            worldTime: 6000, dayCount: 48, moonPhase: 0,
+            rainStrength: 0.85, thunderStrength: 0.0,
+            biome: "Magical Forest", biomeTemp: 0.7, biomeHumidity: 0.6, canSnow: false,
+            skyLight: 15, blockLight: 9, pollution: 320_000
+        )
+        sm.applyEnvironmentTelemetry(tick)
+        XCTAssertEqual(sm.formattedWorldClock, "12:00")
+        XCTAssertEqual(sm.dayCount, 48)
+        XCTAssertEqual(sm.effectiveWeather, .rain)
+        XCTAssertTrue(sm.isRainHazardActive)
+        XCTAssertEqual(sm.biomeName, "Magical Forest")
+        XCTAssertEqual(sm.pollutionDisplay.tierLabel, "Smog Warning")
+    }
 }

@@ -39,9 +39,12 @@ struct ImmersiveWorldView: View {
     @State private var magnifyPivotWorld: SIMD3<Float> = SIMD3<Float>(0, 1.15, -1.15)
     @State private var frameSub: EventSubscription?
     @State private var skyDome: ModelEntity?
+    @State private var weatherEmitterRoot = Entity()
     @State private var sunLight: DirectionalLight?
     @State private var fillLight: DirectionalLight?
-    @State private var lastAppliedSky: TimeOfDay? = nil
+    @State private var lastAppliedTimeBucket: Int = -1
+    @State private var lastAppliedWeather: WeatherKind? = nil
+    @State private var lastAppliedWeatherFx: Bool? = nil
     @State private var lastAppliedShadows: Bool? = nil
     @State private var lastAppliedPassthrough: Bool? = nil
     @State private var lastAppliedDim: Int32? = nil
@@ -59,6 +62,12 @@ struct ImmersiveWorldView: View {
             dome.isEnabled = !sceneManager.usePassthrough
             content.add(dome)
             skyDome = dome
+
+            // 1b. Lightweight 90 fps RealityKit Weather FX emitter (Rain / Storm / Snow)
+            weatherEmitterRoot.name = "ImmersiveWeatherFX"
+            weatherEmitterRoot.position = SIMD3<Float>(0, 8.5, 0)
+            weatherEmitterRoot.removeFromParent()
+            content.add(weatherEmitterRoot)
 
             // 2. Unbounded world container (scales continuously 0.005x miniature <-> 1.0x full walk-inside!)
             let container = sceneManager.immersiveContainer
@@ -647,54 +656,50 @@ struct ImmersiveWorldView: View {
     }
 
     private func applySkyAndSun(force: Bool) {
-        let tod = sceneManager.timeOfDay
+        let ticks = sceneManager.effectiveTimeTicks
+        let bucket = Int(round(ticks / 1500.0)) % 16
+        let weather = sceneManager.effectiveWeather
+        let fxOn = sceneManager.weatherFxEnabled
         let shadows = sceneManager.immersiveShadowsEnabled
         let passthrough = sceneManager.usePassthrough
         let dim = sceneManager.currentDimension
-        if !force && lastAppliedSky == tod && lastAppliedShadows == shadows
-            && lastAppliedPassthrough == passthrough && lastAppliedDim == dim {
-            return
+
+        // Always keep directional sun arc smoothly synced (including storm lightning flashes)
+        if let sun = sunLight {
+            let l = sceneManager.computeSunLighting(distance: 24.0)
+            sun.light.intensity = l.intensity
+            sun.light.color = l.color
+            sun.look(at: .zero, from: l.pos, relativeTo: nil)
+            fillLight?.light.intensity = l.fillIntensity
+            fillLight?.light.color = l.fillColor
+            if force || lastAppliedShadows != shadows {
+                sun.shadow = shadows ? DirectionalLightComponent.Shadow(maximumDistance: 36.0, depthBias: 0.35) : nil
+            }
         }
-        skyDome?.isEnabled = !passthrough
-        if force || lastAppliedSky != tod || lastAppliedDim != dim {
-            if let dome = skyDome, let tex = SkyDomeBuilder.makeSkyTexture(for: tod, dimension: dim) {
+
+        // Only update Sky Dome texture or Weather ParticleEmitter when quantized bucket / weather / dim changes!
+        if force || lastAppliedPassthrough != passthrough || lastAppliedTimeBucket != bucket
+            || lastAppliedWeather != weather || lastAppliedDim != dim {
+            skyDome?.isEnabled = !passthrough
+            if let dome = skyDome,
+               let tex = SkyDomeBuilder.makeSkyTexture(forTicks: ticks, weather: weather, dimension: dim) {
                 var mat = UnlitMaterial(color: .white)
                 mat.faceCulling = .none
                 mat.color = .init(texture: .init(tex))
                 dome.model?.materials = [mat]
             }
         }
-        lastAppliedSky = tod
+        if force || lastAppliedWeather != weather || lastAppliedWeatherFx != fxOn || lastAppliedDim != dim {
+            let activeW: WeatherKind = (fxOn && dim == 0) ? weather : .clear
+            SkyDomeBuilder.configureWeatherEmitter(on: weatherEmitterRoot, weather: activeW, isTabletop: false)
+        }
+
+        lastAppliedTimeBucket = bucket
+        lastAppliedWeather = weather
+        lastAppliedWeatherFx = fxOn
         lastAppliedShadows = shadows
         lastAppliedPassthrough = passthrough
         lastAppliedDim = dim
-        if let sun = sunLight {
-            switch tod {
-            case .day:
-                sun.light.intensity = 2400
-                sun.light.color = .white
-                sun.look(at: .zero, from: SIMD3<Float>(12, 22, 10), relativeTo: nil)
-                fillLight?.light.intensity = 1250
-                fillLight?.light.color = UIColor(red: 0.86, green: 0.91, blue: 1.0, alpha: 1.0)
-            case .sunset:
-                sun.light.intensity = 1750
-                sun.light.color = UIColor(red: 1.0, green: 0.68, blue: 0.42, alpha: 1.0)
-                sun.look(at: .zero, from: SIMD3<Float>(24, 6, 8), relativeTo: nil)
-                fillLight?.light.intensity = 880
-                fillLight?.light.color = UIColor(red: 0.72, green: 0.66, blue: 0.92, alpha: 1.0)
-            case .night:
-                sun.light.intensity = 580
-                sun.light.color = UIColor(red: 0.55, green: 0.66, blue: 1.0, alpha: 1.0)
-                sun.look(at: .zero, from: SIMD3<Float>(-14, 18, -10), relativeTo: nil)
-                fillLight?.light.intensity = 420
-                fillLight?.light.color = UIColor(red: 0.45, green: 0.54, blue: 0.82, alpha: 1.0)
-            }
-            if shadows {
-                sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 36.0, depthBias: 0.35)
-            } else {
-                sun.shadow = nil
-            }
-        }
     }
 }
 

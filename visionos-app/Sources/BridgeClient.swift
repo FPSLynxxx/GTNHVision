@@ -229,6 +229,7 @@ final class BridgeClient: ObservableObject {
                         SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
                     )
                 }
+                sceneManager.applyEnvironmentTelemetry(tick)
                 onTelemetryTick?(tick)
             }
         case .alertBeacons:

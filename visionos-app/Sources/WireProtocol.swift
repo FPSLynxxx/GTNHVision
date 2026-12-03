@@ -37,6 +37,24 @@ enum TimeOfDay: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum WeatherKind: String, CaseIterable, Identifiable, Codable {
+    case clear = "Clear"
+    case rain = "Rain"
+    case storm = "Storm"
+    case snow = "Snow"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .clear: return "sun.max.fill"
+        case .rain: return "cloud.rain.fill"
+        case .storm: return "cloud.bolt.rain.fill"
+        case .snow: return "cloud.snow.fill"
+        }
+    }
+}
+
 enum XRayFilter: String, CaseIterable, Identifiable {
     case off = "All"
     case euPower = "EU Power"
@@ -113,6 +131,19 @@ struct TelemetryTick: Codable, Equatable {
     let originX: Int
     let originY: Int
     let originZ: Int
+    // Live environment fields (optional for backward compatibility)
+    let worldTime: Int64?
+    let dayCount: Int?
+    let moonPhase: Int?
+    let rainStrength: Float?
+    let thunderStrength: Float?
+    let biome: String?
+    let biomeTemp: Float?
+    let biomeHumidity: Float?
+    let canSnow: Bool?
+    let skyLight: Int?
+    let blockLight: Int?
+    let pollution: Int?
 }
 
 /// Live structured metrics returned ONLY for blocks explicitly assigned by the user in Custom Spatial GUIs.

@@ -9,6 +9,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
     case inspector = "inspector"
     case alerts = "alerts"
     case dashboards = "dashboards"
+    case environment = "environment"
 
     var id: String { rawValue }
 
@@ -18,6 +19,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .inspector: return "WAILA Inspector"
         case .alerts: return "Machine Alerts"
         case .dashboards: return "Custom GUIs"
+        case .environment: return "Environment"
         }
     }
 
@@ -27,6 +29,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .inspector: return "WAILA"
         case .alerts: return "Alerts"
         case .dashboards: return "GUIs"
+        case .environment: return "Env"
         }
     }
 
@@ -36,6 +39,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .inspector: return "cube.transparent"
         case .alerts: return "exclamationmark.triangle.fill"
         case .dashboards: return "rectangle.3.group.fill"
+        case .environment: return "cloud.sun.fill"
         }
     }
 
@@ -47,6 +51,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .inspector: return CGSize(width: 492, height: 334)
         case .alerts: return CGSize(width: 392, height: 344)
         case .dashboards: return CGSize(width: 468, height: 520)
+        case .environment: return CGSize(width: 428, height: 560)
         }
     }
 
@@ -57,6 +62,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .inspector: return 380
         case .alerts: return 310
         case .dashboards: return 400
+        case .environment: return 430
         }
     }
 
@@ -67,6 +73,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .inspector: return SIMD3<Float>(0.54, 0.10, 0.0)
         case .alerts: return SIMD3<Float>(0.54, -0.24, 0.0)
         case .dashboards: return SIMD3<Float>(0.0, 0.14, 0.0)
+        case .environment: return SIMD3<Float>(-0.18, 0.16, 0.0)
         }
     }
 }

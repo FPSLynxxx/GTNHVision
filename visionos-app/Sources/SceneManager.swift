@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import RealityKit
 import Metal
 import UIKit
@@ -79,9 +80,165 @@ final class SceneManager: ObservableObject {
     @Published var timeOfDay: TimeOfDay = .day {
         didSet {
             if oldValue != timeOfDay {
+                liveEnvSync = false
+                switch timeOfDay {
+                case .day: manualTimeTicks = 6000
+                case .sunset: manualTimeTicks = 12600
+                case .night: manualTimeTicks = 18000
+                }
                 applyTimeOfDayLighting()
             }
         }
+    }
+    // MARK: - Real-Time Day/Night Cycle, Weather & GTNH Environment Telemetry
+    @Published var liveEnvSync: Bool = true
+    @Published var worldTimeTicks: Float = 6000
+    @Published var manualTimeTicks: Float = 6000
+    @Published var dayCount: Int = 1
+    @Published var moonPhase: Int = 0
+    @Published var rainStrength: Float = 0.0
+    @Published var thunderStrength: Float = 0.0
+    @Published var weatherFxEnabled: Bool = true
+    @Published var manualWeatherOverride: WeatherKind? = nil
+    @Published var biomeName: String = "Plains"
+    @Published var biomeTemp: Float = 0.8
+    @Published var biomeHumidity: Float = 0.4
+    @Published var canSnow: Bool = false
+    @Published var skyLight: Int = 15
+    @Published var blockLight: Int = 0
+    @Published var chunkPollution: Int = -1
+    @Published var playerAltitudeY: Int = 64
+    private var envSyncTickAccumulator: Float = 0
+
+    var effectiveTimeTicks: Float {
+        let raw = liveEnvSync ? worldTimeTicks : manualTimeTicks
+        let w = raw.truncatingRemainder(dividingBy: 24000.0)
+        return w < 0 ? w + 24000.0 : w
+    }
+
+    var effectiveWeather: WeatherKind {
+        if let ov = manualWeatherOverride { return ov }
+        if currentDimension != 0 { return .clear }
+        if thunderStrength > 0.25 { return .storm }
+        if rainStrength > 0.15 { return canSnow ? .snow : .rain }
+        return .clear
+    }
+
+    var isRainHazardActive: Bool {
+        currentDimension == 0 && (effectiveWeather == .rain || effectiveWeather == .storm)
+    }
+
+    var formattedWorldClock: String {
+        let shifted = Int((effectiveTimeTicks + 6000).truncatingRemainder(dividingBy: 24000))
+        let hour = (shifted / 1000) % 24
+        let minute = Int(Double(shifted % 1000) * 60.0 / 1000.0)
+        return String(format: "%02d:%02d", hour, minute)
+    }
+
+    var dayPhaseLabel: String {
+        let t = effectiveTimeTicks
+        if t < 1500 { return "Dawn" }
+        if t < 5000 { return "Morning" }
+        if t < 8000 { return "Noon" }
+        if t < 11500 { return "Afternoon" }
+        if t < 13200 { return "Sunset" }
+        if t < 14500 { return "Twilight" }
+        if t < 22500 { return "Night" }
+        return "Pre-Dawn"
+    }
+
+    var moonPhaseName: String {
+        let names = ["Full Moon", "Waning Gibbous", "Last Quarter", "Waning Crescent",
+                     "New Moon", "Waxing Crescent", "First Quarter", "Waxing Gibbous"]
+        return names[((moonPhase % 8) + 8) % 8]
+    }
+
+    var moonSystemImage: String {
+        let icons = ["moonphase.full.moon", "moonphase.waning.gibbous", "moonphase.last.quarter", "moonphase.waning.crescent",
+                     "moonphase.new.moon", "moonphase.waxing.crescent", "moonphase.first.quarter", "moonphase.waxing.gibbous"]
+        return icons[((moonPhase % 8) + 8) % 8]
+    }
+
+    var solarEfficiencyPercent: Int {
+        guard currentDimension == 0 else { return 0 }
+        let angle = (effectiveTimeTicks / 24000.0) * Float.pi * 2.0
+        let elev = max(0.0, sin(angle))
+        let weatherAtten: Float = effectiveWeather == .storm ? 0.25 : (effectiveWeather == .rain || effectiveWeather == .snow ? 0.45 : 1.0)
+        return Int(round(min(1.0, elev * 1.15) * weatherAtten * 100.0))
+    }
+
+    var pollutionDisplay: (valueText: String, tierLabel: String, color: Color) {
+        guard chunkPollution >= 0 else {
+            return ("N/A", "Not reported", Color.secondary)
+        }
+        let formatted: String = chunkPollution >= 1_000_000
+            ? String(format: "%.2fM gibbl", Double(chunkPollution) / 1_000_000.0)
+            : (chunkPollution >= 1_000 ? String(format: "%.1fk gibbl", Double(chunkPollution) / 1_000.0) : "\(chunkPollution) gibbl")
+        if chunkPollution >= 1_000_000 { return (formatted, "Acid Rain / Severe", Color.red) }
+        if chunkPollution >= 500_000 { return (formatted, "Poison / Fog", Color.orange) }
+        if chunkPollution >= 250_000 { return (formatted, "Smog Warning", Color.yellow) }
+        return (formatted, "Clean Air", Color.green)
+    }
+
+    /// Computes continuous 90 fps directional sun position, color, and intensity for the live day/night cycle & weather.
+    func computeSunLighting(distance: Float) -> (pos: SIMD3<Float>, color: UIColor, intensity: Float, fillColor: UIColor, fillIntensity: Float) {
+        let angle = (effectiveTimeTicks / 24000.0) * Float.pi * 2.0
+        let sunElev = sin(angle)
+        let sunHoriz = cos(angle)
+        let isNight = sunElev < -0.05
+        let elevPos = max(0.18, abs(sunElev))
+        let pos = SIMD3<Float>(sunHoriz * distance, elevPos * distance, distance * 0.42)
+
+        let dayF = min(max((sunElev + 0.12) / 0.40, 0.0), 1.0)
+        let duskF = max(0.0, 1.0 - abs(sunElev) / 0.30)
+        let overcast: Float = effectiveWeather == .storm ? 0.55 : (effectiveWeather == .rain || effectiveWeather == .snow ? 0.35 : 0.0)
+
+        var r = 0.56 + (1.0 - 0.56) * dayF
+        var g = 0.66 + (1.0 - 0.66) * dayF - duskF * 0.22
+        var b = 1.00 - duskF * 0.48
+        if overcast > 0.01 {
+            let luma = (r + g + b) / 3.0
+            r = r + (luma - r) * overcast
+            g = g + (luma - g) * overcast
+            b = b + (luma - b) * overcast
+        }
+
+        var intensity: Float = (isNight ? 580.0 : (1450.0 + dayF * 950.0)) * (1.0 - overcast * 0.45)
+        // Subtle periodic storm lightning flash pulse at 90 fps
+        if effectiveWeather == .storm && weatherFxEnabled {
+            let flashWave = sin(worldAnimTime * 1.9) * sin(worldAnimTime * 7.3)
+            if flashWave > 0.96 {
+                intensity = 3400.0
+                r = 0.92; g = 0.95; b = 1.0
+            }
+        }
+        let fillIntensity: Float = (isNight ? 420.0 : (820.0 + dayF * 420.0)) * (1.0 - overcast * 0.30)
+        let fillColor = UIColor(
+            red: CGFloat(0.45 + dayF * 0.41),
+            green: CGFloat(0.54 + dayF * 0.37),
+            blue: CGFloat(0.82 + dayF * 0.18),
+            alpha: 1.0
+        )
+        return (pos, UIColor(red: CGFloat(min(max(r, 0), 1)), green: CGFloat(min(max(g, 0), 1)), blue: CGFloat(min(max(b, 0), 1)), alpha: 1.0), intensity, fillColor, fillIntensity)
+    }
+
+    func applyEnvironmentTelemetry(_ tick: TelemetryTick) {
+        if let wt = tick.worldTime {
+            let f = Float(((wt % 24000) + 24000) % 24000)
+            if abs(worldTimeTicks - f) >= 15 { worldTimeTicks = f }
+        }
+        if let dc = tick.dayCount, dc != dayCount { dayCount = dc }
+        if let mp = tick.moonPhase, mp != moonPhase { moonPhase = mp }
+        if let rs = tick.rainStrength, abs(rainStrength - rs) >= 0.05 { rainStrength = rs }
+        if let ts = tick.thunderStrength, abs(thunderStrength - ts) >= 0.05 { thunderStrength = ts }
+        if let b = tick.biome, !b.isEmpty, b != biomeName { biomeName = b }
+        if let bt = tick.biomeTemp, abs(biomeTemp - bt) >= 0.05 { biomeTemp = bt }
+        if let bh = tick.biomeHumidity, abs(biomeHumidity - bh) >= 0.05 { biomeHumidity = bh }
+        if let cs = tick.canSnow, cs != canSnow { canSnow = cs }
+        if let sl = tick.skyLight, sl != skyLight { skyLight = sl }
+        if let bl = tick.blockLight, bl != blockLight { blockLight = bl }
+        if let pol = tick.pollution, pol != chunkPollution { chunkPollution = pol }
+        if tick.originY != playerAltitudeY { playerAltitudeY = tick.originY }
     }
     var pendingMeshCount: Int { pendingByKey.count }
 
@@ -359,6 +516,15 @@ final class SceneManager: ObservableObject {
     /// Smoothly animates 3D world indicators (Alert Beacon diamond spin/bob & Selection Highlight pulse) at 90 fps.
     func stepWorldAnimations(dt: Float) {
         worldAnimTime += dt
+        if liveEnvSync {
+            // Advance local visual clock smoothly between 1 Hz server ticks (20 MC ticks/sec) without churning SwiftUI
+            envSyncTickAccumulator += dt * 20.0
+            if envSyncTickAccumulator >= 20.0 {
+                let whole = floor(envSyncTickAccumulator)
+                envSyncTickAccumulator -= whole
+                worldTimeTicks = (worldTimeTicks + whole).truncatingRemainder(dividingBy: 24000.0)
+            }
+        }
         if showAlertBeacons && !alertBeaconEntities.isEmpty {
             let spin = simd_quatf(angle: worldAnimTime * 1.4, axis: SIMD3<Float>(0, 1, 0))
             let tilt = simd_quatf(angle: .pi / 4, axis: SIMD3<Float>(1, 0, 0))
