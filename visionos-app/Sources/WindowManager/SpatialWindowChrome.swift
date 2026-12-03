@@ -243,42 +243,44 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     }
 
     private var tabStrip: some View {
-        HStack(spacing: 6) {
-            ForEach(tabMembers) { member in
-                let isSelected = member.id == activeTabId
-                HStack(spacing: 4) {
-                    Button {
-                        onSelectTab(member.id)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: member.kind.systemImage)
-                                .font(.caption.bold())
-                            Text(member.customTitle ?? (member.isPoppedDashboard ? member.title : member.kind.shortTitle))
-                                .font(.subheadline.bold())
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.9))
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 40)
-                    }
-                    .buttonStyle(.plain)
-                    .hoverEffect(.highlight)
-
-                    if member.id != window.id {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(tabMembers) { member in
+                    let isSelected = member.id == activeTabId
+                    HStack(spacing: 4) {
                         Button {
-                            onDetachTab(member.id)
+                            onSelectTab(member.id)
                         } label: {
-                            Image(systemName: "arrow.up.forward.square")
-                                .font(.caption.bold())
-                                .foregroundStyle(isSelected ? Color.black.opacity(0.8) : Color.cyan)
-                                .frame(width: 34, height: 34)
+                            HStack(spacing: 5) {
+                                Image(systemName: member.kind.systemImage)
+                                    .font(.caption.bold())
+                                Text(member.customTitle ?? (member.isPoppedDashboard ? member.title : member.kind.shortTitle))
+                                    .font(.subheadline.bold())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.9))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 40)
                         }
                         .buttonStyle(.plain)
                         .hoverEffect(.highlight)
-                        .help("Pop tab out")
+
+                        if member.id != window.id {
+                            Button {
+                                onDetachTab(member.id)
+                            } label: {
+                                Image(systemName: "arrow.up.forward.square")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(isSelected ? Color.black.opacity(0.8) : Color.cyan)
+                                    .frame(width: 34, height: 34)
+                            }
+                            .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .help("Pop tab out")
+                        }
                     }
+                    .background(isSelected ? Color.cyan : Color.white.opacity(0.14), in: Capsule())
                 }
-                .background(isSelected ? Color.cyan : Color.white.opacity(0.14), in: Capsule())
             }
         }
     }

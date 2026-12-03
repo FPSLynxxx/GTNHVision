@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
 Write-Host "`n=== 1/3 Bun Guardrails, Binary Wire Protocol, Live WebSocket & Headless Browser E2E ===" -ForegroundColor Cyan

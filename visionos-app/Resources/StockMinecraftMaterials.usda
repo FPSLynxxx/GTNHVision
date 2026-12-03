@@ -23,6 +23,7 @@ def Xform "Root"
             }
         )
         color3f inputs:dayTint = (1, 1, 1)
+        float2 inputs:atlasSize = (2048, 2048)
         token outputs:mtlx:surface.connect = </Root/StockOpaque/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -37,7 +38,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_multiply_vector2"
             float2 inputs:in1.connect = </Root/StockOpaque/TexCoord.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockOpaque.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -60,7 +61,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_divide_vector2"
             float2 inputs:in1.connect = </Root/StockOpaque/CenterUV.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockOpaque.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -133,6 +134,7 @@ def Xform "Root"
     {
         asset inputs:atlasTex = @@
         color3f inputs:dayTint = (1, 1, 1)
+        float2 inputs:atlasSize = (2048, 2048)
         token outputs:mtlx:surface.connect = </Root/StockCutout/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -147,7 +149,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_multiply_vector2"
             float2 inputs:in1.connect = </Root/StockCutout/TexCoord.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockCutout.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -170,7 +172,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_divide_vector2"
             float2 inputs:in1.connect = </Root/StockCutout/CenterUV.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockCutout.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -244,6 +246,7 @@ def Xform "Root"
     {
         asset inputs:atlasTex = @@
         color3f inputs:dayTint = (1, 1, 1)
+        float2 inputs:atlasSize = (2048, 2048)
         token outputs:mtlx:surface.connect = </Root/StockTranslucent/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -258,7 +261,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_multiply_vector2"
             float2 inputs:in1.connect = </Root/StockTranslucent/TexCoord.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockTranslucent.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -281,7 +284,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_divide_vector2"
             float2 inputs:in1.connect = </Root/StockTranslucent/CenterUV.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockTranslucent.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -361,6 +364,7 @@ def Xform "Root"
     def Material "StockEmissive"
     {
         asset inputs:atlasTex = @@
+        float2 inputs:atlasSize = (2048, 2048)
         token outputs:mtlx:surface.connect = </Root/StockEmissive/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -375,7 +379,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_multiply_vector2"
             float2 inputs:in1.connect = </Root/StockEmissive/TexCoord.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockEmissive.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -398,7 +402,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_divide_vector2"
             float2 inputs:in1.connect = </Root/StockEmissive/CenterUV.outputs:out>
-            float2 inputs:in2 = (2048, 2048)
+            float2 inputs:in2.connect = </Root/StockEmissive.inputs:atlasSize>
             float2 outputs:out
         }
 
@@ -453,6 +457,120 @@ def Xform "Root"
             color3f inputs:color.connect = </Root/StockEmissive/MulVertex.outputs:out>
             float inputs:opacity.connect = </Root/StockEmissive/SplitRGBA.outputs:outa>
             float inputs:opacityThreshold = 0.5
+            token outputs:out
+        }
+    }
+
+    # --------------------------------------------------------------------------
+    # 5. StockGhost: Translucent ghost-wall shader for X-Ray Ghost Shell mode
+    #    - Compiled translucent (explicit opacity input) so opaque base walls
+    #      actually fade to ~14% opacity around highlighted cables/pipes/AE2.
+    # --------------------------------------------------------------------------
+    def Material "StockGhost"
+    {
+        asset inputs:atlasTex = @@
+        color3f inputs:dayTint = (1, 1, 1)
+        float2 inputs:atlasSize = (2048, 2048)
+        float inputs:ghostOpacity = 0.14
+        token outputs:mtlx:surface.connect = </Root/StockGhost/UnlitSurface.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            int inputs:index = 0
+            float2 outputs:out
+        }
+
+        def Shader "ScaleUV"
+        {
+            uniform token info:id = "ND_multiply_vector2"
+            float2 inputs:in1.connect = </Root/StockGhost/TexCoord.outputs:out>
+            float2 inputs:in2.connect = </Root/StockGhost.inputs:atlasSize>
+            float2 outputs:out
+        }
+
+        def Shader "FloorUV"
+        {
+            uniform token info:id = "ND_floor_vector2"
+            float2 inputs:in.connect = </Root/StockGhost/ScaleUV.outputs:out>
+            float2 outputs:out
+        }
+
+        def Shader "CenterUV"
+        {
+            uniform token info:id = "ND_add_vector2"
+            float2 inputs:in1.connect = </Root/StockGhost/FloorUV.outputs:out>
+            float2 inputs:in2 = (0.5, 0.5)
+            float2 outputs:out
+        }
+
+        def Shader "SnappedUV"
+        {
+            uniform token info:id = "ND_divide_vector2"
+            float2 inputs:in1.connect = </Root/StockGhost/CenterUV.outputs:out>
+            float2 inputs:in2.connect = </Root/StockGhost.inputs:atlasSize>
+            float2 outputs:out
+        }
+
+        def Shader "AtlasImage"
+        {
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/StockGhost.inputs:atlasTex>
+            string inputs:filtertype = "closest"
+            float2 inputs:texcoord.connect = </Root/StockGhost/SnappedUV.outputs:out>
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
+        }
+
+        def Shader "SplitRGBA"
+        {
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/StockGhost/AtlasImage.outputs:out>
+            float outputs:outa
+            float outputs:outb
+            float outputs:outg
+            float outputs:outr
+        }
+
+        def Shader "TexRGB"
+        {
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/StockGhost/SplitRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/StockGhost/SplitRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/StockGhost/SplitRGBA.outputs:outb>
+            color3f outputs:out
+        }
+
+        def Shader "VertexColor"
+        {
+            uniform token info:id = "ND_geomcolor_color3"
+            color3f outputs:out
+        }
+
+        def Shader "MulVertex"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockGhost/TexRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/StockGhost/VertexColor.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "MulDay"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockGhost/MulVertex.outputs:out>
+            color3f inputs:in2.connect = </Root/StockGhost.inputs:dayTint>
+            color3f outputs:out
+        }
+
+        def Shader "UnlitSurface"
+        {
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            color3f inputs:color.connect = </Root/StockGhost/MulDay.outputs:out>
+            float inputs:opacity.connect = </Root/StockGhost.inputs:ghostOpacity>
             token outputs:out
         }
     }

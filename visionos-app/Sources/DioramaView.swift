@@ -2,6 +2,27 @@ import SwiftUI
 import RealityKit
 import simd
 
+@MainActor
+private final class DioramaRenderState {
+    var activeWindowDragId: String? = nil
+    var activeWindowResizeId: String? = nil
+    var isDraggingDockWorkspace: Bool = false
+    var dockDragStartWorkspacePos: SIMD3<Float>? = nil
+    var lastPanTranslation: SIMD3<Float>? = nil
+    var isRotating: Bool = false
+    var lastRotateAngle: Float? = nil
+    var isMagnifying: Bool = false
+    var lastMagnification: Float? = nil
+    var frameSub: EventSubscription? = nil
+    var tabletopSun: DirectionalLight? = nil
+    var tabletopFillLight: DirectionalLight? = nil
+    var tabletopWeatherRoot = Entity()
+    var lastAppliedWeather: WeatherKind? = nil
+    var lastAppliedWeatherFx: Bool? = nil
+    var lastAppliedShadows: Bool? = nil
+    var sunUpdateAccum: Float = 1.0
+}
+
 struct DioramaView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
@@ -11,27 +32,14 @@ struct DioramaView: View {
     @Environment(\.dismissWindow) private var dismissWindow
 
     @State private var windowRig = SpatialWindowRig()
-    @State private var activeWindowDragId: String? = nil
-    @State private var activeWindowResizeId: String? = nil
-    @State private var isDraggingDockWorkspace: Bool = false
-    @State private var dockDragStartWorkspacePos: SIMD3<Float>? = nil
-    @State private var dragStartOffset: SIMD3<Float>? = nil
-    @State private var rotateStartYaw: Float? = nil
-    @State private var pinchStartScale: Float? = nil
-    @State private var frameSub: EventSubscription?
-    @State private var tabletopSun: DirectionalLight?
-    @State private var tabletopFillLight: DirectionalLight?
-    @State private var tabletopWeatherRoot = Entity()
-    @State private var lastAppliedWeather: WeatherKind? = nil
-    @State private var lastAppliedWeatherFx: Bool? = nil
-    @State private var lastAppliedShadows: Bool? = nil
+    @State private var rs = DioramaRenderState()
 
     var body: some View {
         RealityView { content, attachments in
             sceneManager.attachToDiorama()
             sceneManager.dioramaContainer.removeFromParent()
             content.add(sceneManager.dioramaContainer)
-            updateDioramaTransform()
+            sceneManager.applyDioramaTransform()
 
             // Mount detached SpatialWindowManager workspace comfortably inside the expanded 2.20m Shared-Space volume
             windowRig.workspaceRoot.removeFromParent()
@@ -55,7 +63,7 @@ struct DioramaView: View {
             let sun = DirectionalLight()
             sun.name = "TabletopSun"
             content.add(sun)
-            tabletopSun = sun
+            rs.tabletopSun = sun
 
             // Soft opposite sky/bounce fill light so back-facing sides of machines/chests never crush to black
             let fill = DirectionalLight()
@@ -64,16 +72,24 @@ struct DioramaView: View {
             fill.light.color = UIColor(red: 0.86, green: 0.91, blue: 1.0, alpha: 1.0)
             fill.look(at: .zero, from: SIMD3<Float>(-0.9, 0.8, -1.0), relativeTo: nil)
             content.add(fill)
-            tabletopFillLight = fill
-            tabletopWeatherRoot.name = "TabletopWeatherFX"
-            tabletopWeatherRoot.position = SIMD3<Float>(0, 0.56, 0.08)
-            tabletopWeatherRoot.removeFromParent()
-            content.add(tabletopWeatherRoot)
+            rs.tabletopFillLight = fill
+            rs.tabletopWeatherRoot.name = "TabletopWeatherFX"
+            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.56, 0.08)
+            rs.tabletopWeatherRoot.removeFromParent()
+            content.add(rs.tabletopWeatherRoot)
             updateTabletopSun(sun)
 
-            frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
-                let dt = Float(event.deltaTime)
+            rs.frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
+                let dt = Float(min(max(event.deltaTime, 0.001), 0.05))
                 sceneManager.stepWorldAnimations(dt: dt)
+                if let s = rs.tabletopSun {
+                    rs.sunUpdateAccum += dt
+                    let isStorm = sceneManager.effectiveWeather == .storm && sceneManager.weatherFxEnabled
+                    if isStorm || rs.sunUpdateAccum >= 0.10 {
+                        rs.sunUpdateAccum = 0
+                        updateTabletopSun(s)
+                    }
+                }
                 windowRig.stepAnimations(
                     dt: dt,
                     manager: windowManager,
@@ -88,7 +104,7 @@ struct DioramaView: View {
                         activeTriangles: sceneManager.activeTriangles,
                         pendingMeshes: sceneManager.pendingMeshCount,
                         isImmersive: false,
-                        xrayFilter: "\(sceneManager.xrayFilter.rawValue)|\(sceneManager.renderPipelineTag)",
+                        xrayFilter: sceneManager.cachedXrayPipelineTag,
                         maxY: (sceneManager.maxSubchunkY + 1) * 16
                     )
                 }
@@ -97,9 +113,8 @@ struct DioramaView: View {
             if !sceneManager.isImmersiveOpen {
                 sceneManager.attachToDiorama()
             }
-            updateDioramaTransform()
-            if let sun = tabletopSun {
-                updateTabletopSunIfNeeded(sun)
+            if let sun = rs.tabletopSun {
+                updateTabletopSun(sun)
             }
             windowRig.sync(
                 manager: windowManager,
@@ -177,8 +192,8 @@ struct DioramaView: View {
             }
         }
         .onDisappear {
-            frameSub?.cancel()
-            frameSub = nil
+            rs.frameSub?.cancel()
+            rs.frameSub = nil
             windowRig.teardown()
             sceneManager.dioramaContainer.removeFromParent()
             sceneManager.isTabletopOpen = false
@@ -199,7 +214,7 @@ struct DioramaView: View {
                     let worldPt = sceneManager.worldCoordinates(
                         forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
                     )
-                    bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z)
+                    bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z, dim: sceneManager.currentDimension)
                     windowManager.open(.inspector)
                 }
         )
@@ -208,93 +223,102 @@ struct DioramaView: View {
             DragGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if activeWindowDragId == nil && activeWindowResizeId == nil && !isDraggingDockWorkspace && dragStartOffset == nil {
+                    if rs.activeWindowDragId == nil && rs.activeWindowResizeId == nil && !rs.isDraggingDockWorkspace && rs.lastPanTranslation == nil {
                         if SpatialWindowRig.isDockGrabEntity(value.entity) {
-                            isDraggingDockWorkspace = true
-                            dockDragStartWorkspacePos = windowRig.workspaceRoot.position
+                            rs.isDraggingDockWorkspace = true
+                            rs.dockDragStartWorkspacePos = windowRig.workspaceRoot.position
                             windowRig.isDraggingDock = true
                         } else if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
-                            activeWindowDragId = winId
+                            rs.activeWindowDragId = winId
                             windowManager.beginDrag(id: winId)
                         } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
-                            activeWindowResizeId = target.id
+                            rs.activeWindowResizeId = target.id
                             windowManager.beginResize(id: target.id, corner: target.corner)
-                        } else {
-                            dragStartOffset = sceneManager.dioramaOffset
+                        } else if !rs.isRotating && !rs.isMagnifying {
+                            let d0 = value.convert(value.translation3D, from: .local, to: .scene)
+                            rs.lastPanTranslation = SIMD3<Float>(Float(d0.x), Float(d0.y), Float(d0.z))
                         }
                     }
 
-                    if isDraggingDockWorkspace, let startWs = dockDragStartWorkspacePos {
+                    if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
                         let proposed = startWs + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
                         windowRig.orbitWorkspaceInTabletop(to: proposed)
-                    } else if let winId = activeWindowDragId {
+                    } else if let winId = rs.activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
                         windowRig.applyLiveTransforms(manager: windowManager)
-                    } else if let winId = activeWindowResizeId {
+                    } else if let winId = rs.activeWindowResizeId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateResize(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
                         windowRig.applyLiveTransforms(manager: windowManager)
-                    } else {
+                    } else if !rs.isRotating && !rs.isMagnifying {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
-                        let start = dragStartOffset ?? sceneManager.dioramaOffset
-                        // Expanded Tabletop bounds so you can pull the base right up close without cutting off!
+                        let cur = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        let prev = rs.lastPanTranslation ?? cur
+                        let step = cur - prev
+                        rs.lastPanTranslation = cur
+                        let next = sceneManager.dioramaOffset + step
                         sceneManager.dioramaOffset = SIMD3<Float>(
-                            min(max(start.x + delta.x, -0.92), 0.92),
-                            min(max(start.y + delta.y, -0.58), 0.58),
-                            min(max(start.z + delta.z, -0.88), 0.88)
+                            min(max(next.x, -0.92), 0.92),
+                            min(max(next.y, -0.58), 0.58),
+                            min(max(next.z, -0.88), 0.88)
                         )
+                    } else {
+                        // Keep pan baseline synced while 2-hand rotate/magnify is active so releasing 1 hand never teleports!
+                        let d = value.convert(value.translation3D, from: .local, to: .scene)
+                        rs.lastPanTranslation = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
                     }
                 }
                 .onEnded { _ in
-                    if isDraggingDockWorkspace {
-                        isDraggingDockWorkspace = false
-                        dockDragStartWorkspacePos = nil
+                    if rs.isDraggingDockWorkspace {
+                        rs.isDraggingDockWorkspace = false
+                        rs.dockDragStartWorkspacePos = nil
                         windowRig.isDraggingDock = false
-                    } else if let winId = activeWindowDragId {
+                    } else if let winId = rs.activeWindowDragId {
                         windowManager.endDrag(id: winId)
-                        activeWindowDragId = nil
-                    } else if let winId = activeWindowResizeId {
+                        rs.activeWindowDragId = nil
+                    } else if let winId = rs.activeWindowResizeId {
                         windowManager.endResize(id: winId)
-                        activeWindowResizeId = nil
+                        rs.activeWindowResizeId = nil
                     }
-                    dragStartOffset = nil
+                    rs.lastPanTranslation = nil
                 }
         )
-        // 2-hand rotate: spin the tabletop hologram smoothly around Y
+        // 2-hand rotate: spin the tabletop hologram smoothly around Y (incremental delta, zero pan conflict)
         .simultaneousGesture(
             RotateGesture3D(constrainedToAxis: .y)
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
-                    if rotateStartYaw == nil {
-                        rotateStartYaw = sceneManager.yawRadians
-                    }
+                    rs.isRotating = true
                     let sign: Double = value.rotation.axis.y >= 0 ? 1.0 : -1.0
-                    let deltaYaw = Float(value.rotation.angle.radians * sign)
-                    sceneManager.yawRadians = (rotateStartYaw ?? 0.0) + deltaYaw
+                    let curAngle = Float(value.rotation.angle.radians * sign)
+                    let prevAngle = rs.lastRotateAngle ?? curAngle
+                    rs.lastRotateAngle = curAngle
+                    sceneManager.yawRadians += (curAngle - prevAngle)
                 }
                 .onEnded { _ in
-                    rotateStartYaw = nil
+                    rs.isRotating = false
+                    rs.lastRotateAngle = nil
                 }
         )
-        // 2-hand magnify: zoom in much closer on your machines without needing to move the system window!
+        // 2-hand magnify: zoom in smoothly with incremental ratio (composes cleanly with rotate!)
         .simultaneousGesture(
             MagnifyGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
-                    if pinchStartScale == nil {
-                        pinchStartScale = sceneManager.dioramaScale
-                    }
-                    let base = pinchStartScale ?? sceneManager.dioramaScale
-                    let next = base * Float(value.magnification)
-                    sceneManager.dioramaScale = min(max(next, 0.003), 0.18)
+                    rs.isMagnifying = true
+                    let curMag = max(Float(value.magnification), 0.05)
+                    let prevMag = rs.lastMagnification ?? curMag
+                    rs.lastMagnification = curMag
+                    let stepRatio = curMag / max(prevMag, 0.05)
+                    sceneManager.dioramaScale = min(max(sceneManager.dioramaScale * stepRatio, 0.003), 0.18)
                 }
                 .onEnded { _ in
-                    pinchStartScale = nil
+                    rs.isMagnifying = false
+                    rs.lastMagnification = nil
                 }
         )
         // Native Apple visionOS HIG Bottom-Front Ornament: guaranteed OUTSIDE the 3D volume,
@@ -328,7 +352,10 @@ struct DioramaView: View {
                 .hoverEffect(.highlight)
 
                 Button {
+                    guard !sceneManager.isTransitioningSpace else { return }
+                    sceneManager.isTransitioningSpace = true
                     Task {
+                        defer { sceneManager.isTransitioningSpace = false }
                         let res = await openImmersiveSpace(id: "FullScaleSpace")
                         if case .opened = res {
                             sceneManager.isImmersiveOpen = true
@@ -358,29 +385,16 @@ struct DioramaView: View {
         }
     }
 
-    private func updateDioramaTransform() {
-        let rotY = simd_quatf(angle: sceneManager.yawRadians, axis: SIMD3<Float>(0, 1, 0))
-        sceneManager.dioramaContainer.transform = Transform(
-            scale: SIMD3<Float>(repeating: sceneManager.dioramaScale),
-            rotation: rotY,
-            translation: sceneManager.dioramaOffset
-        )
-    }
-
-    private func updateTabletopSunIfNeeded(_ sun: DirectionalLight) {
-        updateTabletopSun(sun)
-    }
-
     private func updateTabletopSun(_ sun: DirectionalLight) {
         let l = sceneManager.computeSunLighting(distance: 1.6)
         sun.light.intensity = l.intensity * 0.92
         sun.light.color = l.color
         sun.look(at: .zero, from: l.pos, relativeTo: nil)
-        tabletopFillLight?.light.intensity = l.fillIntensity * 0.92
-        tabletopFillLight?.light.color = l.fillColor
+        rs.tabletopFillLight?.light.intensity = l.fillIntensity * 0.92
+        rs.tabletopFillLight?.light.color = l.fillColor
 
-        if lastAppliedShadows != sceneManager.tabletopShadowsEnabled {
-            lastAppliedShadows = sceneManager.tabletopShadowsEnabled
+        if rs.lastAppliedShadows != sceneManager.tabletopShadowsEnabled {
+            rs.lastAppliedShadows = sceneManager.tabletopShadowsEnabled
             sun.shadow = sceneManager.tabletopShadowsEnabled
                 ? DirectionalLightComponent.Shadow(maximumDistance: 2.5, depthBias: 0.03)
                 : nil
@@ -388,10 +402,10 @@ struct DioramaView: View {
         let activeW: WeatherKind = (sceneManager.weatherFxEnabled && sceneManager.currentDimension == 0)
             ? sceneManager.effectiveWeather
             : .clear
-        if lastAppliedWeather != activeW || lastAppliedWeatherFx != sceneManager.weatherFxEnabled {
-            lastAppliedWeather = activeW
-            lastAppliedWeatherFx = sceneManager.weatherFxEnabled
-            SkyDomeBuilder.configureWeatherEmitter(on: tabletopWeatherRoot, weather: activeW, isTabletop: true)
+        if rs.lastAppliedWeather != activeW || rs.lastAppliedWeatherFx != sceneManager.weatherFxEnabled {
+            rs.lastAppliedWeather = activeW
+            rs.lastAppliedWeatherFx = sceneManager.weatherFxEnabled
+            SkyDomeBuilder.configureWeatherEmitter(on: rs.tabletopWeatherRoot, weather: activeW, isTabletop: true)
         }
     }
 }

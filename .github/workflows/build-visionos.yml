@@ -1,5 +1,8 @@
 name: Build & Test visionOS App
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main, master]
@@ -37,10 +40,12 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-15' }}
 
     steps:
-      - name: Checkout repository (SHA-256 compatible)
+      - name: Checkout repository (SHA-256 & PR compatible)
         run: |
-          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" \
-            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git init .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -92,10 +97,12 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-15' }}
 
     steps:
-      - name: Checkout repository (SHA-256 compatible)
+      - name: Checkout repository (SHA-256 & PR compatible)
         run: |
-          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" \
-            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git init .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
 
       - name: Install XcodeGen
         run: brew install xcodegen

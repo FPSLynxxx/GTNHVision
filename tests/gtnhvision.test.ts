@@ -413,3 +413,33 @@ describe("Interactive Preview Pages (Syntax & Headless Browser E2E)", () => {
     expect(dom).toContain('class="win-resize-br"');
   }, 15000);
 });
+
+// ============================================================================
+// 5. Audit Hardening Guardrails (Shaders, XSS, Rust Wire Parity, CI & ATS)
+// ============================================================================
+describe("Audit Hardening Guardrails", () => {
+  test("StockMinecraftMaterials.usda exposes dynamic atlasSize and StockGhost shader", () => {
+    const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
+    expect(usda).toContain('def Material "StockGhost"');
+    expect(usda).toContain("float2 inputs:atlasSize");
+    expect(usda).toContain("float inputs:ghostOpacity");
+  });
+
+  test("scripts/preview.html validates base64 WAILA images and checks binary bounds", () => {
+    const html = readFileSync(PREVIEW_HTML, "utf8");
+    expect(html).toContain("function safeBase64Png");
+    expect(html).not.toContain('src="data:image/png;base64,${r.wailaImage}"');
+    expect(html).toContain("vertexCount > 262144");
+  });
+
+  test("bridge/src/protocol.rs aligns rssMB casing with Swift PerfProfiler", () => {
+    const rs = readFileSync(join(REPO_ROOT, "bridge", "src", "protocol.rs"), "utf8");
+    expect(rs).toContain('rename = "rssMB"');
+  });
+
+  test("project.yml drops NSAllowsArbitraryLoads and keeps NSAllowsLocalNetworking", () => {
+    const yml = readFileSync(join(REPO_ROOT, "visionos-app", "project.yml"), "utf8");
+    expect(yml).toContain("NSAllowsLocalNetworking: true");
+    expect(yml).not.toContain("NSAllowsArbitraryLoads: true");
+  });
+});

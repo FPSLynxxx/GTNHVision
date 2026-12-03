@@ -135,6 +135,47 @@ public final class ActiveAtlasPacker {
         return animatedSlots.size();
     }
 
+    /** Resets all packed slots & pixel buffers cleanly on world leave / re-entry. */
+    public void reset() {
+        initialized = false;
+        srcW = 0;
+        srcH = 0;
+        srcPixels = null;
+        cursorX = 0;
+        cursorY = 0;
+        rowHeight = 0;
+        spriteCellGrid.clear();
+        allocatedSlots.clear();
+        failedResources.clear();
+        animatedSlots.clear();
+        pendingPatches.clear();
+        java.util.Arrays.fill(activePixels, 0);
+        atlasDirtyForNewClients = true;
+    }
+
+    /**
+     * Fast-path initialization directly from raw ARGB pixels captured in `ClientProxy` (zero 8K PNG encode -> decode round-trip!).
+     */
+    public boolean initializeFromRawPixels(Minecraft mc, int width, int height, int[] argb) {
+        try {
+            if (argb == null || width <= 0 || height <= 0 || argb.length < width * height) return false;
+            this.srcW = width;
+            this.srcH = height;
+            this.srcPixels = argb;
+            indexUploadedSprites(mc);
+            allocateWhiteFallbackTile();
+            this.initialized = true;
+            this.atlasDirtyForNewClients = true;
+            GTNHVisionMod.LOG.info(
+                    "ActiveAtlasPacker ready (zero-PNG fast path): indexed {} sprite cells from {}x{} source -> compact {}x{} active atlas",
+                    spriteCellGrid.size(), srcW, srcH, ATLAS_SIZE, ATLAS_SIZE);
+            return true;
+        } catch (Throwable t) {
+            GTNHVisionMod.LOG.error("ActiveAtlasPacker raw init failed", t);
+            return false;
+        }
+    }
+
     /**
      * Initializes the host-side pixel cache from the LaunchClassLoader-exported stitched block atlas frame,
      * indexes all `TextureAtlasSprite` instances, and preloads an opaque white fallback tile at slot 0.
@@ -420,8 +461,27 @@ public final class ActiveAtlasPacker {
                     && minV >= sp.getMinV() - epsV && maxV <= sp.getMaxV() + epsV) {
                 return ensureSprite(sp);
             }
+            // Quad UVs span beyond this sprite's bounds -> fall back directly to 16x16 grid cell crop
+            return ensureGridCellSlot(px, py);
         }
         return ensureSlotForSourceUV(uMid, vMid);
+    }
+
+    private AtlasSlot ensureGridCellSlot(int px, int py) {
+        int gx = (px & ~15);
+        int gy = (py & ~15);
+        if (gx + 16 > srcW) gx = Math.max(0, srcW - 16);
+        if (gy + 16 > srcH) gy = Math.max(0, srcH - 16);
+        String key = "grid:" + gx + ":" + gy;
+        AtlasSlot existing = allocatedSlots.get(key);
+        if (existing != null) return existing;
+
+        int[] tile = extractRectFromSource(gx, gy, 16, 16);
+        float minU = (float) gx / (float) srcW;
+        float maxU = (float) (gx + 16) / (float) srcW;
+        float minV = (float) gy / (float) srcH;
+        float maxV = (float) (gy + 16) / (float) srcH;
+        return allocateCustomPixels(key, tile, 16, 16, 2, minU, maxU, minV, maxV, null, true);
     }
 
     /**

@@ -23,6 +23,7 @@ final class BridgeClient: ObservableObject {
     var onInspectResult: ((InspectResult) -> Void)?
     var onValidateResult: ((InspectResult) -> Void)?
     var onConnected: (() -> Void)?
+    var onDisconnected: (() -> Void)?
     /// Tier C: Triggered when a test/soak bridge sends `0x09 {"runSelfTest":true}`.
     var onSelfTestRequested: (() -> Void)?
 
@@ -34,6 +35,10 @@ final class BridgeClient: ObservableObject {
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
+    private var connectionGen: UInt64 = 0
+    private var hasInstalledAtlasForSession: Bool = false
+    private var preAtlasPatchQueue: [[(Int, Int, Int, Int, CGImage)]] = []
+    private let jsonDecoder = JSONDecoder()
     /// True between an inspect request and its cancellation; the bridge streams tooltip updates meanwhile.
     private var isInspectStreamActive = false
     private let session: URLSession = {
@@ -44,9 +49,22 @@ final class BridgeClient: ObservableObject {
 
     func connect() {
         disconnect()
+        connectionGen &+= 1
+        let gen = connectionGen
+        hasInstalledAtlasForSession = false
+        preAtlasPatchQueue.removeAll()
         sceneManager.resetWorldOriginLock()
-        let cleaned = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: "ws://\(cleaned)/ws") else {
+        var cleaned = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasPrefix("ws://") {
+            cleaned = String(cleaned.dropFirst(5))
+        } else if cleaned.lowercased().hasPrefix("wss://") {
+            cleaned = String(cleaned.dropFirst(6))
+        }
+        if cleaned.hasSuffix("/ws") {
+            cleaned = String(cleaned.dropLast(3))
+        }
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleaned.isEmpty, let url = URL(string: "ws://\(cleaned)/ws") else {
             statusText = "Invalid host"
             return
         }
@@ -58,18 +76,25 @@ final class BridgeClient: ObservableObject {
 
         receiveLoopTask = Task { [weak self] in
             guard let self else { return }
-            await self.receiveLoop(task: task)
+            await self.receiveLoop(task: task, gen: gen)
         }
     }
 
     func disconnect() {
+        connectionGen &+= 1
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
+        hasInstalledAtlasForSession = false
+        preAtlasPatchQueue.removeAll()
+        let wasConnected = isConnected
         if isConnected { isConnected = false }
         statusText = "Disconnected"
         isInspectStreamActive = false
+        if wasConnected {
+            onDisconnected?()
+        }
     }
 
     func sendCameraFocus(dim: Int32, x: Float, y: Float, z: Float, immersive: Bool, nearRadius: UInt8, dhEnabled: Bool) {
@@ -145,29 +170,33 @@ final class BridgeClient: ObservableObject {
         }
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) async {
+    private func receiveLoop(task: URLSessionWebSocketTask, gen: UInt64) async {
         while !Task.isCancelled {
             do {
                 let message = try await task.receive()
+                guard self.wsTask === task, self.connectionGen == gen else { break }
                 if !isConnected {
                     isConnected = true
                     statusText = "Connected"
                     onConnected?()
                 }
                 if case .data(let data) = message {
-                    handleBinaryFrame(data)
+                    handleBinaryFrame(data, gen: gen)
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, self.wsTask === task, self.connectionGen == gen {
+                    wsTask = nil
+                    isInspectStreamActive = false
                     isConnected = false
                     statusText = "Disconnected (\(error.localizedDescription))"
+                    onDisconnected?()
                 }
                 break
             }
         }
     }
 
-    private func handleBinaryFrame(_ data: Data) {
+    private func handleBinaryFrame(_ data: Data, gen: UInt64) {
         guard let (msgRaw, payload) = WireDecoder.decodeHeader(data),
               let msgType = WireMsgType(rawValue: msgRaw) else {
             return
@@ -182,11 +211,19 @@ final class BridgeClient: ObservableObject {
                           let cgImage = uiImage.cgImage else { return nil }
                     return (packet.worldName, cgImage)
                 }.value
-                guard let self, let (name, cgImage) = decoded else { return }
+                guard let self, self.connectionGen == gen, let (name, cgImage) = decoded else { return }
                 if self.worldName != name {
                     self.worldName = name
                 }
                 self.sceneManager.installAtlas(cgImage: cgImage)
+                self.hasInstalledAtlasForSession = true
+                if !self.preAtlasPatchQueue.isEmpty {
+                    let queued = self.preAtlasPatchQueue
+                    self.preAtlasPatchQueue.removeAll()
+                    for batch in queued {
+                        self.sceneManager.applyAtlasTilePatches(batch)
+                    }
+                }
             }
         case .nearSubchunkMesh:
             // Decode binary mesh buffers off the main thread before enqueueing on @MainActor
@@ -194,7 +231,7 @@ final class BridgeClient: ObservableObject {
                 let packet = await Task.detached(priority: .userInitiated) {
                     WireDecoder.decodeNearSubchunk(payload)
                 }.value
-                guard let self, let packet else { return }
+                guard let self, self.connectionGen == gen, let packet else { return }
                 self.sceneManager.enqueueSubchunk(packet)
             }
         case .meshUnload:
@@ -202,11 +239,12 @@ final class BridgeClient: ObservableObject {
                 sceneManager.unloadSubchunk(dim: packet.dim, cx: packet.x, cy: packet.yOrTier, cz: packet.z)
             }
         case .entityBatch:
-            if let packet = WireDecoder.decodePlayerBeacon(payload) {
+            if let packet = WireDecoder.decodePlayerBeacon(payload),
+               packet.dim == sceneManager.currentDimension {
                 sceneManager.updatePlayerBeacon(x: packet.x, y: packet.y, z: packet.z, yawDeg: packet.yawDeg)
             }
         case .telemetryTick:
-            if let tick = try? JSONDecoder().decode(TelemetryTick.self, from: payload) {
+            if let tick = try? jsonDecoder.decode(TelemetryTick.self, from: payload) {
                 telemetry = tick
                 if abs(tpsDisplay - tick.tps) >= 0.1 {
                     tpsDisplay = tick.tps
@@ -233,7 +271,7 @@ final class BridgeClient: ObservableObject {
                 onTelemetryTick?(tick)
             }
         case .alertBeacons:
-            if let batch = try? JSONDecoder().decode(AlertBeaconBatch.self, from: payload) {
+            if let batch = try? jsonDecoder.decode(AlertBeaconBatch.self, from: payload) {
                 sceneManager.updateAlertBeacons(batch.alerts)
             }
         case .inspectResponse:
@@ -242,12 +280,12 @@ final class BridgeClient: ObservableObject {
                 onSelfTestRequested?()
                 break
             }
-            if let pollBatch = try? JSONDecoder().decode(WidgetPollBatch.self, from: payload),
+            if let pollBatch = try? jsonDecoder.decode(WidgetPollBatch.self, from: payload),
                pollBatch.widgetPoll == true {
                 onWidgetPollResult?(pollBatch.blocks)
                 break
             }
-            guard let result = try? JSONDecoder().decode(InspectResult.self, from: payload) else { break }
+            guard let result = try? jsonDecoder.decode(InspectResult.self, from: payload) else { break }
             if result.validateId != nil {
                 onValidateResult?(result)
                 break
@@ -272,8 +310,12 @@ final class BridgeClient: ObservableObject {
                     }
                     return out
                 }.value
-                guard let self, !decoded.isEmpty else { return }
-                self.sceneManager.applyAtlasTilePatches(decoded)
+                guard let self, self.connectionGen == gen, !decoded.isEmpty else { return }
+                if self.hasInstalledAtlasForSession {
+                    self.sceneManager.applyAtlasTilePatches(decoded)
+                } else if self.preAtlasPatchQueue.count < 32 {
+                    self.preAtlasPatchQueue.append(decoded)
+                }
             }
         default:
             break

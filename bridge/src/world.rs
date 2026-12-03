@@ -695,6 +695,12 @@ enum NbtVal {
     LongArray(Vec<i64>),
 }
 
+const MAX_NBT_DEPTH: usize = 512;
+
+fn remaining_bytes(cur: &Cursor<&[u8]>) -> usize {
+    cur.get_ref().len().saturating_sub(cur.position() as usize)
+}
+
 fn parse_nbt_root(bytes: &[u8]) -> Result<HashMap<String, NbtVal>> {
     let mut cur = Cursor::new(bytes);
     let tag = read_u8(&mut cur)?;
@@ -702,13 +708,16 @@ fn parse_nbt_root(bytes: &[u8]) -> Result<HashMap<String, NbtVal>> {
         return Err(anyhow!("Expected root NBT compound (10), got {}", tag));
     }
     let _root_name = read_nbt_string(&mut cur)?;
-    match read_nbt_payload(&mut cur, 10)? {
+    match read_nbt_payload(&mut cur, 10, 0)? {
         NbtVal::Compound(m) => Ok(m),
         _ => Err(anyhow!("Root NBT was not compound")),
     }
 }
 
-fn read_nbt_payload(cur: &mut Cursor<&[u8]>, tag: u8) -> Result<NbtVal> {
+fn read_nbt_payload(cur: &mut Cursor<&[u8]>, tag: u8, depth: usize) -> Result<NbtVal> {
+    if depth > MAX_NBT_DEPTH {
+        return Err(anyhow!("NBT nesting depth exceeded {}", MAX_NBT_DEPTH));
+    }
     Ok(match tag {
         1 => NbtVal::Byte(read_u8(cur)? as i8),
         2 => NbtVal::Short(read_i16(cur)?),
@@ -718,6 +727,9 @@ fn read_nbt_payload(cur: &mut Cursor<&[u8]>, tag: u8) -> Result<NbtVal> {
         6 => NbtVal::Double(f64::from_bits(read_i64(cur)? as u64)),
         7 => {
             let len = read_i32(cur)?.max(0) as usize;
+            if len > remaining_bytes(cur) {
+                return Err(anyhow!("NBT ByteArray length {} exceeds remaining bytes", len));
+            }
             let mut buf = vec![0u8; len];
             cur.read_exact(&mut buf)?;
             NbtVal::ByteArray(buf.into_iter().map(|b| b as i8).collect())
@@ -726,9 +738,12 @@ fn read_nbt_payload(cur: &mut Cursor<&[u8]>, tag: u8) -> Result<NbtVal> {
         9 => {
             let elem_tag = read_u8(cur)?;
             let len = read_i32(cur)?.max(0) as usize;
+            if elem_tag != 0 && len > remaining_bytes(cur) {
+                return Err(anyhow!("NBT List length {} exceeds remaining bytes", len));
+            }
             let mut list = Vec::with_capacity(len.min(1024));
             for _ in 0..len {
-                list.push(read_nbt_payload(cur, elem_tag)?);
+                list.push(read_nbt_payload(cur, elem_tag, depth + 1)?);
             }
             NbtVal::List(list)
         }
@@ -740,13 +755,16 @@ fn read_nbt_payload(cur: &mut Cursor<&[u8]>, tag: u8) -> Result<NbtVal> {
                     break;
                 }
                 let name = read_nbt_string(cur)?;
-                let val = read_nbt_payload(cur, child_tag)?;
+                let val = read_nbt_payload(cur, child_tag, depth + 1)?;
                 map.insert(name, val);
             }
             NbtVal::Compound(map)
         }
         11 => {
             let len = read_i32(cur)?.max(0) as usize;
+            if len.saturating_mul(4) > remaining_bytes(cur) {
+                return Err(anyhow!("NBT IntArray length {} exceeds remaining bytes", len));
+            }
             let mut arr = Vec::with_capacity(len.min(1024));
             for _ in 0..len {
                 arr.push(read_i32(cur)?);
@@ -755,6 +773,9 @@ fn read_nbt_payload(cur: &mut Cursor<&[u8]>, tag: u8) -> Result<NbtVal> {
         }
         12 => {
             let len = read_i32(cur)?.max(0) as usize;
+            if len.saturating_mul(8) > remaining_bytes(cur) {
+                return Err(anyhow!("NBT LongArray length {} exceeds remaining bytes", len));
+            }
             let mut arr = Vec::with_capacity(len.min(1024));
             for _ in 0..len {
                 arr.push(read_i64(cur)?);
@@ -790,6 +811,9 @@ fn read_i64(cur: &mut Cursor<&[u8]>) -> Result<i64> {
 }
 fn read_nbt_string(cur: &mut Cursor<&[u8]>) -> Result<String> {
     let len = read_i16(cur)?.max(0) as usize;
+    if len > remaining_bytes(cur) {
+        return Err(anyhow!("NBT String length {} exceeds remaining bytes", len));
+    }
     let mut buf = vec![0u8; len];
     cur.read_exact(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())

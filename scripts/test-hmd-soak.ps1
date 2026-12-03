@@ -13,7 +13,7 @@
 param(
     [switch]$Install,
     [switch]$Soak,
-    [string]$IpaPath = "C:\Users\refle\Music\GTNHVision-signed.ipa",
+    [string]$IpaPath = (Join-Path $env:USERPROFILE "Music\GTNHVision-signed.ipa"),
     [int]$SoakPort = 8766,
     [int]$SoakSeconds = 20
 )
@@ -62,6 +62,10 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "`n=== Step 4: Stability & Crash Check (waiting 6s) ===" -ForegroundColor Cyan
 Start-Sleep -Seconds 6
 $afterRaw = pymobiledevice3 crash ls --remotepairing 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to query post-launch crash logs (Vision Pro disconnected or went to sleep); cannot confirm PASS."
+    exit 3
+}
 $afterCrashes = @($afterRaw | Where-Object { $_ -match "GTNHVision-.*\.ips" } | ForEach-Object { $_.ToString().Trim() })
 $newCrashes = @($afterCrashes | Where-Object { $beforeCrashes -notcontains $_ })
 

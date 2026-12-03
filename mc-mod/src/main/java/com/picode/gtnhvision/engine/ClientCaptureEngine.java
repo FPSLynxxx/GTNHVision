@@ -54,6 +54,7 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.IIcon;
+import net.minecraft.util.MathHelper;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.IWorldAccess;
@@ -80,7 +81,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
     private LanWebSocketServer wsServer;
     private Supplier<byte[]> atlasFrameSupplier;
-    private int chunkRadius = 2;
+    private volatile int chunkRadius = 2;
     private int subchunksPerFrame = 2;
 
     private boolean atlasExported = false;
@@ -121,6 +122,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private final Map<String, Integer> lastLayerFrameHash = new HashMap<>();
     private final TesrModelExtractor tesrExtractor = new TesrModelExtractor();
     private final float[] uvScratch = new float[2];
+    private final Map<Integer, Integer> blockPlaneLayersScratch = new HashMap<>(16);
+    private final Set<Long> blockDoubleSidedSeenScratch = new HashSet<>(32);
     private int lastDim = Integer.MIN_VALUE;
     private World hookedWorld = null;
     private IWorldAccess worldAccessHook = null;
@@ -212,7 +215,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (mc == null || mc.theWorld == null || mc.thePlayer == null) {
             detachWorldAccess();
             waila.cancel();
-            atlasExported = false;
+            if (atlasExported) {
+                atlasExported = false;
+                atlasPacker.reset();
+            }
             return;
         }
         tickCounter++;
@@ -229,6 +235,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             queuedKeys.clear();
             loadedSubchunks.clear();
             emittedLayers.clear();
+            layerTriCounts.clear();
             lastFluidHashes.clear();
             lastCropHashes.clear();
             lastDisplayHashes.clear();
@@ -237,6 +244,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             recentBlockStates.clear();
             subchunkBurstTracker.clear();
             lastLayerFrameHash.clear();
+            pendingInspectRequests.clear();
+            pendingValidateRequests.clear();
+            pendingWidgetPollRequests.clear();
             tpsSampleCount = 0;
             tpsSampleCursor = 0;
             lastObservedWorldTime = Long.MIN_VALUE;
@@ -257,9 +267,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         boolean justConnected = !hadClients;
         hadClients = true;
 
-        int px = (int) mc.thePlayer.posX;
-        int py = (int) mc.thePlayer.posY;
-        int pz = (int) mc.thePlayer.posZ;
+        int px = MathHelper.floor_double(mc.thePlayer.posX);
+        int py = MathHelper.floor_double(mc.thePlayer.posY);
+        int pz = MathHelper.floor_double(mc.thePlayer.posZ);
 
         // 1. Live Player Beacon at 10 Hz (every 2 ticks) — encoded locally inside engine package for 100% hot-reload safety
         if (justConnected || dimChanged || tickCounter % 2 == 0) {
@@ -342,9 +352,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             scanAndBroadcastAlertBeacons(mc.theWorld);
         }
 
-        // 4. Process any VR Tap-to-Inspect requests (0x08 -> 0x09) immediately on the client thread
+        // 4. Process VR Tap-to-Inspect / validate / widget-poll queues with strict per-tick cap (zero DoS freeze!)
+        int budget = 8;
         double[] req;
-        while ((req = pendingInspectRequests.poll()) != null) {
+        while (budget-- > 0 && (req = pendingInspectRequests.poll()) != null) {
             if (req.length == 0) {
                 waila.cancel();
             } else {
@@ -354,14 +365,16 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         waila.pollRemoteNbt();
 
         // 4b. Process persisted locked-element validity checks without disturbing the primary WAILA stream
+        int vBudget = 8;
         String[] vReq;
-        while ((vReq = pendingValidateRequests.poll()) != null) {
+        while (vBudget-- > 0 && (vReq = pendingValidateRequests.poll()) != null) {
             handleValidateRequest(mc.theWorld, vReq);
         }
 
         // 4c. Process explicit user-assigned Custom GUI block metric polls (pure read-only TE reads, zero WAILA disturb)
+        int pBudget = 4;
         int[][] pollBatch;
-        while ((pollBatch = pendingWidgetPollRequests.poll()) != null) {
+        while (pBudget-- > 0 && (pollBatch = pendingWidgetPollRequests.poll()) != null) {
             handleWidgetPollBatch(mc.theWorld, pollBatch);
         }
     }
@@ -378,8 +391,12 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (mc == null || mc.theWorld == null || mc.thePlayer == null) return;
 
         if (!atlasExported) {
-            byte[] rawAtlasFrame = atlasFrameSupplier != null ? atlasFrameSupplier.get() : null;
-            if (rawAtlasFrame != null && atlasPacker.initializeFromHelloFrame(mc, rawAtlasFrame)) {
+            boolean initOk = tryInitAtlasFromRawPixels(mc);
+            if (!initOk) {
+                byte[] rawAtlasFrame = atlasFrameSupplier != null ? atlasFrameSupplier.get() : null;
+                initOk = rawAtlasFrame != null && atlasPacker.initializeFromHelloFrame(mc, rawAtlasFrame);
+            }
+            if (initOk) {
                 // Capture the stitched item TextureMap once on the render thread so Storage Drawers,
                 // JABBA Barrels, Draconic PlacedItems, AE2 Monitors & Tinkers racks render authentic item icons!
                 atlasPacker.initializeItemAtlas(mc);
@@ -689,7 +706,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         continue;
                     }
 
-                    TileEntity te = world.getTileEntity(wx, wy, wz);
+                    int blockMeta = world.getBlockMetadata(wx, wy, wz);
+                    TileEntity te = block.hasTileEntity(blockMeta) ? world.getTileEntity(wx, wy, wz) : null;
                     // Draconic Evolution PlacedItem returns a dummy glass break-particle icon and has no ISBRH geometry:
                     // intercept BEFORE ISBRH/fallback so it ALWAYS renders the actual placed item/block, never a glass pane!
                     if (te != null && te.getClass().getName().endsWith(".TilePlacedItem")) {
@@ -697,7 +715,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         continue;
                     }
 
-                    byte layer = classifyBlockLayer(world, block, wx, wy, wz);
+                    byte layer = classifyBlockLayer(world, block, te, wx, wy, wz);
                     MeshBuilder mb = builders.computeIfAbsent(layer, k -> new MeshBuilder());
                     int beforeIdx = mb.indexCount;
                     boolean isEmissiveLayer = (layer == WireProtocol.LAYER_EMISSIVE);
@@ -707,9 +725,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             || layer == WireProtocol.LAYER_GT_PIPE
                             || layer == WireProtocol.LAYER_AE2_NETWORK);
 
-                    // Share planeLayers & coplanar back-face dedup set across Pass 0 & Pass 1 per block
-                    Map<Integer, Integer> blockPlaneLayers = new HashMap<>(8);
-                    Set<Long> blockDoubleSidedSeen = isDoubleSidedLayer ? new HashSet<>(16) : null;
+                    // Reuse per-block scratch collections across Pass 0 & Pass 1 (zero per-block HashMap/HashSet GC churn!)
+                    blockPlaneLayersScratch.clear();
+                    blockDoubleSidedSeenScratch.clear();
+                    Set<Long> blockDoubleSidedSeen = isDoubleSidedLayer ? blockDoubleSidedSeenScratch : null;
                     for (int pass = 0; pass <= 1; pass++) {
                         if (!block.canRenderInPass(pass)) {
                             continue;
@@ -729,7 +748,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                     world, block, wx, wy, wz, lx, ly, lz,
                                     tess, passMb, isEmissiveLayer, pass == 1,
                                     passIsTranslucent || block.getMaterial() == Material.glass,
-                                    blockPlaneLayers,
+                                    blockPlaneLayersScratch,
                                     passIsTranslucent ? null : blockDoubleSidedSeen);
                         } catch (Throwable ignored) {
                         } finally {
@@ -739,7 +758,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     }
 
                     if (mb.indexCount == beforeIdx && (block.getRenderType() != -1 || te != null)) {
-                        emitTesrFallbackBox(world, block, wx, wy, wz, baseX, baseY, baseZ, builders, mb);
+                        emitTesrFallbackBox(world, block, te, wx, wy, wz, baseX, baseY, baseZ, builders, mb);
                     }
                     // Enchanting Table floating book is a TESR skipped by RenderBlocks: emit a crisp miniature book above it!
                     if (block == Blocks.enchanting_table) {
@@ -814,14 +833,29 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         emittedLayers.put(packed, nextLayers);
     }
 
-    private byte classifyBlockLayer(World world, Block block, int wx, int wy, int wz) {
+    private boolean tryInitAtlasFromRawPixels(Minecraft mc) {
+        try {
+            Class<?> proxyCls = Class.forName("com.picode.gtnhvision.ClientProxy");
+            Method m = proxyCls.getMethod("captureStitchedBlockAtlasPixels");
+            Object raw = m.invoke(null);
+            if (raw == null) return false;
+            Class<?> rc = raw.getClass();
+            int w = rc.getField("width").getInt(raw);
+            int h = rc.getField("height").getInt(raw);
+            int[] argb = (int[]) rc.getField("argb").get(raw);
+            return atlasPacker.initializeFromRawPixels(mc, w, h, argb);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private byte classifyBlockLayer(World world, Block block, TileEntity te, int wx, int wy, int wz) {
         if (block.getLightValue(world, wx, wy, wz) >= 12) {
             return WireProtocol.LAYER_EMISSIVE;
         }
         if (block.getRenderBlockPass() == 1 || block.getMaterial() == Material.water || block.getMaterial() == Material.ice) {
             return WireProtocol.LAYER_TRANSLUCENT;
         }
-        TileEntity te = world.getTileEntity(wx, wy, wz);
         if (te != null) {
             String cls = te.getClass().getName().toLowerCase(Locale.US);
             if (cls.contains("appliedenergistics") || cls.contains("ae2")) {
@@ -1279,72 +1313,84 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
      * Immediately marks the subchunk dirty whenever a seed is planted, broken/cleared, cross-cropped, turns sick,
      * grows a stage, or a crop-stick tile appears/disappears.
      */
+    private void forEachNearbyTileEntity(World world, int pcx, int pcz, Consumer<TileEntity> visitor) {
+        int rad = this.chunkRadius;
+        for (int cx = pcx - rad; cx <= pcx + rad; cx++) {
+            for (int cz = pcz - rad; cz <= pcz + rad; cz++) {
+                if (!world.getChunkProvider().chunkExists(cx, cz)) continue;
+                Chunk ch = world.getChunkFromChunkCoords(cx, cz);
+                if (ch == null || ch.chunkTileEntityMap == null || ch.chunkTileEntityMap.isEmpty()) continue;
+                for (Object obj : ch.chunkTileEntityMap.values()) {
+                    if (obj instanceof TileEntity) {
+                        TileEntity te = (TileEntity) obj;
+                        if (!te.isInvalid()) {
+                            visitor.accept(te);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private void scanCropChanges(World world, int pcx, int pcz) {
-        if (world == null || world.loadedTileEntityList == null) return;
+        if (world == null) return;
         ensureCropsNhReflection();
         if (cropsNhTileClass == null) return;
         int dim = world.provider.dimensionId;
         seenCropKeysScratch.clear();
         try {
-            List<?> tiles = new ArrayList<>(world.loadedTileEntityList);
-            for (Object obj : tiles) {
-                if (!cropsNhTileClass.isInstance(obj)) continue;
-                TileEntity te = (TileEntity) obj;
-                if (te.isInvalid()) continue;
-                int cx = te.xCoord >> 4;
-                int cz = te.zCoord >> 4;
-                if (Math.abs(cx - pcx) > chunkRadius || Math.abs(cz - pcz) > chunkRadius) continue;
+            forEachNearbyTileEntity(world, pcx, pcz, te -> {
+                if (!cropsNhTileClass.isInstance(te)) return;
+                try {
+                    int cx = te.xCoord >> 4;
+                    int cz = te.zCoord >> 4;
+                    Method hasCropM = findNoArgMethodCached(CROPSNH_HAS_CROP_CACHE, te.getClass(), "hasCrop");
+                    Method isCrossM = findNoArgMethodCached(CROPSNH_IS_CROSS_CACHE, te.getClass(), "isCrossCrop");
+                    Method isSickM = findNoArgMethodCached(CROPSNH_IS_SICK_CACHE, te.getClass(), "isSick");
+                    Method growthM = findNoArgMethodCached(CROPSNH_GET_GROWTH_CACHE, te.getClass(), "getGrowthProgress");
 
-                Method hasCropM = findNoArgMethodCached(CROPSNH_HAS_CROP_CACHE, te.getClass(), "hasCrop");
-                Method isCrossM = findNoArgMethodCached(CROPSNH_IS_CROSS_CACHE, te.getClass(), "isCrossCrop");
-                Method isSickM = findNoArgMethodCached(CROPSNH_IS_SICK_CACHE, te.getClass(), "isSick");
-                Method growthM = findNoArgMethodCached(CROPSNH_GET_GROWTH_CACHE, te.getClass(), "getGrowthProgress");
+                    boolean hasCrop = hasCropM != null && Boolean.TRUE.equals(hasCropM.invoke(te));
+                    boolean isCross = isCrossM != null && Boolean.TRUE.equals(isCrossM.invoke(te));
+                    boolean isSick = isSickM != null && Boolean.TRUE.equals(isSickM.invoke(te));
+                    Object growthRes = growthM != null ? growthM.invoke(te) : null;
+                    int growth = (growthRes instanceof Number) ? ((Number) growthRes).intValue() : 0;
 
-                boolean hasCrop = hasCropM != null && Boolean.TRUE.equals(hasCropM.invoke(te));
-                boolean isCross = isCrossM != null && Boolean.TRUE.equals(isCrossM.invoke(te));
-                boolean isSick = isSickM != null && Boolean.TRUE.equals(isSickM.invoke(te));
-                int growth = (growthM != null && growthM.invoke(te) instanceof Number)
-                        ? ((Number) growthM.invoke(te)).intValue()
-                        : 0;
-
-                int hash = (hasCrop ? 1 : 0) | (isCross ? 2 : 0) | (isSick ? 4 : 0);
-                if (hasCrop) {
-                    Method getSeedM = findNoArgMethodCached(CROPSNH_GET_SEED_CACHE, te.getClass(), "getSeed");
-                    Object seedData = getSeedM != null ? getSeedM.invoke(te) : null;
-                    if (seedData != null) {
-                        Method getCropM = findNoArgMethodCached(CROPSNH_GET_CROP_CACHE, seedData.getClass(), "getCrop");
-                        Object cropCard = getCropM != null ? getCropM.invoke(seedData) : null;
-                        if (cropCard != null) {
-                            Method numIdM = findNoArgMethodCached(CROPSNH_GET_NUMERIC_ID_CACHE, cropCard.getClass(), "getNumericId");
-                            int numId = (numIdM != null && numIdM.invoke(cropCard) instanceof Number)
-                                    ? ((Number) numIdM.invoke(cropCard)).intValue()
-                                    : cropCard.hashCode();
-                            int spriteIdx = (cropsNhGetSpriteIndexMethod != null)
-                                    ? ((Number) cropsNhGetSpriteIndexMethod.invoke(cropCard, te)).intValue()
-                                    : growth;
-                            hash = hash * 31 + numId;
-                            hash = hash * 31 + spriteIdx;
+                    int hash = (hasCrop ? 1 : 0) | (isCross ? 2 : 0) | (isSick ? 4 : 0);
+                    if (hasCrop) {
+                        Method getSeedM = findNoArgMethodCached(CROPSNH_GET_SEED_CACHE, te.getClass(), "getSeed");
+                        Object seedData = getSeedM != null ? getSeedM.invoke(te) : null;
+                        if (seedData != null) {
+                            Method getCropM = findNoArgMethodCached(CROPSNH_GET_CROP_CACHE, seedData.getClass(), "getCrop");
+                            Object cropCard = getCropM != null ? getCropM.invoke(seedData) : null;
+                            if (cropCard != null) {
+                                Method numIdM = findNoArgMethodCached(CROPSNH_GET_NUMERIC_ID_CACHE, cropCard.getClass(), "getNumericId");
+                                Object numRes = numIdM != null ? numIdM.invoke(cropCard) : null;
+                                int numId = (numRes instanceof Number) ? ((Number) numRes).intValue() : cropCard.hashCode();
+                                int spriteIdx = (cropsNhGetSpriteIndexMethod != null)
+                                        ? ((Number) cropsNhGetSpriteIndexMethod.invoke(cropCard, te)).intValue()
+                                        : growth;
+                                hash = hash * 31 + numId;
+                                hash = hash * 31 + spriteIdx;
+                            }
                         }
+                        hash = hash * 31 + (growth / 8);
                     }
-                    // Also include growth bucket so visual state stays synchronized even for custom crop cards
-                    hash = hash * 31 + (growth / 8);
-                }
 
-                long posKey = (((long) (te.xCoord & 0x3FFFFFF)) << 38)
-                        | (((long) (te.zCoord & 0x3FFFFFF)) << 12)
-                        | (te.yCoord & 0xFFFL);
-                seenCropKeysScratch.add(posKey);
-                Integer prev = lastCropHashes.put(posKey, hash);
-                int cy = te.yCoord >> 4;
-                if (prev == null) {
-                    // Newly placed crop stick (or TE synced after initial subchunk capture) -> recapture subchunk!
-                    if (loadedSubchunks.contains(packKey(cx, cy, cz))) {
+                    long posKey = (((long) (te.xCoord & 0x3FFFFFF)) << 38)
+                            | (((long) (te.zCoord & 0x3FFFFFF)) << 12)
+                            | (te.yCoord & 0xFFFL);
+                    seenCropKeysScratch.add(posKey);
+                    Integer prev = lastCropHashes.put(posKey, hash);
+                    int cy = te.yCoord >> 4;
+                    if (prev == null) {
+                        if (loadedSubchunks.contains(packKey(cx, cy, cz))) {
+                            markDirtyPriority(dim, cx, cy, cz);
+                        }
+                    } else if (prev != hash) {
                         markDirtyPriority(dim, cx, cy, cz);
                     }
-                } else if (prev != hash) {
-                    markDirtyPriority(dim, cx, cy, cz);
-                }
-            }
+                } catch (Throwable ignored) {}
+            });
 
             // Detect broken/removed crop sticks so their subchunk re-captures cleanly
             Iterator<Map.Entry<Long, Integer>> it = lastCropHashes.entrySet().iterator();
@@ -1371,35 +1417,33 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
      * and marks their subchunk dirty so internal fluids update live!
      */
     private void scanFluidChanges(World world, int pcx, int pcz) {
-        if (world == null || world.loadedTileEntityList == null) return;
+        if (world == null) return;
         int dim = world.provider.dimensionId;
         try {
-            List<?> tiles = new ArrayList<>(world.loadedTileEntityList);
-            for (Object obj : tiles) {
-                if (!(obj instanceof TileEntity) || !(obj instanceof IFluidHandler)) continue;
-                TileEntity te = (TileEntity) obj;
-                if (te.isInvalid()) continue;
-                int cx = te.xCoord >> 4;
-                int cz = te.zCoord >> 4;
-                if (Math.abs(cx - pcx) > chunkRadius || Math.abs(cz - pcz) > chunkRadius) continue;
-
-                FluidTankInfo[] tanks = ((IFluidHandler) te).getTankInfo(ForgeDirection.UNKNOWN);
-                int hash = 0;
-                if (tanks != null) {
-                    for (FluidTankInfo t : tanks) {
-                        if (t != null && t.fluid != null && t.fluid.amount > 0 && t.capacity > 0) {
-                            int bucket = (t.fluid.amount * 20) / t.capacity;
-                            hash = hash * 31 + t.fluid.getFluidID() * 37 + bucket;
+            forEachNearbyTileEntity(world, pcx, pcz, te -> {
+                if (!(te instanceof IFluidHandler)) return;
+                try {
+                    FluidTankInfo[] tanks = ((IFluidHandler) te).getTankInfo(ForgeDirection.UNKNOWN);
+                    int hash = 0;
+                    if (tanks != null) {
+                        for (FluidTankInfo t : tanks) {
+                            if (t != null && t.fluid != null && t.fluid.amount > 0 && t.capacity > 0) {
+                                int bucket = (t.fluid.amount * 20) / t.capacity;
+                                hash = hash * 31 + t.fluid.getFluidID() * 37 + bucket;
+                            }
                         }
                     }
-                }
-                long posKey = (((long) (te.xCoord & 0x3FFFFFF)) << 38)
-                        | (((long) (te.zCoord & 0x3FFFFFF)) << 12)
-                        | (te.yCoord & 0xFFFL);
-                Integer prev = lastFluidHashes.put(posKey, hash);
-                if (prev != null && prev != hash) {
-                    markDirtyPriority(dim, cx, te.yCoord >> 4, cz);
-                }
+                    long posKey = (((long) (te.xCoord & 0x3FFFFFF)) << 38)
+                            | (((long) (te.zCoord & 0x3FFFFFF)) << 12)
+                            | (te.yCoord & 0xFFFL);
+                    Integer prev = lastFluidHashes.put(posKey, hash);
+                    if (prev != null && prev != hash) {
+                        markDirtyPriority(dim, te.xCoord >> 4, te.yCoord >> 4, te.zCoord >> 4);
+                    }
+                } catch (Throwable ignored) {}
+            });
+            if (lastFluidHashes.size() > 2048) {
+                lastFluidHashes.clear();
             }
         } catch (Throwable ignored) {}
     }
@@ -1420,7 +1464,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     }
 
     private void emitTesrFallbackBox(
-            World world, Block block, int wx, int wy, int wz, int baseX, int baseY, int baseZ,
+            World world, Block block, TileEntity te, int wx, int wy, int wz, int baseX, int baseY, int baseZ,
             Map<Byte, MeshBuilder> builders, MeshBuilder defaultMb) {
         try {
             block.setBlockBoundsBasedOnState(world, wx, wy, wz);
@@ -1434,7 +1478,6 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         float z1 = (float) (wz - baseZ + block.getBlockBoundsMaxZ());
         if (x1 <= x0 || y1 <= y0 || z1 <= z0) return;
 
-        TileEntity te = world.getTileEntity(wx, wy, wz);
         String teName = te != null ? te.getClass().getName().toLowerCase(Locale.US) : "";
         String blkName = block.getUnlocalizedName() != null ? block.getUnlocalizedName().toLowerCase(Locale.US) : "";
         MeshBuilder opaqueMb = builders.computeIfAbsent(WireProtocol.LAYER_OPAQUE, k -> new MeshBuilder());
@@ -2698,7 +2741,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                 blockLight = world.getSavedLightValue(net.minecraft.world.EnumSkyBlock.Block, px, cy, pz);
             } catch (Throwable ignored) {}
 
-            int pollution = readGtnhChunkPollution(world, px >> 4, pz >> 4);
+            if (!Float.isFinite(biomeTemp)) biomeTemp = 0.8f;
+            if (!Float.isFinite(biomeHumidity)) biomeHumidity = 0.4f;
+            int pollution = readGtnhChunkPollution(world, px, pz);
 
             return String.format(
                     Locale.US,
@@ -2720,10 +2765,18 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         }
     }
 
-    private static int readGtnhChunkPollution(World world, int chunkX, int chunkZ) {
+    private static int readGtnhChunkPollution(World world, int blockX, int blockZ) {
         try {
             if (!gtPollutionResolved) {
                 gtPollutionResolved = true;
+                // Check if GTNH Pollution is enabled in GregTech config before querying
+                try {
+                    Class<?> polCfg = Class.forName("gregtech.common.config.Pollution");
+                    Field enF = polCfg.getField("pollution");
+                    if (!enF.getBoolean(null)) {
+                        return -1;
+                    }
+                } catch (Throwable ignored) {}
                 String[] candidates = {
                     "gregtech.common.pollution.Pollution",
                     "gregtech.common.GT_Pollution"
@@ -2747,9 +2800,12 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             if (gtPollutionGetMethod != null) {
                 Class<?> paramCls = gtPollutionGetMethod.getParameterTypes()[0];
                 Object posArg = paramCls.getConstructor(int.class, int.class, int.class)
-                        .newInstance(chunkX, 0, chunkZ);
+                        .newInstance(blockX, 0, blockZ);
                 Object res = gtPollutionGetMethod.invoke(null, posArg);
-                if (res instanceof Number) return ((Number) res).intValue();
+                if (res instanceof Number) {
+                    int v = ((Number) res).intValue();
+                    return v >= 0 ? v : -1;
+                }
             }
         } catch (Throwable ignored) {}
         return -1;
@@ -3197,7 +3253,26 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
     private static String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "");
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        return sb.toString();
     }
 
     private static byte[] encodeAlertBeaconsLocal(String json) {
@@ -3237,21 +3312,25 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             coords[i][1] = pt.get(1).getAsInt();
                             coords[i][2] = pt.get(2).getAsInt();
                         }
-                        pendingWidgetPollRequests.offer(coords);
+                        if (pendingWidgetPollRequests.size() < 16) {
+                            pendingWidgetPollRequests.offer(coords);
+                        }
                     } else if (json.has("validateId")) {
                         String vid = json.get("validateId").getAsString();
                         int bx = json.get("x").getAsInt();
                         int by = json.get("y").getAsInt();
                         int bz = json.get("z").getAsInt();
                         String expected = json.has("expectedName") ? json.get("expectedName").getAsString() : "";
-                        pendingValidateRequests.offer(new String[] { vid, String.valueOf(bx), String.valueOf(by), String.valueOf(bz), expected });
+                        if (pendingValidateRequests.size() < 64) {
+                            pendingValidateRequests.offer(new String[] { vid, String.valueOf(bx), String.valueOf(by), String.valueOf(bz), expected });
+                        }
                     } else if (json.has("cancel") && json.get("cancel").getAsBoolean()) {
                         pendingInspectRequests.offer(new double[0]);
                     } else {
                         double fx = json.get("fx").getAsDouble();
                         double fy = json.get("fy").getAsDouble();
                         double fz = json.get("fz").getAsDouble();
-                        if (Double.isFinite(fx) && Double.isFinite(fy) && Double.isFinite(fz)) {
+                        if (Double.isFinite(fx) && Double.isFinite(fy) && Double.isFinite(fz) && pendingInspectRequests.size() < 32) {
                             pendingInspectRequests.offer(new double[] { fx, fy, fz });
                         }
                     }
@@ -3331,9 +3410,12 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         GTNHVisionMod.LOG.info("Inspect request: fx={}, fy={}, fz={}", fx, fy, fz);
 
         // VR face-boundary snap: check exact floor first, then nearest non-air block in a 3x3x3 neighborhood
-        int bx = (int) Math.floor(fx);
-        int by = (int) Math.floor(fy);
-        int bz = (int) Math.floor(fz);
+        int bx = MathHelper.floor_double(fx);
+        int by = MathHelper.floor_double(fy);
+        int bz = MathHelper.floor_double(fz);
+        if (by < 0 || by > 255 || !world.blockExists(bx, Math.max(0, Math.min(255, by)), bz)) {
+            return;
+        }
 
         Block block = safeGetBlock(world, bx, by, bz);
         if (block == null || block.getMaterial() == Material.air) {

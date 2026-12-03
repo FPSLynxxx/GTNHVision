@@ -3,6 +3,8 @@ import SwiftUI
 import RealityKit
 import Metal
 import UIKit
+import Accelerate
+import QuartzCore
 import simd
 
 /// Tightly packed 36-byte vertex layout for `LowLevelMesh` feeding our stock Minecraft 1.7.10
@@ -37,16 +39,20 @@ final class SceneManager: ObservableObject {
     let dioramaContainer = Entity()
     let immersiveContainer = Entity()
 
-    /// Non-published counters read directly by PerfProfiler at 90 Hz so mesh streaming NEVER triggers 60 Hz SwiftUI re-renders!
+    /// Non-published counters & high-frequency transforms so 90 Hz streaming/gestures NEVER churn SwiftUI bodies!
     private(set) var activeEntitiesCount: Int = 0
     private(set) var activeTriangles: Int = 0
-    @Published var dioramaScale: Float = 0.0075
-    @Published var dioramaOffset: SIMD3<Float> = SIMD3<Float>(0, -0.06, 0.08)
-    @Published var yawRadians: Float = 0.0
+    var dioramaScale: Float = 0.0075 { didSet { applyDioramaTransform() } }
+    var dioramaOffset: SIMD3<Float> = SIMD3<Float>(0, -0.06, 0.08) { didSet { applyDioramaTransform() } }
+    var yawRadians: Float = 0.0 { didSet { applyDioramaTransform() } }
     @Published var isTabletopOpen: Bool = false
     @Published var isControlPanelOpen: Bool = false
     @Published var isInspectorWindowOpen: Bool = false
     @Published var isImmersiveOpen: Bool = false
+    /// Single-flight guard preventing overlapping Tabletop <-> FullScaleSpace scene transitions.
+    var isTransitioningSpace: Bool = false
+    /// Marks intentional Immersive -> Tabletop dismissal vs unexpected Digital Crown exit.
+    var isIntentionalImmersiveDismiss: Bool = false
     /// Unbounded Mixed-Reality Tabletop state (runs inside `.mixed` ImmersiveSpace with ZERO volume culling!).
     @Published var isMixedTabletopMode: Bool = true
     /// `true` = real room Passthrough (`.mixed`); `false` = full Minecraft Sky Dome (`.progressive`).
@@ -80,26 +86,33 @@ final class SceneManager: ObservableObject {
     @Published var timeOfDay: TimeOfDay = .day {
         didSet {
             if oldValue != timeOfDay {
-                liveEnvSync = false
-                switch timeOfDay {
-                case .day: manualTimeTicks = 6000
-                case .sunset: manualTimeTicks = 12600
-                case .night: manualTimeTicks = 18000
-                }
-                applyTimeOfDayLighting()
+                selectTimePreset(timeOfDay)
             }
         }
     }
+
+    func selectTimePreset(_ preset: TimeOfDay) {
+        if timeOfDay != preset { timeOfDay = preset }
+        liveEnvSync = false
+        switch preset {
+        case .day: manualTimeTicks = 6000
+        case .sunset: manualTimeTicks = 12600
+        case .night: manualTimeTicks = 18000
+        }
+        applyTimeOfDayLighting()
+    }
     // MARK: - Real-Time Day/Night Cycle, Weather & GTNH Environment Telemetry
-    @Published var liveEnvSync: Bool = true
+    @Published var liveEnvSync: Bool = true { didSet { if oldValue != liveEnvSync { applyTimeOfDayLighting() } } }
     @Published var worldTimeTicks: Float = 6000
-    @Published var manualTimeTicks: Float = 6000
+    /// Non-published 90 Hz interpolated clock avoiding 1 Hz SwiftUI body invalidations during live sync.
+    private var interpolatedWorldTimeTicks: Float = 6000
+    @Published var manualTimeTicks: Float = 6000 { didSet { if !liveEnvSync { applyTimeOfDayLighting() } } }
     @Published var dayCount: Int = 1
     @Published var moonPhase: Int = 0
     @Published var rainStrength: Float = 0.0
     @Published var thunderStrength: Float = 0.0
     @Published var weatherFxEnabled: Bool = true
-    @Published var manualWeatherOverride: WeatherKind? = nil
+    @Published var manualWeatherOverride: WeatherKind? = nil { didSet { if oldValue != manualWeatherOverride { applyTimeOfDayLighting() } } }
     @Published var biomeName: String = "Plains"
     @Published var biomeTemp: Float = 0.8
     @Published var biomeHumidity: Float = 0.4
@@ -109,9 +122,10 @@ final class SceneManager: ObservableObject {
     @Published var chunkPollution: Int = -1
     @Published var playerAltitudeY: Int = 64
     private var envSyncTickAccumulator: Float = 0
+    private var lastAppliedDayTintKey: String = ""
 
     var effectiveTimeTicks: Float {
-        let raw = liveEnvSync ? worldTimeTicks : manualTimeTicks
+        let raw = liveEnvSync ? interpolatedWorldTimeTicks : manualTimeTicks
         let w = raw.truncatingRemainder(dividingBy: 24000.0)
         return w < 0 ? w + 24000.0 : w
     }
@@ -169,7 +183,7 @@ final class SceneManager: ObservableObject {
 
     var pollutionDisplay: (valueText: String, tierLabel: String, color: Color) {
         guard chunkPollution >= 0 else {
-            return ("N/A", "Not reported", Color.secondary)
+            return ("Disabled", "Off in server config", Color.secondary)
         }
         let formatted: String = chunkPollution >= 1_000_000
             ? String(format: "%.2fM gibbl", Double(chunkPollution) / 1_000_000.0)
@@ -223,28 +237,38 @@ final class SceneManager: ObservableObject {
     }
 
     func applyEnvironmentTelemetry(_ tick: TelemetryTick) {
+        var lightingBucketChanged = false
         if let wt = tick.worldTime {
             let f = Float(((wt % 24000) + 24000) % 24000)
-            if abs(worldTimeTicks - f) >= 15 { worldTimeTicks = f }
+            interpolatedWorldTimeTicks = f
+            envSyncTickAccumulator = 0
+            if abs(worldTimeTicks - f) >= 40 {
+                worldTimeTicks = f
+                lightingBucketChanged = true
+            }
         }
         if let dc = tick.dayCount, dc != dayCount { dayCount = dc }
         if let mp = tick.moonPhase, mp != moonPhase { moonPhase = mp }
-        if let rs = tick.rainStrength, abs(rainStrength - rs) >= 0.05 { rainStrength = rs }
-        if let ts = tick.thunderStrength, abs(thunderStrength - ts) >= 0.05 { thunderStrength = ts }
+        if let rs = tick.rainStrength, abs(rainStrength - rs) >= 0.05 { rainStrength = rs; lightingBucketChanged = true }
+        if let ts = tick.thunderStrength, abs(thunderStrength - ts) >= 0.05 { thunderStrength = ts; lightingBucketChanged = true }
         if let b = tick.biome, !b.isEmpty, b != biomeName { biomeName = b }
         if let bt = tick.biomeTemp, abs(biomeTemp - bt) >= 0.05 { biomeTemp = bt }
         if let bh = tick.biomeHumidity, abs(biomeHumidity - bh) >= 0.05 { biomeHumidity = bh }
-        if let cs = tick.canSnow, cs != canSnow { canSnow = cs }
+        if let cs = tick.canSnow, cs != canSnow { canSnow = cs; lightingBucketChanged = true }
         if let sl = tick.skyLight, sl != skyLight { skyLight = sl }
         if let bl = tick.blockLight, bl != blockLight { blockLight = bl }
         if let pol = tick.pollution, pol != chunkPollution { chunkPollution = pol }
         if tick.originY != playerAltitudeY { playerAltitudeY = tick.originY }
+        if lightingBucketChanged {
+            applyTimeOfDayLighting()
+        }
     }
     var pendingMeshCount: Int { pendingByKey.count }
 
     @Published var xrayFilter: XRayFilter = .off {
         didSet {
             if oldValue != xrayFilter {
+                updateCachedPipelineTag()
                 applyXRayMaterials()
             }
         }
@@ -289,12 +313,22 @@ final class SceneManager: ObservableObject {
     private var mirrorAtlasTexture: MTLTexture?
     private var atlasTexture: TextureResource?
     private var atlasContext: CGContext?
+    private var patchScratchContext: CGContext?
+    private var patchScratchWidth: Int = 0
+    private var patchScratchHeight: Int = 0
+    private var isAtlasBlitInFlight: Bool = false
+    private var queuedAtlasPatches: [(Int, Int, Int, Int, CGImage)] = []
     private var atlasWidthPx: Int = 0
     private var atlasHeightPx: Int = 0
     private var seenAtlasPatchSlots: Set<Int> = []
     private var lastAtlasFlushTime: TimeInterval = 0
     private var hasPendingNewTileFlush: Bool = false
     private var worldAnimTime: Float = 0.0
+    private var worldGeneration: UInt64 = 0
+    private var unloadedWhileAwaiting: Set<SubchunkKey> = []
+    private var chunkLocalBounds: [SubchunkKey: BoundingBox] = [:]
+    private(set) var cachedWorldChunkBounds: BoundingBox? = nil
+    private var isOpaqueGhostActive: Bool = false
     private var playerBeaconEntity: ModelEntity?
     private var selectionHighlightEntity: ModelEntity?
     private var lastPlayerWorldPos: SIMD3<Float> = .zero
@@ -321,10 +355,31 @@ final class SceneManager: ObservableObject {
     private var stockCutoutShader: ShaderGraphMaterial?
     private var stockTranslucentShader: ShaderGraphMaterial?
     private var stockEmissiveShader: ShaderGraphMaterial?
+    private var stockGhostShader: ShaderGraphMaterial?
     private(set) var isStockShaderReady: Bool = false
-    private(set) var renderPipelineTag: String = "pbr-matte"
+    private(set) var renderPipelineTag: String = "pbr-matte" {
+        didSet { updateCachedPipelineTag() }
+    }
+    private(set) var cachedXrayPipelineTag: String = "Off|pbr-matte"
     private var isDrainingMeshes: Bool = false
     private var lowLevelMeshKeys: Set<SubchunkKey> = []
+
+    deinit {
+        drainTimer?.invalidate()
+    }
+
+    private func updateCachedPipelineTag() {
+        cachedXrayPipelineTag = "\(xrayFilter.rawValue)|\(renderPipelineTag)"
+    }
+
+    func applyDioramaTransform() {
+        let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
+        dioramaContainer.transform = Transform(
+            scale: SIMD3<Float>(repeating: dioramaScale),
+            rotation: rotY,
+            translation: dioramaOffset
+        )
+    }
 
     /// Precomputed 256-entry sRGB -> linear LUT so per-vertex Minecraft AO/tints display at 1:1 stock brightness.
     private static let srgbToLinearByte: [UInt8] = (0..<256).map { i in
@@ -374,7 +429,8 @@ final class SceneManager: ObservableObject {
         selectionHighlightEntity = sel
 
         configureBaseMaterials()
-        applyTimeOfDayLighting()
+        applyDioramaTransform()
+        applyTimeOfDayLighting(forceRebind: true)
         Task { @MainActor [weak self] in
             await self?.loadStockMinecraftShaders()
         }
@@ -396,17 +452,20 @@ final class SceneManager: ObservableObject {
             var cut = try await ShaderGraphMaterial(named: "/Root/StockCutout", from: "StockMinecraftMaterials.usda", in: .main)
             var trn = try await ShaderGraphMaterial(named: "/Root/StockTranslucent", from: "StockMinecraftMaterials.usda", in: .main)
             var emi = try await ShaderGraphMaterial(named: "/Root/StockEmissive", from: "StockMinecraftMaterials.usda", in: .main)
+            var gho = try? await ShaderGraphMaterial(named: "/Root/StockGhost", from: "StockMinecraftMaterials.usda", in: .main)
             opq.faceCulling = .back
             cut.faceCulling = .none
             trn.faceCulling = .back
             emi.faceCulling = .none
+            gho?.faceCulling = .back
             stockOpaqueShader = opq
             stockCutoutShader = cut
             stockTranslucentShader = trn
             stockEmissiveShader = emi
+            stockGhostShader = gho
             isStockShaderReady = true
             renderPipelineTag = "stock-mtlx"
-            applyTimeOfDayLighting()
+            applyTimeOfDayLighting(forceRebind: true)
         } catch {
             isStockShaderReady = false
             renderPipelineTag = "pbr-fallback"
@@ -517,12 +576,13 @@ final class SceneManager: ObservableObject {
     func stepWorldAnimations(dt: Float) {
         worldAnimTime += dt
         if liveEnvSync {
-            // Advance local visual clock smoothly between 1 Hz server ticks (20 MC ticks/sec) without churning SwiftUI
+            // Advance local non-published visual clock smoothly (20 MC ticks/sec) with ZERO SwiftUI body churn!
             envSyncTickAccumulator += dt * 20.0
-            if envSyncTickAccumulator >= 20.0 {
+            if envSyncTickAccumulator >= 10.0 {
                 let whole = floor(envSyncTickAccumulator)
                 envSyncTickAccumulator -= whole
-                worldTimeTicks = (worldTimeTicks + whole).truncatingRemainder(dividingBy: 24000.0)
+                interpolatedWorldTimeTicks = (interpolatedWorldTimeTicks + whole).truncatingRemainder(dividingBy: 24000.0)
+                applyTimeOfDayLighting()
             }
         }
         if showAlertBeacons && !alertBeaconEntities.isEmpty {
@@ -642,8 +702,12 @@ final class SceneManager: ObservableObject {
         var removed = false
         for layer in RenderLayer.allCases {
             let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
+            unloadedWhileAwaiting.insert(key)
             collisionTasks.removeValue(forKey: key)?.cancel()
+            lastCollisionBuildTime.removeValue(forKey: key)
             pendingByKey.removeValue(forKey: key)
+            lowLevelMeshKeys.remove(key)
+            chunkLocalBounds.removeValue(forKey: key)
             if let existing = entities.removeValue(forKey: key) {
                 existing.removeFromParent()
                 entityColorBuckets.removeValue(forKey: key)
@@ -654,6 +718,7 @@ final class SceneManager: ObservableObject {
             }
         }
         if removed {
+            recomputeCachedWorldBounds()
             activeEntitiesCount = entities.count
             activeTriangles = runningTriangleTotal
         }
@@ -677,9 +742,10 @@ final class SceneManager: ObservableObject {
     }
 
     /// Cleanly handles multi-dimension switching (Overworld <-> Nether / End / Moon / Personal Dim):
-    /// evicts all old-dimension meshes, resets selection/alerts, and re-locks `worldOrigin` to the new dimension!
+    /// evicts all old-dimension meshes, resets selection/alerts/player beacon, and re-locks `worldOrigin` to the new dimension!
     func handleDimensionUpdate(dim: Int32, name: String, origin: SIMD3<Float>) {
         if hasSeenDimension && currentDimension != dim {
+            playerBeaconEntity?.isEnabled = false
             clearWorld()
             updateAlertBeacons([])
             setInspectedBlock(nil)
@@ -687,6 +753,7 @@ final class SceneManager: ObservableObject {
             currentDimension = dim
             dimensionName = name
             setWorldOrigin(origin, force: true)
+            applyTimeOfDayLighting(forceRebind: true)
             return
         }
         hasSeenDimension = true
@@ -705,6 +772,7 @@ final class SceneManager: ObservableObject {
             for (key, entity) in entities {
                 entity.position = subchunkPosition(for: key)
             }
+            recomputeCachedWorldBounds()
             for alert in alertBeacons {
                 if let entity = alertBeaconEntities[alert.id] {
                     entity.position = SIMD3<Float>(
@@ -735,16 +803,24 @@ final class SceneManager: ObservableObject {
         installAtlas(cgImage: cgImage)
     }
 
+    private static func unpremultiplyRGBA(_ ptr: UnsafeMutableRawPointer, width: Int, height: Int, bytesPerRow: Int) {
+        var buf = vImage_Buffer(
+            data: ptr,
+            height: vImagePixelCount(height),
+            width: vImagePixelCount(width),
+            rowBytes: bytesPerRow
+        )
+        vImageUnpremultiplyData_RGBA8888(&buf, &buf, vImage_Flags(kvImageNoFlags))
+    }
+
     func installAtlas(cgImage: CGImage) {
         let w = cgImage.width
         let h = cgImage.height
         guard w > 0, h > 0 else { return }
 
-        // Keep a crisp CPU CGContext mirror so 0x0C incremental tile & animation patches update
-        // TextureResource in-place via replace(withImage:) with ZERO UV-flip or translucency bugs!
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-        if let ctx = CGContext(
+        let tempCtx = CGContext(
             data: nil,
             width: w,
             height: h,
@@ -752,26 +828,28 @@ final class SceneManager: ObservableObject {
             bytesPerRow: w * 4,
             space: colorSpace,
             bitmapInfo: bitmapInfo.rawValue
-        ) {
+        )
+        if let ctx = tempCtx {
             ctx.interpolationQuality = .none
             ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
-            atlasContext = ctx
-        } else {
-            atlasContext = nil
         }
 
         // Build a visionOS 2.0 `LowLevelTexture` backed by a persistent GPU `mirrorAtlasTexture` so every
-        // `0x0C ATLAS_TILE_PATCH` (both brand-new chunks AND 6.7 Hz animated water/lava/GT machines/AE2!)
-        // uploads ONLY its 5 KB sub-rect via async MTLBlitCommandEncoder (~0.02 ms CPU, locked 90 fps!).
+        // `0x0C ATLAS_TILE_PATCH` uploads ONLY its 5 KB sub-rect via synchronized MTLBlitCommandEncoder (~0.02 ms CPU).
         lowLevelAtlasTexture = nil
         mirrorAtlasTexture = nil
+        isAtlasBlitInFlight = false
+        queuedAtlasPatches.removeAll()
         var createdTexture: TextureResource? = nil
 
-        if let dev = metalDevice, let ctx = atlasContext, let ctxData = ctx.data {
+        if let dev = metalDevice, let ctx = tempCtx, let ctxData = ctx.data {
             if metalCommandQueue == nil {
                 metalCommandQueue = dev.makeCommandQueue()
             }
+            // Convert CGContext premultiplied RGBA -> straight alpha before uploading to .rgba8Unorm_srgb
+            Self.unpremultiplyRGBA(ctxData, width: w, height: h, bytesPerRow: w * 4)
+
             let mirrorDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba8Unorm_srgb,
                 width: w,
@@ -814,16 +892,38 @@ final class SceneManager: ObservableObject {
                     destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
                 )
                 blit.endEncoding()
+                isAtlasBlitInFlight = true
+                cmdBuf.addCompletedHandler { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.onAtlasBlitCompleted()
+                    }
+                }
                 cmdBuf.commit()
                 if let tex = try? TextureResource(from: llt) {
                     lowLevelAtlasTexture = llt
                     mirrorAtlasTexture = mirrorTex
                     createdTexture = tex
+                    // Drop the huge full-atlas CPU CGContext once LowLevelTexture succeeds (saves up to 256 MB RAM!)
+                    atlasContext = nil
+                } else {
+                    isAtlasBlitInFlight = false
                 }
             }
         }
 
         if createdTexture == nil {
+            // Re-render premultiplied CGContext for fallback TextureResource(image:) path
+            if let fbCtx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: colorSpace, bitmapInfo: bitmapInfo.rawValue
+            ) {
+                fbCtx.interpolationQuality = .none
+                fbCtx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                fbCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+                atlasContext = fbCtx
+            } else {
+                atlasContext = nil
+            }
             let opts = TextureResource.CreateOptions(semantic: .color, mipmapsMode: .none)
             let sourceImg = atlasContext?.makeImage() ?? cgImage
             createdTexture = try? TextureResource(image: sourceImg, options: opts)
@@ -834,45 +934,71 @@ final class SceneManager: ObservableObject {
         atlasHeightPx = h
         atlasTexture = texture
         seenAtlasPatchSlots.removeAll()
-        lastAtlasFlushTime = CFAbsoluteTimeGetCurrent()
+        lastAtlasFlushTime = CACurrentMediaTime()
         hasPendingNewTileFlush = false
-        applyTimeOfDayLighting()
+        applyTimeOfDayLighting(forceRebind: true)
+    }
+
+    private func onAtlasBlitCompleted() {
+        isAtlasBlitInFlight = false
+        if !queuedAtlasPatches.isEmpty {
+            let batch = queuedAtlasPatches
+            queuedAtlasPatches.removeAll(keepingCapacity: true)
+            applyAtlasTilePatches(batch)
+        }
     }
 
     /// Blits incremental active-atlas tile patches (`0x0C ATLAS_TILE_PATCH`) onto the live atlas.
-    /// FAST PATH (`LowLevelTexture` + `mirrorAtlasTexture`): updates BOTH brand-new tiles AND live
-    /// 6.7 Hz animated water/lava/active GTNH machine/AE2 textures in ~0.02 ms CPU (zero 90 fps stalls!).
+    /// FAST PATH (`LowLevelTexture` + `mirrorAtlasTexture`): synchronized non-racing GPU blit with
+    /// un-premultiplied sRGB uploads & tiny reusable tile scratch buffer (zero full-atlas CPU copy!).
     func applyAtlasTilePatches(_ patches: [(Int, Int, Int, Int, CGImage)]) {
-        guard !patches.isEmpty,
-              let ctx = atlasContext,
-              let tex = atlasTexture else {
+        guard !patches.isEmpty, let tex = atlasTexture else {
             return
         }
 
-        // FAST PATH: Metal LowLevelTexture sub-rect blit (animates blocks & TEs live at locked 90 fps!)
+        // FAST PATH: Metal LowLevelTexture sub-rect blit (synchronized via isAtlasBlitInFlight to prevent CPU/GPU race!)
         if let llt = lowLevelAtlasTexture,
            let mirror = mirrorAtlasTexture,
-           let queue = metalCommandQueue,
-           let ctxData = ctx.data {
+           let queue = metalCommandQueue {
+            if isAtlasBlitInFlight {
+                // Coalesce patches while previous GPU blit is reading mirrorAtlasTexture (cap queue to prevent unbounded growth)
+                if queuedAtlasPatches.count < 512 {
+                    queuedAtlasPatches.append(contentsOf: patches)
+                }
+                return
+            }
             var updatedAny = false
-            let strideBytes = atlasWidthPx * 4
             for (dx, dy, w, h, cg) in patches {
                 guard dx >= 0, dy >= 0, w > 0, h > 0,
                       dx + w <= atlasWidthPx, dy + h <= atlasHeightPx else {
                     continue
                 }
-                let cgY = atlasHeightPx - dy - h
-                let rect = CGRect(x: dx, y: cgY, width: w, height: h)
-                ctx.clear(rect)
-                ctx.draw(cg, in: rect)
+                if patchScratchContext == nil || patchScratchWidth < w || patchScratchHeight < h {
+                    let nw = max(w, patchScratchWidth, 64)
+                    let nh = max(h, patchScratchHeight, 64)
+                    let cs = CGColorSpaceCreateDeviceRGB()
+                    let bi = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+                    patchScratchContext = CGContext(
+                        data: nil, width: nw, height: nh, bitsPerComponent: 8, bytesPerRow: nw * 4,
+                        space: cs, bitmapInfo: bi.rawValue
+                    )
+                    patchScratchWidth = nw
+                    patchScratchHeight = nh
+                }
+                guard let sCtx = patchScratchContext, let sData = sCtx.data else { continue }
+                let rowBytes = patchScratchWidth * 4
+                sCtx.interpolationQuality = .none
+                // Draw into top-left region of scratch buffer (CG origin is bottom-left, so y = patchScratchHeight - h)
+                let rect = CGRect(x: 0, y: patchScratchHeight - h, width: w, height: h)
+                sCtx.clear(rect)
+                sCtx.draw(cg, in: rect)
+                Self.unpremultiplyRGBA(sData, width: w, height: h, bytesPerRow: rowBytes)
 
-                // Upload ONLY this tiny (e.g. 36x36 = 5 KB) tile into the persistent shared mirror texture!
-                let tilePtr = ctxData.advanced(by: dy * strideBytes + dx * 4)
                 mirror.replace(
                     region: MTLRegionMake2D(dx, dy, w, h),
                     mipmapLevel: 0,
-                    withBytes: tilePtr,
-                    bytesPerRow: strideBytes
+                    withBytes: sData,
+                    bytesPerRow: rowBytes
                 )
                 updatedAny = true
             }
@@ -892,12 +1018,19 @@ final class SceneManager: ObservableObject {
                     destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
                 )
                 blit.endEncoding()
+                isAtlasBlitInFlight = true
+                cmdBuf.addCompletedHandler { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.onAtlasBlitCompleted()
+                    }
+                }
                 cmdBuf.commit()
             }
             return
         }
 
         // FALLBACK PATH (if LowLevelTexture is unavailable): only flush new unseen slots to avoid 100ms stalls
+        guard let ctx = atlasContext else { return }
         var hasBrandNewSlot = false
         for (dx, dy, w, h, cg) in patches {
             guard dx >= 0, dy >= 0, w > 0, h > 0,
@@ -916,7 +1049,7 @@ final class SceneManager: ObservableObject {
         }
         guard hasBrandNewSlot else { return }
 
-        let now = CFAbsoluteTimeGetCurrent()
+        let now = CACurrentMediaTime()
         if (now - lastAtlasFlushTime) >= 0.12 {
             flushAtlasContextToGPU(ctx: ctx, tex: tex)
             lastAtlasFlushTime = now
@@ -934,6 +1067,10 @@ final class SceneManager: ObservableObject {
 
     func enqueueSubchunk(_ packet: NearSubchunkPacket) {
         let key = packet.key
+        if hasSeenDimension && key.dim != currentDimension {
+            return
+        }
+        unloadedWhileAwaiting.remove(key)
         if pendingByKey[key] == nil {
             pendingOrder.append(key)
         }
@@ -942,6 +1079,8 @@ final class SceneManager: ObservableObject {
     }
 
     func clearWorld() {
+        worldGeneration &+= 1
+        unloadedWhileAwaiting.removeAll()
         for (_, task) in collisionTasks { task.cancel() }
         collisionTasks.removeAll()
         lastCollisionBuildTime.removeAll()
@@ -953,42 +1092,78 @@ final class SceneManager: ObservableObject {
         entities.removeAll()
         entityColorBuckets.removeAll()
         lowLevelMeshKeys.removeAll()
+        chunkLocalBounds.removeAll()
+        cachedWorldChunkBounds = nil
         triangleCounts.removeAll()
         runningTriangleTotal = 0
         activeEntitiesCount = 0
         activeTriangles = 0
     }
 
-    private func applyTimeOfDayLighting() {
+    private func recomputeCachedWorldBounds() {
+        var acc: BoundingBox? = nil
+        for (key, localBox) in chunkLocalBounds where Int(key.cy) <= maxSubchunkY {
+            let off = subchunkPosition(for: key)
+            let b = BoundingBox(min: localBox.min + off, max: localBox.max + off)
+            if let cur = acc {
+                acc = BoundingBox(min: simd_min(cur.min, b.min), max: simd_max(cur.max, b.max))
+            } else {
+                acc = b
+            }
+        }
+        cachedWorldChunkBounds = acc
+    }
+
+    private func isOpaqueLayer(_ layer: RenderLayer) -> Bool {
+        switch layer {
+        case .opaque, .opaqueShaded, .opaqueTorchlit, .opaqueDark: return true
+        default: return false
+        }
+    }
+
+    private func applyTimeOfDayLighting(forceRebind: Bool = false) {
+        let ticks = effectiveTimeTicks
+        let bucket = Int(round(ticks / 750.0)) % 32
+        let weather = effectiveWeather
+        let tintKey = "\(currentDimension)_\(bucket)_\(weather.rawValue)_\(atlasWidthPx)x\(atlasHeightPx)_\(isStockShaderReady)"
+        if !forceRebind && tintKey == lastAppliedDayTintKey {
+            return
+        }
+        lastAppliedDayTintKey = tintKey
+
         let texParam: MaterialParameters.Texture? = atlasTexture.map { .init($0) }
 
+        // Continuous solar-cycle & weather tinting so unlit StockMinecraftMaterials reflect real Day/Sunset/Night/Storm!
         let (dayTint, shadeTint, torchTint, torchEmissive, darkTint): (UIColor, UIColor, UIColor, Float, UIColor) = {
-            switch timeOfDay {
-            case .day:
+            if currentDimension == -1 {
                 return (
-                    UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
-                    UIColor(red: 0.68, green: 0.70, blue: 0.76, alpha: 1.0),
-                    UIColor(red: 1.0, green: 0.90, blue: 0.74, alpha: 1.0),
-                    0.22,
-                    UIColor(red: 0.34, green: 0.36, blue: 0.42, alpha: 1.0)
-                )
-            case .sunset:
-                return (
-                    UIColor(red: 1.0, green: 0.84, blue: 0.68, alpha: 1.0),
-                    UIColor(red: 0.58, green: 0.50, blue: 0.58, alpha: 1.0),
-                    UIColor(red: 1.0, green: 0.86, blue: 0.64, alpha: 1.0),
-                    0.34,
-                    UIColor(red: 0.26, green: 0.24, blue: 0.34, alpha: 1.0)
-                )
-            case .night:
-                return (
-                    UIColor(red: 0.36, green: 0.42, blue: 0.60, alpha: 1.0),
-                    UIColor(red: 0.22, green: 0.26, blue: 0.40, alpha: 1.0),
-                    UIColor(red: 1.0, green: 0.84, blue: 0.58, alpha: 1.0),
-                    0.48,
-                    UIColor(red: 0.14, green: 0.16, blue: 0.24, alpha: 1.0)
+                    UIColor(red: 0.96, green: 0.86, blue: 0.82, alpha: 1.0),
+                    UIColor(red: 0.64, green: 0.54, blue: 0.52, alpha: 1.0),
+                    UIColor(red: 1.0, green: 0.86, blue: 0.68, alpha: 1.0),
+                    0.30,
+                    UIColor(red: 0.34, green: 0.26, blue: 0.26, alpha: 1.0)
                 )
             }
+            let bucketTicks = Float(bucket) * 750.0
+            let angle = (bucketTicks / 24000.0) * Float.pi * 2.0
+            let sunElev = sin(angle)
+            let dayF = CGFloat(min(max((sunElev + 0.12) / 0.42, 0.0), 1.0))
+            let duskF = CGFloat(max(0.0, 1.0 - abs(sunElev) / 0.32))
+            let overcast: CGFloat = weather == .storm ? 0.24 : (weather == .rain || weather == .snow ? 0.14 : 0.0)
+
+            let r = min(1.0, max(0.32, (0.44 + dayF * 0.56 + duskF * 0.14) * (1.0 - overcast)))
+            let g = min(1.0, max(0.36, (0.48 + dayF * 0.52 - duskF * 0.08) * (1.0 - overcast * 0.92)))
+            let b = min(1.0, max(0.42, (0.66 + dayF * 0.34 - duskF * 0.24) * (1.0 - overcast * 0.78)))
+            let shade = CGFloat(0.68)
+            let dark = CGFloat(0.34)
+            let torchEm: Float = Float(0.46 - dayF * 0.24)
+            return (
+                UIColor(red: r, green: g, blue: b, alpha: 1.0),
+                UIColor(red: r * shade, green: g * shade, blue: min(1.0, b * shade * 1.06), alpha: 1.0),
+                UIColor(red: 1.0, green: 0.88, blue: 0.68, alpha: 1.0),
+                torchEm,
+                UIColor(red: r * dark, green: g * dark, blue: min(1.0, b * dark * 1.12), alpha: 1.0)
+            )
         }()
 
         opaqueMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: dayTint, texture: texParam)
@@ -1008,44 +1183,73 @@ final class SceneManager: ObservableObject {
             texture: texParam
         )
         translucentMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: dayTint, texture: texParam)
-        xrayDimmedMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: .white, texture: texParam)
+        xrayDimmedMaterial.baseColor = PhysicallyBasedMaterial.BaseColor(tint: dayTint, texture: texParam)
 
         if let texParam {
             infraHighlightMaterial.color = .init(tint: .white, texture: texParam)
         }
 
-        // Update Stock Minecraft MaterialX shader parameters (atlas texture + TimeOfDay tint)
+        // Update Stock Minecraft MaterialX shader parameters (atlas texture, dynamic atlasSize & TimeOfDay tint)
+        let atlasSizeVec = SIMD2<Float>(Float(max(1, atlasWidthPx > 0 ? atlasWidthPx : 2048)),
+                                        Float(max(1, atlasHeightPx > 0 ? atlasHeightPx : 2048)))
         if isStockShaderReady {
             if var opq = stockOpaqueShader {
                 if let tex = atlasTexture { try? opq.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? opq.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? opq.setParameter(name: "dayTint", value: .color(dayTint))
                 stockOpaqueShader = opq
             }
             if var cut = stockCutoutShader {
                 if let tex = atlasTexture { try? cut.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? cut.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? cut.setParameter(name: "dayTint", value: .color(dayTint))
                 stockCutoutShader = cut
             }
             if var trn = stockTranslucentShader {
                 if let tex = atlasTexture { try? trn.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? trn.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? trn.setParameter(name: "dayTint", value: .color(dayTint))
                 stockTranslucentShader = trn
             }
             if var emi = stockEmissiveShader {
                 if let tex = atlasTexture { try? emi.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? emi.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 stockEmissiveShader = emi
+            }
+            if var gho = stockGhostShader {
+                if let tex = atlasTexture { try? gho.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? gho.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
+                try? gho.setParameter(name: "dayTint", value: .color(dayTint))
+                stockGhostShader = gho
             }
         }
 
         tintedMaterialCache.removeAll()
+        rebindMaterialsOnLoadedEntities()
         applyXRayMaterials()
+    }
+
+    /// Reassigns updated value-type `ShaderGraphMaterial` / `PhysicallyBasedMaterial` structs onto all loaded chunk entities
+    /// whenever the atlas installs or the quantized solar/weather `dayTint` bucket changes.
+    private func rebindMaterialsOnLoadedEntities() {
+        guard !entities.isEmpty else { return }
+        for (key, entity) in entities {
+            if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
+                let ghost: RealityKit.Material = stockGhostShader ?? xrayDimmedMaterial
+                entity.model?.materials = [ghost]
+            } else if lowLevelMeshKeys.contains(key), let sm = stockMaterial(for: key.layer) {
+                entity.model?.materials = [sm]
+            } else if let buckets = entityColorBuckets[key], !buckets.isEmpty {
+                entity.model?.materials = buckets.map { material(for: key.layer, rgb: $0) }
+            }
+        }
     }
 
     private func triggerFlushPendingMeshes(limit: Int) {
         if hasPendingNewTileFlush, let ctx = atlasContext, let tex = atlasTexture,
-           (CFAbsoluteTimeGetCurrent() - lastAtlasFlushTime) >= 0.40 {
+           (CACurrentMediaTime() - lastAtlasFlushTime) >= 0.40 {
             flushAtlasContextToGPU(ctx: ctx, tex: tex)
-            lastAtlasFlushTime = CFAbsoluteTimeGetCurrent()
+            lastAtlasFlushTime = CACurrentMediaTime()
             hasPendingNewTileFlush = false
         }
         guard !isDrainingMeshes, !pendingOrder.isEmpty else { return }
@@ -1071,6 +1275,8 @@ final class SceneManager: ObservableObject {
 
     private func applySubchunkPacket(_ packet: NearSubchunkPacket) async {
         let key = packet.key
+        let gen = worldGeneration
+        if hasSeenDimension && key.dim != currentDimension { return }
         collisionTasks.removeValue(forKey: key)?.cancel()
 
         if packet.indices.isEmpty {
@@ -1078,6 +1284,11 @@ final class SceneManager: ObservableObject {
                 existing.removeFromParent()
             }
             entityColorBuckets.removeValue(forKey: key)
+            lowLevelMeshKeys.remove(key)
+            lastCollisionBuildTime.removeValue(forKey: key)
+            if chunkLocalBounds.removeValue(forKey: key) != nil {
+                recomputeCachedWorldBounds()
+            }
             if let oldTris = triangleCounts.removeValue(forKey: key) {
                 runningTriangleTotal = max(0, runningTriangleTotal - oldTris)
             }
@@ -1087,13 +1298,25 @@ final class SceneManager: ObservableObject {
         var generatedMesh: MeshResource? = nil
         var mats: [RealityKit.Material] = []
         var usedStockPath = false
+        var localBounds: BoundingBox? = nil
 
         // FAST PATH: Single-draw-call LowLevelMesh + Stock Minecraft MaterialX shader
         // (hardware GL_NEAREST texel-center snap + lossless 4-corner per-vertex smooth AO!)
         if isStockShaderReady, let stockMat = stockMaterial(for: key.layer) {
-            if let llmMesh = await buildLowLevelStockMesh(packet) {
-                generatedMesh = llmMesh
-                mats = [stockMat]
+            if let built = await buildLowLevelStockMesh(packet) {
+                // Re-verify generation, dimension & unload status after async await!
+                guard gen == worldGeneration,
+                      (!hasSeenDimension || key.dim == currentDimension),
+                      !unloadedWhileAwaiting.contains(key) else {
+                    return
+                }
+                generatedMesh = built.mesh
+                localBounds = built.bounds
+                if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
+                    mats = [stockGhostShader ?? xrayDimmedMaterial]
+                } else {
+                    mats = [stockMat]
+                }
                 entityColorBuckets[key] = [0xFFFFFF]
                 lowLevelMeshKeys.insert(key)
                 usedStockPath = true
@@ -1180,10 +1403,23 @@ final class SceneManager: ObservableObject {
             }
             generatedMesh = m
             entityColorBuckets[key] = bucketOrder
+            if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
+                mats = [stockGhostShader ?? xrayDimmedMaterial]
+            }
+            if !packet.positions.isEmpty {
+                var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+                var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+                for p in packet.positions {
+                    minP = simd_min(minP, p)
+                    maxP = simd_max(maxP, p)
+                }
+                localBounds = BoundingBox(min: minP, max: maxP)
+            }
         }
 
         guard let mesh = generatedMesh else { return }
 
+        let subPos = subchunkPosition(for: key)
         let targetEntity: ModelEntity
         if let existing = entities[key] {
             existing.model?.mesh = mesh
@@ -1191,15 +1427,26 @@ final class SceneManager: ObservableObject {
             targetEntity = existing
         } else {
             let entity = ModelEntity(mesh: mesh, materials: mats)
-            entity.position = subchunkPosition(for: key)
+            entity.position = subPos
             entity.isEnabled = Int(key.cy) <= maxSubchunkY
             entity.components.set(InputTargetComponent())
             layerParent(for: key.layer).addChild(entity)
             entities[key] = entity
             targetEntity = entity
         }
-        // Build a fast 1-part static-mesh collision BVH at `.utility` priority across ALL layers!
-        let nowCol = CFAbsoluteTimeGetCurrent()
+        if let lb = localBounds {
+            chunkLocalBounds[key] = lb
+            if Int(key.cy) <= maxSubchunkY {
+                let wb = BoundingBox(min: lb.min + subPos, max: lb.max + subPos)
+                if let cur = cachedWorldChunkBounds {
+                    cachedWorldChunkBounds = BoundingBox(min: simd_min(cur.min, wb.min), max: simd_max(cur.max, wb.max))
+                } else {
+                    cachedWorldChunkBounds = wb
+                }
+            }
+        }
+        // Build a fast 1-part static-mesh collision BVH at `.utility` priority with proper cancellation propagation!
+        let nowCol = CACurrentMediaTime()
         let prevColTime = lastCollisionBuildTime[key] ?? 0
         if targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0 {
             let meshForCollision: MeshResource
@@ -1211,14 +1458,19 @@ final class SceneManager: ObservableObject {
             } else {
                 meshForCollision = mesh
             }
+            let detached = Task.detached(priority: .utility) { () -> ShapeResource? in
+                guard !Task.isCancelled else { return nil }
+                return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
+            }
             collisionTasks[key] = Task { @MainActor [weak self, weak targetEntity] in
-                let shape = await Task.detached(priority: .utility) { () -> ShapeResource? in
-                    guard !Task.isCancelled else { return nil }
-                    return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
-                }.value
-                guard !Task.isCancelled, let shape else { return }
-                self?.collisionTasks.removeValue(forKey: key)
-                self?.lastCollisionBuildTime[key] = CFAbsoluteTimeGetCurrent()
+                let shape = await withTaskCancellationHandler {
+                    await detached.value
+                } onCancel: {
+                    detached.cancel()
+                }
+                guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
+                self.collisionTasks.removeValue(forKey: key)
+                self.lastCollisionBuildTime[key] = CACurrentMediaTime()
                 targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
             }
         }
@@ -1228,7 +1480,7 @@ final class SceneManager: ObservableObject {
         runningTriangleTotal = max(0, runningTriangleTotal - oldTris + newTris)
     }
 
-    private func buildLowLevelStockMesh(_ packet: NearSubchunkPacket) async -> MeshResource? {
+    private func buildLowLevelStockMesh(_ packet: NearSubchunkPacket) async -> (mesh: MeshResource, bounds: BoundingBox)? {
         let vCount = packet.positions.count
         let iCount = packet.indices.count
         guard vCount > 0, iCount > 0 else { return nil }
@@ -1276,14 +1528,16 @@ final class SceneManager: ObservableObject {
                 dst[i] = packet.indices[i]
             }
         }
+        let bounds = BoundingBox(min: minP, max: maxP)
         llm.parts.replaceAll([
             LowLevelMesh.Part(
                 indexCount: iCount,
                 topology: .triangle,
-                bounds: BoundingBox(min: minP, max: maxP)
+                bounds: bounds
             )
         ])
-        return try? await MeshResource(from: llm)
+        guard let mesh = try? await MeshResource(from: llm) else { return nil }
+        return (mesh, bounds)
     }
 
     private func layerParent(for layer: RenderLayer) -> Entity {
@@ -1372,50 +1626,47 @@ final class SceneManager: ObservableObject {
         }
     }
 
-    /// Zero-stall 90 fps X-Ray: updates ONLY the 5 parent layer entities (< 0.01 ms CPU, zero per-chunk material churn!).
+    /// Zero-stall 90 fps X-Ray: default `Ghost Walls: Off` updates ONLY the 5 parent layer entities (< 0.01 ms CPU).
+    /// When `Ghost Walls: On`, swaps opaque shell chunks to true translucent `StockGhost` MaterialX shader!
     private func applyXRayMaterials() {
+        let wantGhost = (xrayFilter != .off) && xrayGhostShell
+        if wantGhost != isOpaqueGhostActive {
+            isOpaqueGhostActive = wantGhost
+            let ghostMat: RealityKit.Material = stockGhostShader ?? xrayDimmedMaterial
+            for (key, entity) in entities where isOpaqueLayer(key.layer) {
+                if wantGhost {
+                    entity.model?.materials = [ghostMat]
+                } else if lowLevelMeshKeys.contains(key), let sm = stockMaterial(for: key.layer) {
+                    entity.model?.materials = [sm]
+                } else if let buckets = entityColorBuckets[key], !buckets.isEmpty {
+                    entity.model?.materials = buckets.map { material(for: key.layer, rgb: $0) }
+                }
+            }
+        }
+
         switch xrayFilter {
         case .off:
             for root in [layerOpaqueRoot, layerDetailRoot, layerEuPowerRoot, layerGtPipeRoot, layerAe2Root] {
                 root.isEnabled = true
-                root.components.remove(OpacityComponent.self)
             }
         case .euPower:
             layerEuPowerRoot.isEnabled = true
-            layerEuPowerRoot.components.remove(OpacityComponent.self)
             layerGtPipeRoot.isEnabled = false
             layerAe2Root.isEnabled = false
             layerDetailRoot.isEnabled = false
             layerOpaqueRoot.isEnabled = xrayGhostShell
-            if xrayGhostShell {
-                layerOpaqueRoot.components.set(OpacityComponent(opacity: 0.12))
-            } else {
-                layerOpaqueRoot.components.remove(OpacityComponent.self)
-            }
         case .gtPipes:
             layerGtPipeRoot.isEnabled = true
-            layerGtPipeRoot.components.remove(OpacityComponent.self)
             layerEuPowerRoot.isEnabled = false
             layerAe2Root.isEnabled = false
             layerDetailRoot.isEnabled = false
             layerOpaqueRoot.isEnabled = xrayGhostShell
-            if xrayGhostShell {
-                layerOpaqueRoot.components.set(OpacityComponent(opacity: 0.12))
-            } else {
-                layerOpaqueRoot.components.remove(OpacityComponent.self)
-            }
         case .ae2:
             layerAe2Root.isEnabled = true
-            layerAe2Root.components.remove(OpacityComponent.self)
             layerEuPowerRoot.isEnabled = false
             layerGtPipeRoot.isEnabled = false
             layerDetailRoot.isEnabled = false
             layerOpaqueRoot.isEnabled = xrayGhostShell
-            if xrayGhostShell {
-                layerOpaqueRoot.components.set(OpacityComponent(opacity: 0.12))
-            } else {
-                layerOpaqueRoot.components.remove(OpacityComponent.self)
-            }
         }
     }
 
@@ -1423,5 +1674,6 @@ final class SceneManager: ObservableObject {
         for (key, entity) in entities {
             entity.isEnabled = Int(key.cy) <= maxSubchunkY
         }
+        recomputeCachedWorldBounds()
     }
 }

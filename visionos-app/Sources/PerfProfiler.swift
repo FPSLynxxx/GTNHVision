@@ -1,6 +1,7 @@
 import Foundation
 import MachO
 import Darwin
+import QuartzCore
 
 struct ClientPerfSnapshot: Codable, Equatable {
     let timestampMs: Int64
@@ -29,6 +30,10 @@ final class PerfProfiler: ObservableObject {
     private var lastSnapshotMeta: (Int, Int, Int, Bool, String, Int) = (0, 0, 0, false, "All", 256)
     private var heartbeatTimer: Timer?
     private var onSnapshot: ((ClientPerfSnapshot) -> Void)?
+
+    deinit {
+        heartbeatTimer?.invalidate()
+    }
 
     func configure(onSnapshot: @escaping (ClientPerfSnapshot) -> Void) {
         self.onSnapshot = onSnapshot
@@ -62,7 +67,7 @@ final class PerfProfiler: ObservableObject {
     }
 
     private func publishIfDue(force: Bool) {
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = CACurrentMediaTime()
         if !force && now - lastPublishTime < 1.0 {
             return
         }
@@ -119,10 +124,21 @@ final class PerfProfiler: ObservableObject {
     }
 
     private static func currentRssMB() -> Double {
+        // Prefer task_vm_info.phys_footprint (includes Metal GPU/IOSurface memory on Apple Silicon)
+        var vmInfo = task_vm_info_data_t()
+        var vmCount = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let vmErr: kern_return_t = withUnsafeMutablePointer(to: &vmInfo) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &vmCount)
+            }
+        }
+        if vmErr == KERN_SUCCESS && vmInfo.phys_footprint > 0 {
+            return Double(vmInfo.phys_footprint) / (1024.0 * 1024.0)
+        }
         var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
         let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
                 task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
             }
         }

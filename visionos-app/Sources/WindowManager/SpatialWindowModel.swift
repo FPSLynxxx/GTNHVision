@@ -234,9 +234,25 @@ struct PersistedPoppedDashboard: Equatable, Codable {
     var pinMode: SpatialPinMode
     var dockedTo: DockLink?
     var isMinimized: Bool
+    var tabParentId: String? = nil
 
     var position: SIMD3<Float> {
         SIMD3<Float>(posX, posY, posZ)
+    }
+}
+
+extension InspectResult {
+    /// Returns a lightweight copy without base64 `wailaImage` bytes so `UserDefaults` / `cfprefsd` stays tiny & fast.
+    func strippingWailaImage() -> InspectResult {
+        InspectResult(
+            x: x, y: y, z: z, meta: meta,
+            name: name, mod: mod, category: category,
+            status: status, statusColor: statusColor,
+            progress: progress, progressText: progressText,
+            euText: euText, lines: lines, items: items,
+            wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
+            wailaError: wailaError, validateId: validateId, isValid: isValid
+        )
     }
 }
 

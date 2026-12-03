@@ -52,12 +52,17 @@ struct Args {
     /// Load world, bake atlas, mesh subchunks, print stats, and exit without starting WebSocket server
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+
+    /// Optional writable file path for AVP client perf telemetry JSONL (disabled by default to keep CWD/server dirs strictly read-only)
+    #[arg(long)]
+    telemetry_log: Option<PathBuf>,
 }
 
 struct BridgeState {
     hello_frame: Vec<u8>,
     mesh_frames: Vec<Vec<u8>>,
     telemetry: protocol::TelemetryTick,
+    telemetry_log: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -126,22 +131,29 @@ async fn main() -> Result<()> {
         hello_frame,
         mesh_frames,
         telemetry,
+        telemetry_log: args.telemetry_log,
     });
 
     let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
     let listener = TcpListener::bind(addr).await?;
     info!("GTNH Vision Bridge listening on ws://0.0.0.0:{}", args.port);
 
-    while let Ok((stream, peer)) = listener.accept().await {
-        let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, peer, state).await {
-                warn!("Client {} disconnected: {}", peer, e);
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    if let Err(e) = handle_client(stream, peer, state).await {
+                        warn!("Client {} disconnected: {}", peer, e);
+                    }
+                });
             }
-        });
+            Err(e) => {
+                warn!("Transient accept error (continuing): {}", e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
-
-    Ok(())
 }
 
 async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeState>) -> Result<()> {
@@ -161,7 +173,10 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
     let tick_bytes = protocol::encode_telemetry(&state.telemetry);
     tx.send(Message::Binary(tick_bytes.clone().into())).await?;
 
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -190,17 +205,19 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
                                 perf.xray_filter,
                                 perf.max_y
                             );
-                            let log_path = std::env::current_dir()
-                                .unwrap_or_else(|_| PathBuf::from("."))
-                                .join("avp-telemetry.jsonl");
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&log_path)
-                            {
-                                use std::io::Write;
-                                let _ = writeln!(f, "{}", raw_json);
-                                let _ = f.flush();
+                            if let Some(log_path) = state.telemetry_log.clone() {
+                                let line = raw_json;
+                                tokio::task::spawn_blocking(move || {
+                                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(&log_path)
+                                    {
+                                        use std::io::Write;
+                                        let _ = writeln!(f, "{}", line);
+                                        let _ = f.flush();
+                                    }
+                                });
                             }
                         }
                     }

@@ -10,11 +10,16 @@ public final class WireProtocol {
 
     public static final byte MSG_HELLO_ATLAS = 0x01;
     public static final byte MSG_NEAR_SUBCHUNK_MESH = 0x02;
+    public static final byte MSG_DH_LOD_TILE_MESH = 0x03;
     public static final byte MSG_MESH_UNLOAD = 0x04;
     public static final byte MSG_ENTITY_BATCH = 0x05;
     public static final byte MSG_TELEMETRY_TICK = 0x06;
     public static final byte MSG_CAMERA_FOCUS = 0x07;
+    public static final byte MSG_INSPECT_REQUEST = 0x08;
+    public static final byte MSG_INSPECT_RESPONSE = 0x09;
     public static final byte MSG_CLIENT_PERF = 0x0A;
+    public static final byte MSG_ALERT_BEACONS = 0x0B;
+    public static final byte MSG_ATLAS_TILE_PATCH = 0x0C;
 
     public static final byte LAYER_OPAQUE = 0;
     public static final byte LAYER_CUTOUT = 1;

@@ -363,7 +363,8 @@ final class SpatialWindowRig {
                 node.components.remove(BillboardComponent.self)
                 setTetherEnabled(id: win.id, enabled: false)
                 let (arcPos, arcRot) = cockpitTransform(for: win, manager: manager)
-                let zLayerBias = Float(win.zOrder % 100) * 0.0005
+                let zRank = denseZRank(for: win.id, in: manager)
+                let zLayerBias = Float(zRank) * 0.0005
                 desiredPos = SIMD3<Float>(arcPos.x, arcPos.y, arcPos.z + zLayerBias)
                 desiredRot = arcRot
                 desiredScale = SIMD3<Float>(repeating: 1.0)
@@ -457,7 +458,8 @@ final class SpatialWindowRig {
         for win in manager.windows where win.isVisibleInSpace && win.pinMode == .floating {
             guard let node = windowNodes[win.id] else { continue }
             let (arcPos, arcRot) = cockpitTransform(for: win, manager: manager)
-            let zLayerBias = Float(win.zOrder % 100) * 0.0005
+            let zRank = denseZRank(for: win.id, in: manager)
+            let zLayerBias = Float(zRank) * 0.0005
             let finalPos = SIMD3<Float>(arcPos.x, arcPos.y, arcPos.z + zLayerBias)
             node.position = finalPos
             node.orientation = arcRot
@@ -535,22 +537,26 @@ final class SpatialWindowRig {
                       let tScale = targetScales[win.id] else { continue }
 
                 let posDist = simd_distance(node.position, tPos)
-                let scaleDist = simd_distance(node.scale, tScale)
                 let isWorldPinned: Bool
                 if case .worldObject = win.pinMode { isWorldPinned = true } else { isWorldPinned = false }
+                // In 1:1 immersive mode, distance-adaptive scaling owns `.worldObject` scale directly so springs never fight!
+                let adaptiveOwnsScale = isWorldPinned && isImmersive
+                let scaleDist: Float = adaptiveOwnsScale ? 0 : simd_distance(node.scale, tScale)
                 let rotDone = isWorldPinned || abs(simd_dot(node.orientation, tRot)) > 0.9998
 
                 if posDist < 0.0005 && scaleDist < 0.0005 && rotDone {
                     node.position = tPos
                     if !isWorldPinned { node.orientation = tRot }
-                    node.scale = tScale
+                    if !adaptiveOwnsScale { node.scale = tScale }
                 } else {
                     node.position = simd_mix(node.position, tPos, SIMD3<Float>(repeating: alpha))
                     if !isWorldPinned {
                         let alignedRot = simd_dot(node.orientation, tRot) < 0 ? -tRot : tRot
                         node.orientation = simd_slerp(node.orientation, alignedRot, alpha)
                     }
-                    node.scale = simd_mix(node.scale, tScale, SIMD3<Float>(repeating: alpha))
+                    if !adaptiveOwnsScale {
+                        node.scale = simd_mix(node.scale, tScale, SIMD3<Float>(repeating: alpha))
+                    }
                     stillMoving = true
                 }
             }
@@ -590,6 +596,13 @@ final class SpatialWindowRig {
         hasActiveAnimations = false
         workspaceRoot.removeFromParent()
         statusBarRoot.removeFromParent()
+    }
+
+    private func denseZRank(for id: String, in manager: SpatialWindowManager) -> Int {
+        let sorted = manager.windows
+            .filter { $0.isVisibleInSpace && $0.pinMode == .floating }
+            .sorted { $0.zOrder < $1.zOrder }
+        return sorted.firstIndex(where: { $0.id == id }) ?? 0
     }
 
     // MARK: - Unified Cylindrical Cockpit Projection (Zero Multi-Window Drift or Overlap!)

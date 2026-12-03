@@ -6,9 +6,14 @@ pub const MSG_HELLO_ATLAS: u8 = 0x01;
 pub const MSG_NEAR_SUBCHUNK_MESH: u8 = 0x02;
 pub const MSG_DH_LOD_TILE_MESH: u8 = 0x03;
 pub const MSG_MESH_UNLOAD: u8 = 0x04;
+pub const MSG_ENTITY_BATCH: u8 = 0x05;
 pub const MSG_TELEMETRY_TICK: u8 = 0x06;
 pub const MSG_CAMERA_FOCUS: u8 = 0x07;
+pub const MSG_INSPECT_REQUEST: u8 = 0x08;
+pub const MSG_INSPECT_RESPONSE: u8 = 0x09;
 pub const MSG_CLIENT_PERF: u8 = 0x0A;
+pub const MSG_ALERT_BEACONS: u8 = 0x0B;
+pub const MSG_ATLAS_TILE_PATCH: u8 = 0x0C;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,6 +162,7 @@ pub struct ClientPerfSnapshot {
     pub avg_frame_ms: f64,
     pub p95_frame_ms: f64,
     pub max_frame_ms: f64,
+    #[serde(rename = "rssMB", alias = "rssMb")]
     pub rss_mb: f64,
     pub active_meshes: usize,
     pub active_triangles: usize,
@@ -229,5 +235,16 @@ mod tests {
         let payload_len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
         assert_eq!(payload_len, bytes.len() - 5);
         assert_eq!(payload_len, 25 + 3 * 32 + 3 * 4);
+    }
+
+    #[test]
+    fn decodes_client_perf_with_swift_rss_mb_casing() {
+        let json = r#"{"timestampMs":1700000000000,"fps":90.0,"avgFrameMs":11.1,"p95FrameMs":11.8,"maxFrameMs":13.2,"rssMB":412.5,"activeMeshes":42,"activeTriangles":98000,"pendingMeshes":0,"mode":"diorama","xrayFilter":"All|stock-mtlx","maxY":256}"#;
+        let frame = wrap_frame(MSG_CLIENT_PERF, json.as_bytes());
+        let (snap, raw) = decode_client_perf(&frame).expect("Swift rssMB payload must decode");
+        assert_eq!(snap.fps, 90.0);
+        assert_eq!(snap.rss_mb, 412.5);
+        assert_eq!(snap.active_meshes, 42);
+        assert_eq!(raw, json);
     }
 }

@@ -231,9 +231,9 @@ struct ControlPanelView: View {
 
             HStack(spacing: 8) {
                 ForEach(TimeOfDay.allCases) { tod in
-                    let active = sceneManager.timeOfDay == tod
+                    let active = !sceneManager.liveEnvSync && sceneManager.timeOfDay == tod
                     Button {
-                        sceneManager.timeOfDay = tod
+                        sceneManager.selectTimePreset(tod)
                     } label: {
                         Text(tod.rawValue)
                             .font(.subheadline.bold())
@@ -470,8 +470,12 @@ struct ControlPanelView: View {
     }
 
     private func toggleSpace() {
+        guard !sceneManager.isTransitioningSpace else { return }
+        sceneManager.isTransitioningSpace = true
         Task {
+            defer { sceneManager.isTransitioningSpace = false }
             if sceneManager.isImmersiveOpen {
+                sceneManager.isIntentionalImmersiveDismiss = true
                 if !sceneManager.isTabletopOpen {
                     sceneManager.isTabletopOpen = true
                     openWindow(id: "TabletopVolume")

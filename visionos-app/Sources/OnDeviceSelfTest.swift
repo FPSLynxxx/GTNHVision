@@ -29,147 +29,163 @@ enum OnDeviceSelfTest {
         windowManager: SpatialWindowManager,
         dashboardStore: CustomDashboardStore
     ) {
-        let start = CFAbsoluteTimeGetCurrent()
-        var checks: [SelfTestCheckResult] = []
-        let gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Unknown"
+        _ = windowManager
+        _ = dashboardStore
+        Task { @MainActor in
+            let start = CFAbsoluteTimeGetCurrent()
+            var checks: [SelfTestCheckResult] = []
+            let gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Unknown"
 
-        // 1. Metal M2 Device & Command Queue Check
-        if let dev = MTLCreateSystemDefaultDevice(), let queue = dev.makeCommandQueue() {
-            checks.append(SelfTestCheckResult(
-                name: "metal_device_ready",
-                passed: true,
-                detail: "GPU=\(dev.name), queue=\(queue.label ?? "ok")"
-            ))
-        } else {
-            checks.append(SelfTestCheckResult(
-                name: "metal_device_ready",
-                passed: false,
-                detail: "MTLCreateSystemDefaultDevice() unavailable"
-            ))
-        }
+            // 1. Metal M2 Device & Command Queue Check
+            if let dev = MTLCreateSystemDefaultDevice(), let queue = dev.makeCommandQueue() {
+                checks.append(SelfTestCheckResult(
+                    name: "metal_device_ready",
+                    passed: true,
+                    detail: "GPU=\(dev.name), queue=\(queue.label ?? "ok")"
+                ))
+            } else {
+                checks.append(SelfTestCheckResult(
+                    name: "metal_device_ready",
+                    passed: false,
+                    detail: "MTLCreateSystemDefaultDevice() unavailable"
+                ))
+            }
 
-        // 2. Premultiplied CGContext + LowLevelTexture Metal Blit Smoke Test
-        let texOk: (Bool, String) = {
-            guard let dev = MTLCreateSystemDefaultDevice(),
-                  let queue = dev.makeCommandQueue() else {
-                return (false, "No Metal device")
-            }
-            let cs = CGColorSpaceCreateDeviceRGB()
-            guard let ctx = CGContext(
-                data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 32 * 4,
-                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                return (false, "CGContext premultipliedLast failed")
-            }
-            ctx.setFillColor(UIColor.cyan.cgColor)
-            ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
-            guard ctx.makeImage() != nil else {
-                return (false, "makeImage() returned nil")
-            }
-            let desc = LowLevelTexture.Descriptor(
-                textureType: .type2D,
-                pixelFormat: .rgba8Unorm,
-                width: 32,
-                height: 32,
-                depth: 1,
-                mipmapLevelCount: 1,
-                textureUsage: [.shaderRead]
+            // 2. Async off-main-thread CGContext upload + LowLevelTexture Metal Blit Smoke Test
+            let texOk: (Bool, String) = await runAsyncMetalBlitCheck()
+            checks.append(SelfTestCheckResult(name: "low_level_texture_blit", passed: texOk.0, detail: texOk.1))
+
+            // 3. WindowManager Pop-Out Custom GUI Lifecycle (Strictly Isolated Ephemeral Instance)
+            let testWM = SpatialWindowManager(ephemeral: true)
+            let tempSpec = CustomDashboardSpec(id: "__selftest_dash__", title: "SelfTest GUI", icon: "bolt.fill", widgets: [])
+            testWM.popOutDashboard(tempSpec)
+            let opened = testWM.isDashboardPoppedOut(tempSpec.id)
+            testWM.popOutDashboard(tempSpec)
+            let uniqueCount = testWM.windows.filter { $0.poppedDashboardId == tempSpec.id }.count
+            testWM.close(id: testWM.poppedDashboardWindowId(for: tempSpec.id))
+            let closedCleanly = !testWM.isDashboardPoppedOut(tempSpec.id)
+            checks.append(SelfTestCheckResult(
+                name: "window_manager_popout_lifecycle",
+                passed: opened && uniqueCount == 1 && closedCleanly,
+                detail: "opened=\(opened), unique=\(uniqueCount), closed=\(closedCleanly)"
+            ))
+
+            // 4. CustomDashboardStore Manual Block Binding + 60-Sample Sparkline Cap (Isolated Ephemeral Instance)
+            let testStore = CustomDashboardStore(ephemeral: true)
+            let tempDash = testStore.createBlankDashboard(title: "__SelfTest__")
+            let tempWidget = DashboardWidget(
+                kind: .graph,
+                label: "SelfTest EU/t",
+                accent: .cyan,
+                colSpan: 2,
+                source: .worldBlock(x: -99999, y: 64, z: -99999, blockName: "SelfTest LSC", field: .energyRate)
             )
-            do {
-                let llt = try LowLevelTexture(descriptor: desc)
-                let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba8Unorm, width: 32, height: 32, mipmapped: false
-                )
-                srcDesc.storageMode = .shared
-                guard let srcTex = dev.makeTexture(descriptor: srcDesc),
-                      let cmdBuf = queue.makeCommandBuffer(),
-                      let blit = cmdBuf.makeBlitCommandEncoder() else {
-                    return (false, "Failed to allocate staging texture or blit encoder")
-                }
-                let dstTex = llt.replace(using: cmdBuf)
-                blit.copy(
-                    from: srcTex, sourceSlice: 0, sourceLevel: 0,
-                    sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: 32, height: 32, depth: 1),
-                    to: dstTex, destinationSlice: 0, destinationLevel: 0,
-                    destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-                )
-                blit.endEncoding()
-                cmdBuf.commit()
-                cmdBuf.waitUntilCompleted()
-                return (cmdBuf.error == nil, cmdBuf.error?.localizedDescription ?? "32x32 MTLBlit OK")
-            } catch {
-                return (false, "LowLevelTexture error: \(error.localizedDescription)")
+            testStore.addWidget(to: tempDash.id, widget: tempWidget)
+            let registered = testStore.allAssignedBlockCoords.contains { $0.x == -99999 && $0.z == -99999 }
+            for i in 1...65 {
+                testStore.recordPolledBlockMetrics([
+                    AssignedBlockMetric(
+                        x: -99999, y: 64, z: -99999, name: "SelfTest LSC", status: "Running",
+                        progress: nil, progressText: nil,
+                        euStored: "1G", euCapacity: "2G", euPercent: 50.0,
+                        euRate: "+\(i)", euRateNum: Double(i),
+                        fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
+                        itemName: nil, itemCount: nil, itemCapacity: nil
+                    )
+                ])
             }
-        }()
-        checks.append(SelfTestCheckResult(name: "low_level_texture_blit", passed: texOk.0, detail: texOk.1))
+            let histCount = testStore.histories[tempWidget.id]?.count ?? 0
+            testStore.deleteDashboard(id: tempDash.id)
+            let pruned = testStore.histories[tempWidget.id] == nil
+            checks.append(SelfTestCheckResult(
+                name: "dashboard_store_manual_poll_ringbuf",
+                passed: registered && histCount == 60 && pruned,
+                detail: "registered=\(registered), histCount=\(histCount)/60, pruned=\(pruned)"
+            ))
 
-        // 3. WindowManager Pop-Out Custom GUI Lifecycle (Non-Destructive)
-        let tempSpec = CustomDashboardSpec(id: "__selftest_dash__", title: "SelfTest GUI", icon: "bolt.fill", widgets: [])
-        windowManager.popOutDashboard(tempSpec)
-        let opened = windowManager.isDashboardPoppedOut(tempSpec.id)
-        windowManager.popOutDashboard(tempSpec)
-        let uniqueCount = windowManager.windows.filter { $0.poppedDashboardId == tempSpec.id }.count
-        windowManager.close(id: windowManager.poppedDashboardWindowId(for: tempSpec.id))
-        let closedCleanly = !windowManager.isDashboardPoppedOut(tempSpec.id)
-        checks.append(SelfTestCheckResult(
-            name: "window_manager_popout_lifecycle",
-            passed: opened && uniqueCount == 1 && closedCleanly,
-            detail: "opened=\(opened), unique=\(uniqueCount), closed=\(closedCleanly)"
-        ))
+            // 5. SceneManager Active State & Dimension Tracking
+            let dimOk = !sceneManager.dimensionName.isEmpty
+            checks.append(SelfTestCheckResult(
+                name: "scene_manager_dimension_state",
+                passed: dimOk,
+                detail: "dim=\(sceneManager.currentDimension) (\(sceneManager.dimensionName)), meshes=\(sceneManager.activeEntitiesCount), tris=\(sceneManager.activeTriangles)"
+            ))
 
-        // 4. CustomDashboardStore Manual Block Binding + 60-Sample Sparkline Cap (Non-Destructive)
-        let prevActive = dashboardStore.activeDashboardId
-        let tempDash = dashboardStore.createBlankDashboard(title: "__SelfTest__")
-        let tempWidget = DashboardWidget(
-            kind: .graph,
-            label: "SelfTest EU/t",
-            accent: .cyan,
-            colSpan: 2,
-            source: .worldBlock(x: -99999, y: 64, z: -99999, blockName: "SelfTest LSC", field: .energyRate)
-        )
-        dashboardStore.addWidget(to: tempDash.id, widget: tempWidget)
-        let registered = dashboardStore.allAssignedBlockCoords.contains { $0.x == -99999 && $0.z == -99999 }
-        for i in 1...65 {
-            dashboardStore.recordPolledBlockMetrics([
-                AssignedBlockMetric(
-                    x: -99999, y: 64, z: -99999, name: "SelfTest LSC", status: "Running",
-                    progress: nil, progressText: nil,
-                    euStored: "1G", euCapacity: "2G", euPercent: 50.0,
-                    euRate: "+\(i)", euRateNum: Double(i),
-                    fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
-                    itemName: nil, itemCount: nil, itemCapacity: nil
-                )
-            ])
+            let passedCount = checks.filter { $0.passed }.count
+            let failedCount = checks.count - passedCount
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            let report = SelfTestReport(
+                selfTestReport: true,
+                passed: passedCount,
+                failed: failedCount,
+                durationMs: (elapsedMs * 10.0).rounded() / 10.0,
+                gpuName: gpuName,
+                checks: checks
+            )
+            bridge.sendSelfTestReport(report)
         }
-        let histCount = dashboardStore.histories[tempWidget.id]?.count ?? 0
-        dashboardStore.deleteDashboard(id: tempDash.id)
-        dashboardStore.activeDashboardId = prevActive
-        checks.append(SelfTestCheckResult(
-            name: "dashboard_store_manual_poll_ringbuf",
-            passed: registered && histCount == 60,
-            detail: "registered=\(registered), histCount=\(histCount)/60"
-        ))
+    }
 
-        // 5. SceneManager Active State & Dimension Tracking
-        let dimOk = !sceneManager.dimensionName.isEmpty
-        checks.append(SelfTestCheckResult(
-            name: "scene_manager_dimension_state",
-            passed: dimOk,
-            detail: "dim=\(sceneManager.currentDimension) (\(sceneManager.dimensionName)), meshes=\(sceneManager.activeEntitiesCount), tris=\(sceneManager.activeTriangles)"
-        ))
-
-        let passedCount = checks.filter { $0.passed }.count
-        let failedCount = checks.count - passedCount
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        let report = SelfTestReport(
-            selfTestReport: true,
-            passed: passedCount,
-            failed: failedCount,
-            durationMs: (elapsedMs * 10.0).rounded() / 10.0,
-            gpuName: gpuName,
-            checks: checks
+    private static func runAsyncMetalBlitCheck() async -> (Bool, String) {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue() else {
+            return (false, "No Metal device")
+        }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 32 * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let ctxData = ctx.data else {
+            return (false, "CGContext premultipliedLast failed")
+        }
+        ctx.setFillColor(UIColor.cyan.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        guard ctx.makeImage() != nil else {
+            return (false, "makeImage() returned nil")
+        }
+        let desc = LowLevelTexture.Descriptor(
+            textureType: .type2D,
+            pixelFormat: .rgba8Unorm,
+            width: 32,
+            height: 32,
+            depth: 1,
+            mipmapLevelCount: 1,
+            textureUsage: [.shaderRead]
         )
-        bridge.sendSelfTestReport(report)
+        do {
+            let llt = try LowLevelTexture(descriptor: desc)
+            let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm, width: 32, height: 32, mipmapped: false
+            )
+            srcDesc.storageMode = .shared
+            guard let srcTex = dev.makeTexture(descriptor: srcDesc),
+                  let cmdBuf = queue.makeCommandBuffer(),
+                  let blit = cmdBuf.makeBlitCommandEncoder() else {
+                return (false, "Failed to allocate staging texture or blit encoder")
+            }
+            srcTex.replace(
+                region: MTLRegionMake2D(0, 0, 32, 32),
+                mipmapLevel: 0,
+                withBytes: ctxData,
+                bytesPerRow: 32 * 4
+            )
+            let dstTex = llt.replace(using: cmdBuf)
+            blit.copy(
+                from: srcTex, sourceSlice: 0, sourceLevel: 0,
+                sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                sourceSize: MTLSize(width: 32, height: 32, depth: 1),
+                to: dstTex, destinationSlice: 0, destinationLevel: 0,
+                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+            )
+            blit.endEncoding()
+            return await withCheckedContinuation { continuation in
+                cmdBuf.addCompletedHandler { buf in
+                    continuation.resume(returning: (buf.error == nil, buf.error?.localizedDescription ?? "32x32 MTLBlit OK"))
+                }
+                cmdBuf.commit()
+            }
+        } catch {
+            return (false, "LowLevelTexture error: \(error.localizedDescription)")
+        }
     }
 }

@@ -117,9 +117,10 @@ function makeSyntheticSubchunk(dim: number, cx: number, cy: number, cz: number):
   dv.setUint32(21, iCount, true);
   let o = 25;
   for (let c = 0; c < cubes; c++) {
-    const bx = cx * 16 + (c % 4) * 3;
-    const by = cy * 16 + 1;
-    const bz = cz * 16 + Math.floor(c / 4) * 3;
+    // Subchunk-local coordinates (0..16) matching protocol/SPEC.md & SceneManager.subchunkPosition!
+    const bx = (c % 4) * 3;
+    const by = 1;
+    const bz = Math.floor(c / 4) * 3;
     const corners = [[0, 0], [2, 0], [2, 2], [0, 2]];
     for (const [dx, dz] of corners) {
       dv.setFloat32(o + 0, bx + dx, true);
@@ -184,6 +185,7 @@ const server = Bun.serve({
         { dim: 1, name: "The End" },
         { dim: 0, name: "Overworld" },
       ];
+      let lastDimSent = 0;
       const teleTimer = setInterval(() => {
         sec++;
         const d = dims[Math.min(dims.length - 1, Math.floor(sec / 6))];
@@ -200,8 +202,26 @@ const server = Bun.serve({
           originX: 0,
           originY: 64,
           originZ: 0,
+          worldTime: (6000 + sec * 600) % 24000,
+          dayCount: 12,
+          moonPhase: 2,
+          rainStrength: 0.0,
+          thunderStrength: 0.0,
+          biome: d.dim === -1 ? "Hell" : (d.dim === 1 ? "Sky" : "Plains"),
+          biomeTemp: 0.8,
+          biomeHumidity: 0.4,
+          canSnow: false,
+          skyLight: 15,
+          blockLight: 12,
+          pollution: -1,
         });
         ws.send(frame(0x06, new TextEncoder().encode(json)));
+        if (d.dim !== lastDimSent) {
+          lastDimSent = d.dim;
+          for (let i = 0; i < SUBCHUNK_COUNT; i++) {
+            ws.send(makeSyntheticSubchunk(d.dim, (i % 6) - 3, 4, Math.floor(i / 6) - 2));
+          }
+        }
         if (sec === 3) {
           console.log("[SOAK] Triggering Tier C On-Device M2 Self-Test (0x09 runSelfTest)...");
           ws.send(frame(0x09, new TextEncoder().encode(JSON.stringify({ runSelfTest: true }))));
@@ -225,6 +245,7 @@ const server = Bun.serve({
       if (bytes.length < 5) return;
       const msgType = bytes[0];
       const len = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1, true);
+      if (5 + len > bytes.length) return;
       const payload = bytes.subarray(5, 5 + len);
       if (msgType === 0x0a) {
         try {

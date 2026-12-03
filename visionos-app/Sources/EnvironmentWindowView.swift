@@ -6,7 +6,6 @@ import SwiftUI
 /// - Live Weather status + GTNH Uncovered-Machine Rain-Exposure warning + 90 fps `Weather FX` toggle
 /// - 2×2 GTNH World & Biome Telemetry Grid (Biome Temp/Humidity for CropsNH/Forestry, Chunk Pollution gibbl, Altitude, Solar % & Light)
 struct EnvironmentWindowView: View {
-    @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
 
     var body: some View {
@@ -93,7 +92,7 @@ struct EnvironmentWindowView: View {
                     }
                     .foregroundStyle(sceneManager.liveEnvSync ? Color.black : Color.white)
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 38)
+                    .frame(minHeight: 42)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
@@ -161,7 +160,7 @@ struct EnvironmentWindowView: View {
                         .font(.caption.bold())
                         .foregroundStyle(Color.white)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 38)
+                        .frame(minHeight: 42)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
@@ -194,7 +193,7 @@ struct EnvironmentWindowView: View {
                     Text("Live")
                         .font(.caption2.bold())
                         .foregroundStyle(sceneManager.manualWeatherOverride == nil ? Color.black : Color.white)
-                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .frame(maxWidth: .infinity, minHeight: 42)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
@@ -210,7 +209,7 @@ struct EnvironmentWindowView: View {
                             .font(.caption2.bold())
                             .foregroundStyle(Color.white)
                             .lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .frame(maxWidth: .infinity, minHeight: 42)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)

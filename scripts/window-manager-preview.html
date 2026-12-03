@@ -1410,15 +1410,15 @@
     return `
       <div class="dash-toolbar">
         ${isPopped ? `
-          <span style="font-size:12px;font-weight:700;color:var(--muted);padding-left:4px;">${dash.icon} ${dash.widgets.length} widget${dash.widgets.length === 1 ? '' : 's'}</span>
+          <span style="font-size:12px;font-weight:700;color:var(--muted);padding-left:4px;">${esc(dash.icon)} ${dash.widgets.length} widget${dash.widgets.length === 1 ? '' : 's'}</span>
           <div style="flex:1;"></div>
         ` : `
           ${state.dashboards.map(d => `
-            <button class="pill-btn sm ${d.id === dash.id ? 'cyan' : ''}" data-select-dash="${d.id}">${d.icon} ${esc(d.title)}</button>
+            <button class="pill-btn sm ${d.id === dash.id ? 'cyan' : ''}" data-select-dash="${esc(d.id)}">${esc(d.icon)} ${esc(d.title)}</button>
           `).join('')}
           <button class="icon-btn cyan" data-new-dash="1" title="New Blank Custom GUI">+</button>
           <div style="flex:1;"></div>
-          <button class="pill-btn sm ${alreadyPopped ? 'indigo' : 'cyan'}" data-popout-dash="${dash.id}" title="Pop this Custom GUI out into its own independent Spatial Window">${alreadyPopped ? '⧉ Focus' : '↗ Pop Out'}</button>
+          <button class="pill-btn sm ${alreadyPopped ? 'indigo' : 'cyan'}" data-popout-dash="${esc(dash.id)}" title="Pop this Custom GUI out into its own independent Spatial Window">${alreadyPopped ? '⧉ Focus' : '↗ Pop Out'}</button>
         `}
         <button class="pill-btn sm ${state.editingDashboard ? 'green' : ''}" data-toggle-edit-dash="1">${state.editingDashboard ? '✓ Done' : '⚙ Edit'}</button>
       </div>
@@ -1440,14 +1440,17 @@
 
   function renderWidgetCard(dashId, w) {
     const r = resolveWidget(w);
+    const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(r.color) ? r.color : '#38e8ff';
+    const eDashId = esc(dashId);
+    const eWid = esc(w.id);
     const editBar = state.editingDashboard ? `
       <div class="w-edit-bar">
-        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-move="${dashId}|${w.id}|-1">↑</button>
-        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-move="${dashId}|${w.id}|1">↓</button>
-        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-span="${dashId}|${w.id}" title="Toggle 1-col / 2-col">${w.colSpan === 2 ? '◫' : '▭'}</button>
+        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-move="${eDashId}|${eWid}|-1">↑</button>
+        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-move="${eDashId}|${eWid}|1">↓</button>
+        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-span="${eDashId}|${eWid}" title="Toggle 1-col / 2-col">${w.colSpan === 2 ? '◫' : '▭'}</button>
         <div style="flex:1;"></div>
-        <button class="pill-btn sm blue" data-w-config="${dashId}|${w.id}">Configure</button>
-        <button class="icon-btn danger" style="width:28px;height:28px;min-width:28px;" data-w-del="${dashId}|${w.id}">🗑</button>
+        <button class="pill-btn sm blue" data-w-config="${eDashId}|${eWid}">Configure</button>
+        <button class="icon-btn danger" style="width:28px;height:28px;min-width:28px;" data-w-del="${eDashId}|${eWid}">🗑</button>
       </div>
     ` : '';
 
@@ -1455,8 +1458,8 @@
       return `
         <div class="w-card section ${state.editingDashboard ? 'editing' : ''}">
           <div style="display:flex;align-items:center;gap:8px;">
-            <span style="font-size:11px;font-weight:800;letter-spacing:0.8px;color:${r.color};">${esc(w.label.toUpperCase())}</span>
-            <span style="flex:1;height:1px;background:${r.color};opacity:0.3;"></span>
+            <span style="font-size:11px;font-weight:800;letter-spacing:0.8px;color:${safeColor};">${esc(w.label.toUpperCase())}</span>
+            <span style="flex:1;height:1px;background:${safeColor};opacity:0.3;"></span>
           </div>
           ${r.primary && r.primary !== w.label ? `<div class="w-sub">${esc(r.primary)}</div>` : ''}
           ${editBar}
@@ -1468,29 +1471,29 @@
     if (w.kind === 'graph') {
       inner = `
         <div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px;">
-          <span class="w-val" style="color:${r.color};">${esc(r.primary)}</span>
+          <span class="w-val" style="color:${safeColor};">${esc(r.primary)}</span>
           <span class="w-sub">${esc(r.secondary)}</span>
         </div>
-        <canvas class="spark-canvas" data-spark-id="${w.id}" data-spark-color="${r.color}"></canvas>
+        <canvas class="spark-canvas" data-spark-id="${eWid}" data-spark-color="${safeColor}"></canvas>
       `;
     } else if (w.kind === 'progressBar') {
       const pct = Math.max(0, Math.min(100, (r.ratio || 0) * 100));
       inner = `
         <div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px;">
           <span class="w-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.secondary)}</span>
-          <span style="font-size:14px;font-weight:800;color:${r.color};font-variant-numeric:tabular-nums;">${esc(r.primary)}</span>
+          <span style="font-size:14px;font-weight:800;color:${safeColor};font-variant-numeric:tabular-nums;">${esc(r.primary)}</span>
         </div>
-        <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, pct).toFixed(1)}%;background:${r.color};"></div></div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, pct).toFixed(1)}%;background:${safeColor};"></div></div>
       `;
     } else if (w.kind === 'metricText') {
       inner = `
-        <div class="w-val" style="color:${r.color};">${esc(r.primary)}</div>
+        <div class="w-val" style="color:${safeColor};">${esc(r.primary)}</div>
         <div class="w-sub">${esc(r.secondary)}</div>
       `;
     } else if (w.kind === 'statusBadge') {
       inner = `
         <div style="display:flex;align-items:center;gap:7px;">
-          <span style="width:9px;height:9px;border-radius:999px;background:${r.color};box-shadow:0 0 8px ${r.color};"></span>
+          <span style="width:9px;height:9px;border-radius:999px;background:${safeColor};box-shadow:0 0 8px ${safeColor};"></span>
           <span style="font-size:14px;font-weight:700;color:#fff;">${esc(r.primary)}</span>
         </div>
         <div class="w-sub">${esc(r.secondary)}</div>
@@ -1500,7 +1503,7 @@
     return `
       <div class="w-card ${state.editingDashboard ? 'editing' : ''}">
         <div class="w-head">
-          <span style="color:${r.color};">●</span>
+          <span style="color:${safeColor};">●</span>
           <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(w.label)}</span>
           ${!state.editingDashboard && r.block ? `<button class="icon-btn cyan" style="width:26px;height:26px;min-width:26px;font-size:11px;" data-teleport="${r.block.id}" title="Teleport to ${esc(r.block.name)}">➤</button>` : ''}
         </div>

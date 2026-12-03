@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.imageio.ImageIO;
 import net.minecraft.client.Minecraft;
@@ -58,6 +59,8 @@ public final class WailaCaptureEngine {
     private final AtomicBoolean encoding = new AtomicBoolean();
     private volatile Request active;
     private Api api;
+    private boolean apiInitFailed = false;
+    private boolean hasAllocatedFbo = false;
     private int[] pixelScratch;
     private long nextCapture;
 
@@ -74,8 +77,16 @@ public final class WailaCaptureEngine {
         cancel();
         encoder.shutdownNow();
         try {
-            OffscreenGlCaptureShim.release();
-        } catch (Throwable ignored) {}
+            encoder.awaitTermination(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        if (hasAllocatedFbo) {
+            hasAllocatedFbo = false;
+            try {
+                OffscreenGlCaptureShim.release();
+            } catch (Throwable ignored) {}
+        }
     }
 
     public void pollRemoteNbt() {
@@ -98,11 +109,14 @@ public final class WailaCaptureEngine {
     public void onRender() {
         Request request = active;
         Minecraft mc = Minecraft.getMinecraft();
-        if (request == null || mc == null || mc.theWorld != request.world || !request.server.hasClients()) {
+        if (request == null || mc == null || mc.thePlayer == null || mc.theWorld != request.world || !request.server.hasClients()) {
             if (request != null) cancel();
-            try {
-                OffscreenGlCaptureShim.release();
-            } catch (Throwable ignored) {}
+            if (hasAllocatedFbo) {
+                hasAllocatedFbo = false;
+                try {
+                    OffscreenGlCaptureShim.release();
+                } catch (Throwable ignored) {}
+            }
             return;
         }
         long now = System.nanoTime();
@@ -112,8 +126,20 @@ public final class WailaCaptureEngine {
             if (!OffscreenGlCaptureShim.isFramebufferSupported()) {
                 throw new IllegalStateException("Minecraft framebuffer support is disabled");
             }
-            if (api == null) api = new Api();
+            if (api == null) {
+                if (apiInitFailed) {
+                    encoding.set(false);
+                    return;
+                }
+                try {
+                    api = new Api();
+                } catch (Throwable initErr) {
+                    apiInitFailed = true;
+                    throw new IllegalStateException("WAILA API unavailable: " + initErr.getMessage(), initErr);
+                }
+            }
             CapturedFrame frame = render(request, mc);
+            hasAllocatedFbo = true;
             encoder.execute(() -> {
                 try {
                     encode(request, frame.width, frame.height, frame.black, frame.white);
@@ -217,14 +243,37 @@ public final class WailaCaptureEngine {
                     api.draw.invoke(null, tooltip);
                 }
             });
-            return new CapturedFrame(width, height, mattes[0], mattes[1]);
+            // Copy offscreen FBO pixels into owned byte[] on the render thread BEFORE handing to the async PNG encoder
+            // so subsequent renders or hot-reload FBO release NEVER race on OffscreenGlCaptureShim's static ByteBuffers!
+            int byteLen = width * height * 4;
+            byte[] blackCopy = new byte[byteLen];
+            byte[] whiteCopy = new byte[byteLen];
+            ByteBuffer bDup = mattes[0].duplicate();
+            bDup.position(0);
+            bDup.get(blackCopy, 0, byteLen);
+            ByteBuffer wDup = mattes[1].duplicate();
+            wDup.position(0);
+            wDup.get(whiteCopy, 0, byteLen);
+            return new CapturedFrame(width, height, blackCopy, whiteCopy);
         } finally {
-            NBTTagCompound duringCapture = (NBTTagCompound) api.remoteNbt.get(request.accessor);
-            if (duringCapture != null && !matches(duringCapture, request)) {
-                api.remoteNbt.set(originalAccessor, duringCapture);
-            }
-            api.rayTarget.set(ray, originalTarget);
-            api.accessorInstance.set(null, originalAccessor);
+            try {
+                if (request.accessor != null && originalAccessor != null) {
+                    NBTTagCompound duringCapture = (NBTTagCompound) api.remoteNbt.get(request.accessor);
+                    if (duringCapture != null && !matches(duringCapture, request)) {
+                        api.remoteNbt.set(originalAccessor, duringCapture);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try {
+                if (ray != null) {
+                    api.rayTarget.set(ray, originalTarget);
+                }
+            } catch (Throwable ignored) {}
+            try {
+                if (originalAccessor != null) {
+                    api.accessorInstance.set(null, originalAccessor);
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -234,7 +283,7 @@ public final class WailaCaptureEngine {
                 && tag.getInteger("WailaZ") == request.z;
     }
 
-    private void encode(Request request, int width, int height, ByteBuffer black, ByteBuffer white) throws Exception {
+    private void encode(Request request, int width, int height, byte[] black, byte[] white) throws Exception {
         int pixelCount = width * height;
         int[] pixels = pixelScratch;
         if (pixels == null || pixels.length != pixelCount) {
@@ -247,9 +296,9 @@ public final class WailaCaptureEngine {
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 int offset = ((height - 1 - y) * width + x) * 4;
-                int r = black.get(offset) & 255, g = black.get(offset + 1) & 255, b = black.get(offset + 2) & 255;
-                int difference = Math.max((white.get(offset) & 255) - r,
-                        Math.max((white.get(offset + 1) & 255) - g, (white.get(offset + 2) & 255) - b));
+                int r = black[offset] & 255, g = black[offset + 1] & 255, b = black[offset + 2] & 255;
+                int difference = Math.max((white[offset] & 255) - r,
+                        Math.max((white[offset + 1] & 255) - g, (white[offset + 2] & 255) - b));
                 int alpha = Math.max(0, Math.min(255, 255 - difference));
                 if (alpha != 0) {
                     pixels[y * width + x] = (alpha << 24)
@@ -272,9 +321,12 @@ public final class WailaCaptureEngine {
         for (int row = 0; row < cropH; row++) {
             System.arraycopy(pixels, (minY + row) * width + minX, cropped, row * cropW, cropW);
         }
-        if (request.lastWidth == cropW && request.lastHeight == cropH && Arrays.equals(request.lastPixels, cropped)
-                && request.lastError == null) {
-            return;
+        synchronized (this) {
+            if (active != request) return;
+            if (request.lastWidth == cropW && request.lastHeight == cropH && Arrays.equals(request.lastPixels, cropped)
+                    && request.lastError == null) {
+                return;
+            }
         }
         BufferedImage image = new BufferedImage(cropW, cropH, BufferedImage.TYPE_INT_ARGB);
         int[] imageData = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
@@ -310,9 +362,9 @@ public final class WailaCaptureEngine {
 
     private static final class CapturedFrame {
         final int width, height;
-        final ByteBuffer black, white;
+        final byte[] black, white;
 
-        CapturedFrame(int width, int height, ByteBuffer black, ByteBuffer white) {
+        CapturedFrame(int width, int height, byte[] black, byte[] white) {
             this.width = width;
             this.height = height;
             this.black = black;

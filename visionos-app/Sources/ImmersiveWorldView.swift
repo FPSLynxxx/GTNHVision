@@ -5,6 +5,45 @@ import QuartzCore
 import UIKit
 import simd
 
+/// Non-ObservableObject per-frame state container so 90 Hz head-tracking, gesture tracking,
+/// and dirty-flag caches NEVER invalidate `ImmersiveWorldView.body` or trigger SwiftUI state-in-update UB!
+@MainActor
+private final class ImmersiveRenderState {
+    var activeWindowDragId: String? = nil
+    var activeWindowResizeId: String? = nil
+    var isDraggingDockWorkspace: Bool = false
+    var dockDragStartWorkspacePos: SIMD3<Float>? = nil
+    var isDraggingFrontPill: Bool = false
+    var frontPillRoot = Entity()
+    var frontPillGrabEntity: ModelEntity? = nil
+    var gestureTarget = Entity()
+    var lastDragTranslation: SIMD3<Float>? = nil
+    var isRotatingWorld: Bool = false
+    var lastRotateAngle: Float? = nil
+    var isMagnifyingWorld: Bool = false
+    var lastMagnification: Float? = nil
+    var magnifyPivotWorld: SIMD3<Float> = SIMD3<Float>(0, 1.15, -1.15)
+    var frameSub: EventSubscription? = nil
+    var skyDome: ModelEntity? = nil
+    var skyLoadTask: Task<Void, Never>? = nil
+    var weatherEmitterRoot = Entity()
+    var sunLight: DirectionalLight? = nil
+    var fillLight: DirectionalLight? = nil
+    var lastAppliedTimeBucket: Int = -1
+    var lastAppliedWeather: WeatherKind? = nil
+    var lastAppliedWeatherFx: Bool? = nil
+    var lastAppliedShadows: Bool? = nil
+    var lastAppliedPassthrough: Bool? = nil
+    var lastAppliedDim: Int32? = nil
+    var hasInitializedPose: Bool = false
+    var latestHeadWorldPos: SIMD3<Float> = SIMD3<Float>(0, 1.45, 0)
+    var latestHeadForwardXZ: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
+    var arSession = ARKitSession()
+    var worldTracking = WorldTrackingProvider()
+    var headAnchorTask: Task<Void, Never>? = nil
+    var sunUpdateAccum: Float = 1.0
+}
+
 /// Unified Unbounded Mixed-Reality Tabletop + 1:1 Walk-Inside Space (Apple visionOS HIG):
 /// - Zero volumetric bounding-box culling: scale seamlessly from `0.005x` miniature tabletop to `1.0x` walk-inside!
 /// - Option 1 Auto-Facing Front Edge Pill: hovers cleanly at the front rim facing your head (never under your feet)
@@ -16,69 +55,38 @@ struct ImmersiveWorldView: View {
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var windowManager: SpatialWindowManager
     @EnvironmentObject private var dashboardStore: CustomDashboardStore
+    @Environment(\.openWindow) private var openWindow
 
     private static let frontPillAttachmentId = "TabletopFrontPill"
     private static let frontPillGrabName = "TabletopFrontPillGrab"
 
     @State private var windowRig = SpatialWindowRig()
-    @State private var activeWindowDragId: String? = nil
-    @State private var activeWindowResizeId: String? = nil
-    @State private var isDraggingDockWorkspace: Bool = false
-    @State private var dockDragStartWorkspacePos: SIMD3<Float>? = nil
-    @State private var isDraggingFrontPill: Bool = false
-    @State private var frontPillRoot = Entity()
-    @State private var frontPillGrabEntity: ModelEntity? = nil
-    @State private var gestureTarget = Entity()
-    @State private var dragStartTargetOffset: SIMD3<Float>? = nil
-    @State private var isRotatingWorld: Bool = false
-    @State private var rotateStartYaw: Float? = nil
-    @State private var rotateStartOffset: SIMD3<Float>? = nil
-    @State private var isMagnifyingWorld: Bool = false
-    @State private var magnifyStartScale: Float? = nil
-    @State private var magnifyStartOffset: SIMD3<Float>? = nil
-    @State private var magnifyPivotWorld: SIMD3<Float> = SIMD3<Float>(0, 1.15, -1.15)
-    @State private var frameSub: EventSubscription?
-    @State private var skyDome: ModelEntity?
-    @State private var weatherEmitterRoot = Entity()
-    @State private var sunLight: DirectionalLight?
-    @State private var fillLight: DirectionalLight?
-    @State private var lastAppliedTimeBucket: Int = -1
-    @State private var lastAppliedWeather: WeatherKind? = nil
-    @State private var lastAppliedWeatherFx: Bool? = nil
-    @State private var lastAppliedShadows: Bool? = nil
-    @State private var lastAppliedPassthrough: Bool? = nil
-    @State private var lastAppliedDim: Int32? = nil
-    @State private var hasInitializedTablePose: Bool = false
-    @State private var latestHeadWorldPos: SIMD3<Float> = SIMD3<Float>(0, 1.45, 0)
-    @State private var latestHeadForwardXZ: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
-    @State private var arSession = ARKitSession()
-    @State private var worldTracking = WorldTrackingProvider()
-    @State private var headAnchorTask: Task<Void, Never>? = nil
+    @State private var rs = ImmersiveRenderState()
 
     var body: some View {
         RealityView { content, attachments in
-            // 1. 360-degree Procedural Sky Dome (hidden by default in `.mixed` Passthrough mode!)
+            // 1. 360-degree Procedural Sky Dome (hidden & ungenerated in `.mixed` Passthrough mode!)
             let dome = SkyDomeBuilder.makeSkyDomeEntity()
             dome.isEnabled = !sceneManager.usePassthrough
             content.add(dome)
-            skyDome = dome
+            rs.skyDome = dome
 
             // 1b. Lightweight 90 fps RealityKit Weather FX emitter (Rain / Storm / Snow)
-            weatherEmitterRoot.name = "ImmersiveWeatherFX"
-            weatherEmitterRoot.position = SIMD3<Float>(0, 8.5, 0)
-            weatherEmitterRoot.removeFromParent()
-            content.add(weatherEmitterRoot)
+            rs.weatherEmitterRoot.name = "ImmersiveWeatherFX"
+            rs.weatherEmitterRoot.position = SIMD3<Float>(0, 7.2, 0)
+            rs.weatherEmitterRoot.removeFromParent()
+            content.add(rs.weatherEmitterRoot)
 
-            // 2. Unbounded world container (scales continuously 0.005x miniature <-> 1.0x full walk-inside!)
+            // 2. Unbounded world container — initialize immediately at 1.0x walk-inside scale (no miniature flash!)
             let container = sceneManager.immersiveContainer
-            if !hasInitializedTablePose {
-                sceneManager.mixedSpaceScale = 0.022
-                sceneManager.mixedSpaceTargetScale = 0.022
-                sceneManager.isMixedTabletopMode = true
-                sceneManager.immersiveFlyOffset = SIMD3<Float>(0, 1.06, -1.18)
-                sceneManager.immersiveTargetFlyOffset = SIMD3<Float>(0, 1.06, -1.18)
-                sceneManager.immersiveYawRadians = 0.0
-                sceneManager.immersiveTargetYawRadians = 0.0
+            if !rs.hasInitializedPose {
+                rs.hasInitializedPose = true
+                sceneManager.mixedSpaceScale = 1.0
+                sceneManager.mixedSpaceTargetScale = 1.0
+                sceneManager.isMixedTabletopMode = false
+                sceneManager.snapImmersiveToPlayer()
+                sceneManager.immersiveFlyOffset = sceneManager.immersiveTargetFlyOffset
+                sceneManager.immersiveYawRadians = sceneManager.immersiveTargetYawRadians
             }
             container.transform = Transform(
                 scale: SIMD3<Float>(repeating: sceneManager.mixedSpaceScale),
@@ -90,13 +98,14 @@ struct ImmersiveWorldView: View {
             content.add(container)
 
             // 2a. Option 1 Auto-Facing Front Edge Pill (sits at front rim facing user, NEVER under feet, auto-hides inside!)
-            frontPillRoot.name = "TabletopFrontPillRoot"
-            frontPillRoot.removeFromParent()
-            content.add(frontPillRoot)
+            rs.frontPillRoot.name = "TabletopFrontPillRoot"
+            rs.frontPillRoot.isEnabled = false
+            rs.frontPillRoot.removeFromParent()
+            content.add(rs.frontPillRoot)
             mountFrontPill(attachments: attachments)
 
             // 2b. Invisible 360-degree hollow collision cage so grab-and-pull works smoothly in every direction
-            gestureTarget.name = "ImmersiveGestureTarget"
+            rs.gestureTarget.name = "ImmersiveGestureTarget"
             let d: Float = 40.0
             let span: Float = 82.0
             let thick: Float = 1.0
@@ -108,9 +117,9 @@ struct ImmersiveWorldView: View {
                 ShapeResource.generateBox(width: span, height: thick, depth: span).offsetBy(translation: SIMD3<Float>(0, -d, 0)),
                 ShapeResource.generateBox(width: span, height: thick, depth: span).offsetBy(translation: SIMD3<Float>(0,  d, 0))
             ]
-            gestureTarget.components.set(InputTargetComponent())
-            gestureTarget.components.set(CollisionComponent(shapes: walls))
-            content.add(gestureTarget)
+            rs.gestureTarget.components.set(InputTargetComponent())
+            rs.gestureTarget.components.set(CollisionComponent(shapes: walls))
+            content.add(rs.gestureTarget)
 
             // 2c. Mount SpatialWindowManager workspace at Apple HIG comfortable 1.48m reading distance
             windowRig.workspaceRoot.removeFromParent()
@@ -136,16 +145,16 @@ struct ImmersiveWorldView: View {
             let sun = DirectionalLight()
             sun.name = "ImmersiveSun"
             content.add(sun)
-            sunLight = sun
+            rs.sunLight = sun
 
             let fill = DirectionalLight()
             fill.name = "ImmersiveFillLight"
             fill.look(at: .zero, from: SIMD3<Float>(-16, 12, -14), relativeTo: nil)
             content.add(fill)
-            fillLight = fill
+            rs.fillLight = fill
             applySkyAndSun(force: true)
 
-            frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
+            rs.frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
                 let dt = Float(min(max(event.deltaTime, 0.001), 0.05))
                 let moveAlpha = 1.0 - exp(-12.5 * dt)
 
@@ -181,30 +190,34 @@ struct ImmersiveWorldView: View {
                     )
                 }
 
-                // 2. Query head pose for gaze-relative fly pad, Auto-Facing Front Pill, lazy-follow HUD & 3D pin scaling
+                // 2. Query head pose into non-ObservableObject RenderState (ZERO 90 Hz SwiftUI invalidation!)
                 var headWorldPos: SIMD3<Float>? = nil
-                if worldTracking.state == .running,
-                   let anchor = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) {
+                if rs.worldTracking.state == .running,
+                   let anchor = rs.worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) {
                     let m = anchor.originFromAnchorTransform
                     let hPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
                     headWorldPos = hPos
-                    latestHeadWorldPos = hPos
+                    rs.latestHeadWorldPos = hPos
                     let rawFwd = SIMD3<Float>(-m.columns.2.x, 0, -m.columns.2.z)
                     if simd_length(rawFwd) > 0.001 {
                         let fwd = simd_normalize(rawFwd)
-                        latestHeadForwardXZ = fwd
+                        rs.latestHeadForwardXZ = fwd
                         let hYaw = atan2(-fwd.x, -fwd.z)
                         sceneManager.latestHeadYawRadians = hYaw
                         if windowManager.hasStatusBarWindows {
                             windowRig.updateLazyFollowStatusBar(headPos: hPos, headForwardXZ: fwd, headYaw: hYaw)
                         }
                     }
+                    // Keep weather emitter centered smoothly above the user so rain/snow always falls around you
+                    if rs.weatherEmitterRoot.isEnabled {
+                        rs.weatherEmitterRoot.position = SIMD3<Float>(hPos.x, hPos.y + 5.8, hPos.z)
+                    }
                 }
 
-                // 3. Position Option 1 Auto-Facing Front Edge Pill (auto-hides cleanly when zoomed in / stepped inside!)
-                updateAutoFacingFrontPill(headPos: headWorldPos ?? latestHeadWorldPos)
+                // 3. Position Option 1 Auto-Facing Front Edge Pill (O(1) cached bounds; instant early-return at 1:1!)
+                updateAutoFacingFrontPill(headPos: headWorldPos ?? rs.latestHeadWorldPos)
 
-                // 4. Step auto-sleeping window springs, world beacon animations & 90 fps telemetry
+                // 4. Step auto-sleeping window springs, world beacon animations & 90 fps storm lightning pulse
                 windowRig.stepAnimations(
                     dt: dt,
                     manager: windowManager,
@@ -214,13 +227,20 @@ struct ImmersiveWorldView: View {
                 )
                 sceneManager.stepWorldAnimations(dt: dt)
 
+                rs.sunUpdateAccum += dt
+                let isStorm = sceneManager.effectiveWeather == .storm && sceneManager.weatherFxEnabled
+                if isStorm || rs.sunUpdateAccum >= 0.10 {
+                    rs.sunUpdateAccum = 0
+                    applySkyAndSun(force: false)
+                }
+
                 bridge.profiler.recordFrame(
                     deltaTime: event.deltaTime,
                     activeMeshes: sceneManager.activeEntitiesCount,
                     activeTriangles: sceneManager.activeTriangles,
                     pendingMeshes: sceneManager.pendingMeshCount,
                     isImmersive: !sceneManager.isMixedTabletopMode,
-                    xrayFilter: "\(sceneManager.xrayFilter.rawValue)|\(sceneManager.renderPipelineTag)",
+                    xrayFilter: sceneManager.cachedXrayPipelineTag,
                     maxY: (sceneManager.maxSubchunkY + 1) * 16
                 )
             }
@@ -337,158 +357,182 @@ struct ImmersiveWorldView: View {
                     let worldPt = sceneManager.worldCoordinates(
                         forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
                     )
-                    bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z)
+                    bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z, dim: sceneManager.currentDimension)
                     windowManager.open(.inspector)
                 }
         )
-        // 1-hand pinch & drag: Taskbar -> Window Bar -> Window Resize -> Front Pill -> World/Table Move
+        // 1-hand pinch & drag: Taskbar -> Window Bar -> Window Resize -> Front Pill -> World/Table Move (incremental deltas!)
         .simultaneousGesture(
             DragGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if activeWindowDragId == nil
-                        && activeWindowResizeId == nil
-                        && !isDraggingDockWorkspace
-                        && !isDraggingFrontPill
-                        && dragStartTargetOffset == nil {
+                    if rs.activeWindowDragId == nil
+                        && rs.activeWindowResizeId == nil
+                        && !rs.isDraggingDockWorkspace
+                        && !rs.isDraggingFrontPill
+                        && rs.lastDragTranslation == nil {
                         if SpatialWindowRig.isDockGrabEntity(value.entity) {
-                            isDraggingDockWorkspace = true
-                            dockDragStartWorkspacePos = windowRig.workspaceRoot.position
+                            rs.isDraggingDockWorkspace = true
+                            rs.dockDragStartWorkspacePos = windowRig.workspaceRoot.position
                             windowRig.isDraggingDock = true
                         } else if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
-                            activeWindowDragId = winId
+                            rs.activeWindowDragId = winId
                             windowManager.beginDrag(id: winId)
                         } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
-                            activeWindowResizeId = target.id
+                            rs.activeWindowResizeId = target.id
                             windowManager.beginResize(id: target.id, corner: target.corner)
                         } else if isFrontPillEntity(value.entity) {
-                            isDraggingFrontPill = true
-                            dragStartTargetOffset = sceneManager.immersiveTargetFlyOffset
-                        } else if !isRotatingWorld && !isMagnifyingWorld {
-                            dragStartTargetOffset = sceneManager.immersiveTargetFlyOffset
+                            rs.isDraggingFrontPill = true
+                            let d0 = value.convert(value.translation3D, from: .local, to: .scene)
+                            rs.lastDragTranslation = SIMD3<Float>(Float(d0.x), Float(d0.y), Float(d0.z))
+                        } else if !rs.isRotatingWorld && !rs.isMagnifyingWorld {
+                            let d0 = value.convert(value.translation3D, from: .local, to: .scene)
+                            rs.lastDragTranslation = SIMD3<Float>(Float(d0.x), Float(d0.y), Float(d0.z))
                         }
                     }
 
-                    if isDraggingDockWorkspace, let startWs = dockDragStartWorkspacePos {
+                    if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
                         let proposed = startWs + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
-                        windowRig.orbitWorkspace(around: latestHeadWorldPos, to: proposed, minRadius: 0.95, maxRadius: 2.55)
-                    } else if let winId = activeWindowDragId {
+                        windowRig.orbitWorkspace(around: rs.latestHeadWorldPos, to: proposed, minRadius: 0.95, maxRadius: 2.55)
+                    } else if let winId = rs.activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
                         windowRig.applyLiveTransforms(manager: windowManager)
-                    } else if let winId = activeWindowResizeId {
+                    } else if let winId = rs.activeWindowResizeId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateResize(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
                         windowRig.applyLiveTransforms(manager: windowManager)
-                    } else if isDraggingFrontPill, let start = dragStartTargetOffset {
-                        // Exact 1:1 physical hand movement when grabbing the Front Edge Pill!
+                    } else if rs.isDraggingFrontPill {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        sceneManager.immersiveTargetFlyOffset = start + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
-                    } else if !isRotatingWorld && !isMagnifyingWorld, let start = dragStartTargetOffset {
+                        let cur = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        let prev = rs.lastDragTranslation ?? cur
+                        rs.lastDragTranslation = cur
+                        sceneManager.immersiveTargetFlyOffset += (cur - prev)
+                    } else if !rs.isRotatingWorld && !rs.isMagnifyingWorld {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        let cur = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        let prev = rs.lastDragTranslation ?? cur
+                        let step = cur - prev
+                        rs.lastDragTranslation = cur
                         if sceneManager.mixedSpaceScale < 0.35 {
-                            // Calm 1:1 direct tabletop move when scaled as a miniature hologram
-                            sceneManager.immersiveTargetFlyOffset = start + delta * 1.15
+                            sceneManager.immersiveTargetFlyOffset += step * 1.15
                         } else {
-                            // Ergonomic 1:1 walk-inside grab-and-pull locomotion
-                            sceneManager.immersiveTargetFlyOffset = start + SIMD3<Float>(delta.x * 4.0, delta.y * 2.6, delta.z * 4.0)
+                            sceneManager.immersiveTargetFlyOffset += SIMD3<Float>(step.x * 4.0, step.y * 2.6, step.z * 4.0)
                         }
+                    } else {
+                        // Sync baseline while 2-hand gesture active so lifting 1 hand NEVER causes a jump!
+                        let d = value.convert(value.translation3D, from: .local, to: .scene)
+                        rs.lastDragTranslation = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
                     }
                 }
                 .onEnded { value in
-                    if isDraggingDockWorkspace {
-                        isDraggingDockWorkspace = false
-                        dockDragStartWorkspacePos = nil
+                    if rs.isDraggingDockWorkspace {
+                        rs.isDraggingDockWorkspace = false
+                        rs.dockDragStartWorkspacePos = nil
                         windowRig.isDraggingDock = false
-                    } else if let winId = activeWindowDragId {
+                    } else if let winId = rs.activeWindowDragId {
                         windowManager.endDrag(id: winId)
-                        activeWindowDragId = nil
-                    } else if let winId = activeWindowResizeId {
+                        rs.activeWindowDragId = nil
+                    } else if let winId = rs.activeWindowResizeId {
                         windowManager.endResize(id: winId)
-                        activeWindowResizeId = nil
-                    } else if isDraggingFrontPill {
-                        isDraggingFrontPill = false
-                    } else if !isRotatingWorld && !isMagnifyingWorld, dragStartTargetOffset != nil, sceneManager.mixedSpaceScale >= 0.35 {
-                        // Gentle comfort coast ONLY in full 1:1 walk-inside locomotion (never slides miniature tabletop!)
+                        rs.activeWindowResizeId = nil
+                    } else if rs.isDraggingFrontPill {
+                        rs.isDraggingFrontPill = false
+                    } else if !rs.isRotatingWorld && !rs.isMagnifyingWorld, rs.lastDragTranslation != nil, sceneManager.mixedSpaceScale >= 0.35 {
+                        // Gentle comfort coast ONLY in full 1:1 walk-inside locomotion
                         let pred = value.convert(value.predictedEndTranslation3D, from: .local, to: .scene)
                         let cur = value.convert(value.translation3D, from: .local, to: .scene)
                         let extra = SIMD3<Float>(Float(pred.x - cur.x), Float(pred.y - cur.y), Float(pred.z - cur.z))
                         let clampedCoast = simd_clamp(extra * 1.3, SIMD3<Float>(repeating: -1.6), SIMD3<Float>(repeating: 1.6))
                         sceneManager.immersiveTargetFlyOffset += clampedCoast
                     }
-                    dragStartTargetOffset = nil
+                    rs.lastDragTranslation = nil
                 }
         )
-        // 2-hand magnify: smoothly scale continuously from 0.005x miniature tabletop -> 1.0x walk-inside (zero culling!)
+        // 2-hand magnify: incremental ratio scaling around front focal pivot (composes cleanly with simultaneous rotate!)
         .simultaneousGesture(
             MagnifyGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if isReservedChromeOrPill(value.entity) { return }
-                    isMagnifyingWorld = true
-                    dragStartTargetOffset = nil
-                    if magnifyStartScale == nil {
-                        magnifyStartScale = sceneManager.mixedSpaceTargetScale
-                        magnifyStartOffset = sceneManager.immersiveTargetFlyOffset
-                        // Pivot around the ergonomic front focal point so zooming in pulls your base smoothly around you!
-                        magnifyPivotWorld = latestHeadWorldPos + latestHeadForwardXZ * 0.85 + SIMD3<Float>(0, -0.18, 0)
+                    rs.isMagnifyingWorld = true
+                    let curMag = max(Float(value.magnification), 0.05)
+                    if rs.lastMagnification == nil {
+                        rs.lastMagnification = curMag
+                        rs.magnifyPivotWorld = rs.latestHeadWorldPos + rs.latestHeadForwardXZ * 0.85 + SIMD3<Float>(0, -0.18, 0)
+                        return
                     }
-                    let baseScale = magnifyStartScale ?? sceneManager.mixedSpaceTargetScale
-                    let baseOffset = magnifyStartOffset ?? sceneManager.immersiveTargetFlyOffset
-                    let nextScale = min(max(baseScale * Float(value.magnification), 0.005), 1.0)
-                    let ratio = nextScale / max(baseScale, 0.0001)
+                    let prevMag = rs.lastMagnification ?? curMag
+                    rs.lastMagnification = curMag
+                    let stepRatio = curMag / max(prevMag, 0.05)
+                    let prevScale = sceneManager.mixedSpaceTargetScale
+                    let nextScale = min(max(prevScale * stepRatio, 0.005), 1.0)
+                    let appliedRatio = nextScale / max(prevScale, 0.0001)
                     sceneManager.mixedSpaceTargetScale = nextScale
-                    sceneManager.immersiveTargetFlyOffset = magnifyPivotWorld + (baseOffset - magnifyPivotWorld) * ratio
+                    sceneManager.immersiveTargetFlyOffset = rs.magnifyPivotWorld + (sceneManager.immersiveTargetFlyOffset - rs.magnifyPivotWorld) * appliedRatio
                 }
                 .onEnded { _ in
-                    isMagnifyingWorld = false
-                    magnifyStartScale = nil
-                    magnifyStartOffset = nil
+                    rs.isMagnifyingWorld = false
+                    rs.lastMagnification = nil
                 }
         )
-        // 2-hand rotate: smoothly pivot the tabletop / 1:1 base around Y without fighting drag or window chrome
+        // 2-hand rotate: incremental Y-axis rotation composing cleanly with simultaneous magnify!
         .simultaneousGesture(
             RotateGesture3D(constrainedToAxis: .y)
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if isReservedChromeOrPill(value.entity) { return }
-                    isRotatingWorld = true
-                    dragStartTargetOffset = nil
-                    if rotateStartYaw == nil {
-                        rotateStartYaw = sceneManager.immersiveTargetYawRadians
-                        rotateStartOffset = sceneManager.immersiveTargetFlyOffset
-                    }
+                    rs.isRotatingWorld = true
                     let sign: Double = value.rotation.axis.y >= 0 ? 1.0 : -1.0
-                    let deltaYaw = Float(value.rotation.angle.radians * sign)
-                    let rotQ = simd_quatf(angle: deltaYaw, axis: SIMD3<Float>(0, 1, 0))
-                    let startOffset = rotateStartOffset ?? sceneManager.immersiveTargetFlyOffset
-                    let pivot = (sceneManager.mixedSpaceScale < 0.35) ? startOffset : latestHeadWorldPos
-                    sceneManager.immersiveTargetYawRadians = (rotateStartYaw ?? 0.0) + deltaYaw
-                    sceneManager.immersiveTargetFlyOffset = pivot + rotQ.act(startOffset - pivot)
+                    let curAngle = Float(value.rotation.angle.radians * sign)
+                    let prevAngle = rs.lastRotateAngle ?? curAngle
+                    rs.lastRotateAngle = curAngle
+                    let stepYaw = curAngle - prevAngle
+                    guard abs(stepYaw) > 0.00001 else { return }
+                    let rotQ = simd_quatf(angle: stepYaw, axis: SIMD3<Float>(0, 1, 0))
+                    let curOffset = sceneManager.immersiveTargetFlyOffset
+                    let pivot = (sceneManager.mixedSpaceScale < 0.35) ? curOffset : rs.latestHeadWorldPos
+                    sceneManager.immersiveTargetYawRadians += stepYaw
+                    sceneManager.immersiveTargetFlyOffset = pivot + rotQ.act(curOffset - pivot)
                 }
                 .onEnded { _ in
-                    isRotatingWorld = false
-                    rotateStartYaw = nil
-                    rotateStartOffset = nil
+                    rs.isRotatingWorld = false
+                    rs.lastRotateAngle = nil
                 }
         )
         .onDisappear {
-            headAnchorTask?.cancel()
-            headAnchorTask = nil
-            let sessionToStop = arSession
+            rs.headAnchorTask?.cancel()
+            rs.headAnchorTask = nil
+            rs.skyLoadTask?.cancel()
+            rs.skyLoadTask = nil
+            let sessionToStop = rs.arSession
             Task { sessionToStop.stop() }
-            frameSub?.cancel()
-            frameSub = nil
+            rs.frameSub?.cancel()
+            rs.frameSub = nil
             windowRig.teardown()
-            frontPillRoot.removeFromParent()
-            frontPillGrabEntity = nil
+            rs.frontPillRoot.removeFromParent()
+            rs.frontPillGrabEntity = nil
             sceneManager.immersiveContainer.removeFromParent()
             sceneManager.isImmersiveOpen = false
             sceneManager.onToggleTabletopFullScale = nil
             sceneManager.onResetMixedTabletop = nil
+            windowManager.onRecenterWorkspace = nil
+            windowManager.setActiveMode(.tabletop)
             sceneManager.attachToDiorama()
+            bridge.sendCameraFocus(
+                dim: sceneManager.currentDimension,
+                x: 0, y: 8, z: 0,
+                immersive: false,
+                nearRadius: 8,
+                dhEnabled: false
+            )
+            // Digital Crown or system exit from FullScaleSpace: reopen Shared-Space TabletopVolume cleanly!
+            let wasIntentional = sceneManager.isIntentionalImmersiveDismiss
+            sceneManager.isIntentionalImmersiveDismiss = false
+            if !wasIntentional && !sceneManager.isTabletopOpen {
+                openWindow(id: "TabletopVolume")
+            }
         }
         .persistentSystemOverlays(.hidden)
     }
@@ -512,13 +556,13 @@ struct ImmersiveWorldView: View {
 
     private func mountFrontPill(attachments: RealityViewAttachments) {
         if let pillAtt = attachments.entity(for: Self.frontPillAttachmentId) {
-            if pillAtt.parent !== frontPillRoot {
-                frontPillRoot.addChild(pillAtt)
+            if pillAtt.parent !== rs.frontPillRoot {
+                rs.frontPillRoot.addChild(pillAtt)
             }
             pillAtt.position = .zero
             pillAtt.isEnabled = true
         }
-        if frontPillGrabEntity == nil {
+        if rs.frontPillGrabEntity == nil {
             // Subtle slim Apple HIG grab capsule positioned cleanly directly below the Front Edge Pill
             var mat = UnlitMaterial(color: UIColor(red: 0.65, green: 0.90, blue: 1.0, alpha: 1.0))
             mat.blending = .transparent(opacity: .init(scale: 0.48))
@@ -531,65 +575,80 @@ struct ImmersiveWorldView: View {
             grab.components.set(InputTargetComponent())
             grab.components.set(HoverEffectComponent())
             grab.collision = CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.24, 0.055, 0.04))])
-            frontPillRoot.addChild(grab)
-            frontPillGrabEntity = grab
+            rs.frontPillRoot.addChild(grab)
+            rs.frontPillGrabEntity = grab
         }
     }
 
     private func updateAutoFacingFrontPill(headPos: SIMD3<Float>) {
         let scale = sceneManager.mixedSpaceScale
-        let baseCenter = sceneManager.immersiveFlyOffset
-        let toHeadXZ = SIMD2<Float>(headPos.x - baseCenter.x, headPos.z - baseCenter.z)
-        let horizDist = simd_length(toHeadXZ)
+        // O(1) early-return in 1:1 walk-inside mode (ZERO entity tree traversal!)
+        guard scale <= 0.32 else {
+            if rs.frontPillRoot.isEnabled { rs.frontPillRoot.isEnabled = false }
+            return
+        }
 
-        // Compute the ACTUAL rendered world bounding box so the pill NEVER gets buried inside tall/wide bases!
-        let bounds = sceneManager.worldRoot.visualBounds(relativeTo: nil)
-        let ext = bounds.extents
-        let realHalfX = max(ext.x * 0.5, 0.25)
-        let realHalfZ = max(ext.z * 0.5, 0.25)
-        let dirXZ = horizDist > 0.05 ? (toHeadXZ / horizDist) : SIMD2<Float>(0, 1)
-        // Exact ray-projected extent of the bounding box toward the user's head + generous 16cm exterior clearance!
-        let projectedBoxExtent = abs(dirXZ.x) * realHalfX + abs(dirXZ.y) * realHalfZ
-        let boundsCenterXZ = SIMD2<Float>(bounds.center.x, bounds.center.z)
-        let distFromBoundsCenter = simd_length(SIMD2<Float>(headPos.x - boundsCenterXZ.x, headPos.z - boundsCenterXZ.y))
+        // Transform O(1) cached local chunk bounds (excluding tall alert beacons!) into room space
+        let rotY = simd_quatf(angle: sceneManager.immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0))
+        let baseCenterWorld: SIMD3<Float>
+        let halfLocalX: Float
+        let halfLocalZ: Float
+        let minWorldY: Float
+        if let localBox = sceneManager.cachedWorldChunkBounds {
+            let localCenter = localBox.center
+            let worldCenter = sceneManager.immersiveFlyOffset + rotY.act(localCenter * scale)
+            baseCenterWorld = worldCenter
+            halfLocalX = max(localBox.extents.x * 0.5 * scale, 0.25)
+            halfLocalZ = max(localBox.extents.z * 0.5 * scale, 0.25)
+            minWorldY = sceneManager.immersiveFlyOffset.y + localBox.min.y * scale
+        } else {
+            baseCenterWorld = sceneManager.immersiveFlyOffset
+            halfLocalX = 0.28
+            halfLocalZ = 0.28
+            minWorldY = sceneManager.immersiveFlyOffset.y - 0.12
+        }
 
-        // Auto-hide cleanly whenever zoomed in past tabletop (>0.32x) OR head enters/leans into the base!
-        let shouldShow = (scale <= 0.32) && (distFromBoundsCenter > projectedBoxExtent + 0.22)
-        frontPillRoot.isEnabled = shouldShow
-        guard shouldShow, horizDist > 0.05 else { return }
+        let toHeadXZ = SIMD2<Float>(headPos.x - baseCenterWorld.x, headPos.z - baseCenterWorld.z)
+        let distFromBoundsCenter = simd_length(toHeadXZ)
+        let dirXZ = distFromBoundsCenter > 0.05 ? (toHeadXZ / distFromBoundsCenter) : SIMD2<Float>(0, 1)
 
-        // Always place strictly OUTSIDE the outermost block facing the user, never clamped inside the model!
+        // Project head direction into container's local XZ axes so rotated AABBs never over-expand by 2x
+        let invRot = simd_quatf(angle: -sceneManager.immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0))
+        let localDir = invRot.act(SIMD3<Float>(dirXZ.x, 0, dirXZ.y))
+        let projectedBoxExtent = abs(localDir.x) * halfLocalX + abs(localDir.z) * halfLocalZ
+
+        let shouldShow = distFromBoundsCenter > (projectedBoxExtent + 0.22)
+        rs.frontPillRoot.isEnabled = shouldShow
+        guard shouldShow, distFromBoundsCenter > 0.05 else { return }
+
         let rimDist = min(projectedBoxExtent + 0.16, max(projectedBoxExtent + 0.08, distFromBoundsCenter - 0.42))
-        let pillX = boundsCenterXZ.x + dirXZ.x * rimDist
-        let pillZ = boundsCenterXZ.y + dirXZ.y * rimDist
-        // Position cleanly just below the tabletop front rim (clamped to comfortable chest/waist reach)
-        let preferredY = bounds.min.y - 0.05
+        let pillX = baseCenterWorld.x + dirXZ.x * rimDist
+        let pillZ = baseCenterWorld.z + dirXZ.y * rimDist
+        let preferredY = minWorldY - 0.05
         let pillY = min(max(preferredY, headPos.y - 0.52), headPos.y - 0.14)
 
-        frontPillRoot.position = SIMD3<Float>(pillX, pillY, pillZ)
+        rs.frontPillRoot.position = SIMD3<Float>(pillX, pillY, pillZ)
         let yaw = atan2(dirXZ.x, dirXZ.y)
         let tiltUp = simd_quatf(angle: -0.22, axis: SIMD3<Float>(1, 0, 0))
-        frontPillRoot.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)) * tiltUp
+        rs.frontPillRoot.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)) * tiltUp
     }
 
     private func toggleTabletopAndFullScale() {
         if sceneManager.mixedSpaceTargetScale < 0.45 {
-            // Smoothly expand from Tabletop miniature -> 1:1 Walk-Inside right around the user!
             sceneManager.mixedSpaceTargetScale = 1.0
             sceneManager.isMixedTabletopMode = false
             sceneManager.snapImmersiveToPlayer()
         } else {
-            // Smoothly shrink from 1:1 Walk-Inside -> ergonomic Passthrough Tabletop right in front of you!
             resetTabletopInFrontOfUser(immediate: false)
         }
     }
 
     private func resetTabletopInFrontOfUser(immediate: Bool) {
         let targetScale: Float = 0.022
-        let tablePos = latestHeadWorldPos + latestHeadForwardXZ * 1.18 + SIMD3<Float>(0, -0.32, 0)
+        let tablePos = rs.latestHeadWorldPos + rs.latestHeadForwardXZ * 1.18 + SIMD3<Float>(0, -0.32, 0)
         sceneManager.mixedSpaceTargetScale = targetScale
         sceneManager.immersiveTargetFlyOffset = tablePos
-        sceneManager.immersiveTargetYawRadians = atan2(-latestHeadForwardXZ.x, -latestHeadForwardXZ.z)
+        sceneManager.immersiveTargetYawRadians = atan2(-rs.latestHeadForwardXZ.x, -rs.latestHeadForwardXZ.z)
         sceneManager.isMixedTabletopMode = true
         if immediate {
             sceneManager.mixedSpaceScale = targetScale
@@ -606,25 +665,17 @@ struct ImmersiveWorldView: View {
     // MARK: - Head Tracking & Workspace Placement
 
     private func startHeadTrackingAndCenterWorkspace() {
-        headAnchorTask?.cancel()
-        headAnchorTask = Task { @MainActor in
+        rs.headAnchorTask?.cancel()
+        rs.headAnchorTask = Task { @MainActor in
             guard WorldTrackingProvider.isSupported else { return }
             do {
-                try await arSession.run([worldTracking])
+                try await rs.arSession.run([rs.worldTracking])
             } catch {
                 return
             }
             for _ in 0..<40 {
                 guard !Task.isCancelled else { return }
-                if worldTracking.state == .running, recenterWorkspaceToHead(immediate: true) {
-                    if !hasInitializedTablePose {
-                        hasInitializedTablePose = true
-                        // Enter 1:1 Walk-Inside right away when FullScaleSpace opens (Shared-Space Tabletop is TabletopVolume!)
-                        sceneManager.mixedSpaceScale = 1.0
-                        sceneManager.mixedSpaceTargetScale = 1.0
-                        sceneManager.isMixedTabletopMode = false
-                        sceneManager.snapImmersiveToPlayer()
-                    }
+                if rs.worldTracking.state == .running, recenterWorkspaceToHead(immediate: true) {
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(50))
@@ -634,8 +685,8 @@ struct ImmersiveWorldView: View {
 
     @discardableResult
     private func recenterWorkspaceToHead(immediate: Bool = false) -> Bool {
-        guard worldTracking.state == .running,
-              let anchor = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) else {
+        guard rs.worldTracking.state == .running,
+              let anchor = rs.worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) else {
             return false
         }
         let m = anchor.originFromAnchorTransform
@@ -643,8 +694,8 @@ struct ImmersiveWorldView: View {
         let rawForward = SIMD3<Float>(-m.columns.2.x, 0, -m.columns.2.z)
         guard simd_length(rawForward) > 0.001 else { return false }
         let fwd = simd_normalize(rawForward)
-        latestHeadWorldPos = headPos
-        latestHeadForwardXZ = fwd
+        rs.latestHeadWorldPos = headPos
+        rs.latestHeadForwardXZ = fwd
         let yaw = atan2(-fwd.x, -fwd.z)
 
         // Ergonomic Apple HIG 1.48m reading distance right in front of the user's natural line of sight
@@ -664,42 +715,46 @@ struct ImmersiveWorldView: View {
         let passthrough = sceneManager.usePassthrough
         let dim = sceneManager.currentDimension
 
-        // Always keep directional sun arc smoothly synced (including storm lightning flashes)
-        if let sun = sunLight {
+        // Always keep directional sun arc smoothly synced (including 90 fps storm lightning flashes!)
+        if let sun = rs.sunLight {
             let l = sceneManager.computeSunLighting(distance: 24.0)
             sun.light.intensity = l.intensity
             sun.light.color = l.color
             sun.look(at: .zero, from: l.pos, relativeTo: nil)
-            fillLight?.light.intensity = l.fillIntensity
-            fillLight?.light.color = l.fillColor
-            if force || lastAppliedShadows != shadows {
+            rs.fillLight?.light.intensity = l.fillIntensity
+            rs.fillLight?.light.color = l.fillColor
+            if force || rs.lastAppliedShadows != shadows {
                 sun.shadow = shadows ? DirectionalLightComponent.Shadow(maximumDistance: 36.0, depthBias: 0.35) : nil
             }
         }
 
-        // Only update Sky Dome texture or Weather ParticleEmitter when quantized bucket / weather / dim changes!
-        if force || lastAppliedPassthrough != passthrough || lastAppliedTimeBucket != bucket
-            || lastAppliedWeather != weather || lastAppliedDim != dim {
-            skyDome?.isEnabled = !passthrough
-            if let dome = skyDome,
-               let tex = SkyDomeBuilder.makeSkyTexture(forTicks: ticks, weather: weather, dimension: dim) {
-                var mat = UnlitMaterial(color: .white)
-                mat.faceCulling = .none
-                mat.color = .init(texture: .init(tex))
-                dome.model?.materials = [mat]
+        // Skip Sky Dome texture generation entirely in Passthrough mode; build asynchronously off-main-thread when Sky Dome is active!
+        if force || rs.lastAppliedPassthrough != passthrough || rs.lastAppliedTimeBucket != bucket
+            || rs.lastAppliedWeather != weather || rs.lastAppliedDim != dim {
+            rs.skyDome?.isEnabled = !passthrough
+            if !passthrough, let dome = rs.skyDome {
+                rs.skyLoadTask?.cancel()
+                rs.skyLoadTask = Task { @MainActor in
+                    guard let tex = await SkyDomeBuilder.makeSkyTextureAsync(forTicks: ticks, weather: weather, dimension: dim),
+                          !Task.isCancelled else { return }
+                    var mat = UnlitMaterial(color: .white)
+                    mat.faceCulling = .none
+                    mat.color = .init(texture: .init(tex))
+                    dome.model?.materials = [mat]
+                }
             }
         }
-        if force || lastAppliedWeather != weather || lastAppliedWeatherFx != fxOn || lastAppliedDim != dim {
+        if force || rs.lastAppliedWeather != weather || rs.lastAppliedWeatherFx != fxOn || rs.lastAppliedDim != dim {
             let activeW: WeatherKind = (fxOn && dim == 0) ? weather : .clear
-            SkyDomeBuilder.configureWeatherEmitter(on: weatherEmitterRoot, weather: activeW, isTabletop: false)
+            SkyDomeBuilder.configureWeatherEmitter(on: rs.weatherEmitterRoot, weather: activeW, isTabletop: false)
         }
 
-        lastAppliedTimeBucket = bucket
-        lastAppliedWeather = weather
-        lastAppliedWeatherFx = fxOn
-        lastAppliedShadows = shadows
-        lastAppliedPassthrough = passthrough
-        lastAppliedDim = dim
+        rs.lastAppliedTimeBucket = bucket
+        rs.lastAppliedWeather = weather
+        rs.lastAppliedWeatherFx = fxOn
+        rs.lastAppliedShadows = shadows
+        rs.lastAppliedPassthrough = passthrough
+        rs.lastAppliedDim = dim
     }
 }
 

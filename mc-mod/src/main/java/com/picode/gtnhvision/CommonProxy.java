@@ -44,7 +44,8 @@ public class CommonProxy {
     }
 
     public void serverStopping(FMLServerStoppingEvent event) {
-        if (hotReload != null) {
+        // Only tear down the SERVER engine here; in CLIENT mode exiting singleplayer must NOT kill ClientProxy.hotReload!
+        if (GTNHVisionConfig.mode == GTNHVisionConfig.BridgeMode.SERVER && hotReload != null) {
             hotReload.shutdown();
             hotReload = null;
         }

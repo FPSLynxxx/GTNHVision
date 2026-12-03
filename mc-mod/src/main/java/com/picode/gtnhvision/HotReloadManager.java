@@ -82,17 +82,20 @@ public final class HotReloadManager {
         GTNHVisionMod.LOG.info("Hot-reloading GTNHVision engine from {} ...", watchJar.getAbsolutePath());
         stopActiveEngine();
 
+        File tempCopy = null;
+        URLClassLoader loader = null;
+        IGtnhVisionEngine eng = null;
         try {
-            File tempCopy = File.createTempFile("gtnhvision-engine-", ".jar");
+            tempCopy = File.createTempFile("gtnhvision-engine-", ".jar");
             tempCopy.deleteOnExit();
             Files.copy(watchJar.toPath(), tempCopy.toPath(), StandardCopyOption.REPLACE_EXISTING);
 
-            URLClassLoader loader = new ChildFirstEngineLoader(
+            loader = new ChildFirstEngineLoader(
                     new URL[] {tempCopy.toURI().toURL()},
                     IGtnhVisionEngine.class.getClassLoader());
 
             Class<?> cls = Class.forName(engineClassName, true, loader);
-            IGtnhVisionEngine eng = (IGtnhVisionEngine) cls.getDeclaredConstructor().newInstance();
+            eng = (IGtnhVisionEngine) cls.getDeclaredConstructor().newInstance();
             eng.start(
                     GTNHVisionConfig.port,
                     GTNHVisionConfig.chunkRadius,
@@ -107,6 +110,15 @@ public final class HotReloadManager {
             GTNHVisionMod.LOG.info("GTNHVision hot-reload complete! ({})", engineClassName);
         } catch (Throwable t) {
             GTNHVisionMod.LOG.error("GTNHVision hot-reload FAILED", t);
+            if (eng != null) {
+                try { eng.stop(); } catch (Throwable ignored) {}
+            }
+            if (loader != null) {
+                try { loader.close(); } catch (IOException ignored) {}
+            }
+            if (tempCopy != null) {
+                tempCopy.delete();
+            }
             lastLoadedModified = modifiedTime; // Avoid spamming errors every second until next rebuild
         }
     }

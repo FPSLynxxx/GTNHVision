@@ -35,7 +35,6 @@ targets:
         NSLocalNetworkUsageDescription: "GTNH Vision connects over your local Wi-Fi network to stream real-time 3D world meshes from your GTNH 2.9.0 bridge."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-          NSAllowsArbitraryLoads: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.picode.avp.GTNHVision

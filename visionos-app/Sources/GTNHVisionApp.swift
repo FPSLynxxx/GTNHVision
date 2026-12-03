@@ -62,6 +62,11 @@ struct GTNHVisionApp: App {
     }
 }
 
+@MainActor
+private enum LegacyRedirectCoordinator {
+    static var hasRequestedTabletopOpen: Bool = false
+}
+
 private struct LegacySceneRedirectView: View {
     let sceneId: String
     @EnvironmentObject private var sceneManager: SceneManager
@@ -73,7 +78,10 @@ private struct LegacySceneRedirectView: View {
             .frame(width: 1, height: 1)
             .task {
                 try? await Task.sleep(for: .milliseconds(120))
-                if !sceneManager.isTabletopOpen && !sceneManager.isImmersiveOpen {
+                if !sceneManager.isTabletopOpen
+                    && !sceneManager.isImmersiveOpen
+                    && !LegacyRedirectCoordinator.hasRequestedTabletopOpen {
+                    LegacyRedirectCoordinator.hasRequestedTabletopOpen = true
                     openWindow(id: "TabletopVolume")
                 }
                 dismissWindow(id: sceneId)

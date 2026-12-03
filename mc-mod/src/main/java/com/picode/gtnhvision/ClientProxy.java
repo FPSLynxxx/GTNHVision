@@ -80,10 +80,22 @@ public class ClientProxy extends CommonProxy {
         }
     }
 
+    public static final class RawAtlasPixels {
+        public final int width;
+        public final int height;
+        public final int[] argb;
+
+        public RawAtlasPixels(int width, int height, int[] argb) {
+            this.width = width;
+            this.height = height;
+            this.argb = argb;
+        }
+    }
+
     /**
-     * Executed inside LaunchClassLoader so LWJGL3ify/Angelica GLStateManager hooks work safely.
+     * Direct GPU -> int[] ARGB readback in LaunchClassLoader, eliminating the ~750 MB 8K PNG encode -> decode round-trip!
      */
-    public static byte[] exportStitchedBlockAtlasFrame() {
+    public static RawAtlasPixels captureStitchedBlockAtlasPixels() {
         try {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc == null || mc.getTextureManager() == null) return null;
@@ -99,10 +111,7 @@ public class ClientProxy extends CommonProxy {
 
             ByteBuffer pixels = BufferUtils.createByteBuffer(width * height * 4);
             GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL12.GL_BGRA, GL11.GL_UNSIGNED_BYTE, pixels);
-
-            BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-            // Write straight into the image's backing int[] to avoid allocating an extra 256 MB temporary heap array!
-            int[] argb = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
+            int[] argb = new int[width * height];
             for (int i = 0; i < argb.length; i++) {
                 int b = pixels.get(i * 4) & 0xFF;
                 int g = pixels.get(i * 4 + 1) & 0xFF;
@@ -110,6 +119,23 @@ public class ClientProxy extends CommonProxy {
                 int a = pixels.get(i * 4 + 3) & 0xFF;
                 argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
             }
+            return new RawAtlasPixels(width, height, argb);
+        } catch (Throwable t) {
+            GTNHVisionMod.LOG.error("Failed to capture stitched TextureMap pixels", t);
+            return null;
+        }
+    }
+
+    /**
+     * Executed inside LaunchClassLoader so LWJGL3ify/Angelica GLStateManager hooks work safely.
+     */
+    public static byte[] exportStitchedBlockAtlasFrame() {
+        try {
+            RawAtlasPixels raw = captureStitchedBlockAtlasPixels();
+            if (raw == null) return null;
+            BufferedImage img = new BufferedImage(raw.width, raw.height, BufferedImage.TYPE_INT_ARGB);
+            int[] dst = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
+            System.arraycopy(raw.argb, 0, dst, 0, raw.argb.length);
 
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             ImageIO.write(img, "PNG", baos);
@@ -117,11 +143,11 @@ public class ClientProxy extends CommonProxy {
 
             GTNHVisionMod.LOG.info(
                     "Exported REAL stitched Minecraft+GTNH block atlas: {}x{} ({} KB PNG)",
-                    width,
-                    height,
+                    raw.width,
+                    raw.height,
                     pngBytes.length / 1024);
             return WireProtocol.encodeHelloAtlas(
-                    width, height, 16, Math.max(1, width / 16), "GTNH 2.9.0 (Live Client)", pngBytes);
+                    raw.width, raw.height, 16, Math.max(1, raw.width / 16), "GTNH 2.9.0 (Live Client)", pngBytes);
         } catch (Throwable t) {
             GTNHVisionMod.LOG.error("Failed to export stitched TextureMap atlas", t);
             return null;

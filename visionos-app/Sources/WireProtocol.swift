@@ -127,7 +127,7 @@ struct TelemetryTick: Codable, Equatable {
     let mspt: Float
     let nearSubchunks: Int
     let dhTiles: Int
-    let totalTriangles: Int
+    let totalTriangles: Int?
     let originX: Int
     let originY: Int
     let originZ: Int
@@ -228,16 +228,22 @@ struct InspectResult: Codable, Equatable {
 }
 
 enum WireDecoder {
+    static let maxVerticesPerSubchunk = 262_144
+    static let maxIndicesPerSubchunk = 786_432
+    static let maxAtlasPatchesPerFrame = 4_096
+
     static func decodeHeader(_ data: Data) -> (UInt8, Data)? {
         guard data.count >= 5 else { return nil }
-        let msgType = data[0]
-        let payloadLen = data.readUInt32LE(at: 1)
-        guard data.count >= 5 + Int(payloadLen) else { return nil }
-        return (msgType, data.subdata(in: 5..<(5 + Int(payloadLen))))
+        let s = data.startIndex
+        let msgType = data[s]
+        let payloadLen = Int(data.readUInt32LE(at: 1))
+        guard payloadLen >= 0, data.count >= 5 + payloadLen else { return nil }
+        return (msgType, data.subdata(in: (s + 5)..<(s + 5 + payloadLen)))
     }
 
     static func decodeHelloAtlas(_ payload: Data) -> HelloAtlasPacket? {
         guard payload.count >= 24 else { return nil }
+        let s = payload.startIndex
         var offset = 0
         let version = payload.readUInt32LE(at: offset); offset += 4
         let width = payload.readUInt32LE(at: offset); offset += 4
@@ -245,12 +251,12 @@ enum WireDecoder {
         let tilePx = payload.readUInt16LE(at: offset); offset += 2
         let tilesPerRow = payload.readUInt16LE(at: offset); offset += 2
         let nameLen = Int(payload.readUInt32LE(at: offset)); offset += 4
-        guard offset + nameLen + 4 <= payload.count else { return nil }
-        let nameData = payload.subdata(in: offset..<(offset + nameLen)); offset += nameLen
+        guard nameLen >= 0, nameLen <= 4096, offset + nameLen + 4 <= payload.count else { return nil }
+        let nameData = payload.subdata(in: (s + offset)..<(s + offset + nameLen)); offset += nameLen
         let worldName = String(data: nameData, encoding: .utf8) ?? "GTNH"
         let pngLen = Int(payload.readUInt32LE(at: offset)); offset += 4
-        guard offset + pngLen <= payload.count else { return nil }
-        let pngData = payload.subdata(in: offset..<(offset + pngLen))
+        guard pngLen >= 0, offset + pngLen <= payload.count else { return nil }
+        let pngData = payload.subdata(in: (s + offset)..<(s + offset + pngLen))
         return HelloAtlasPacket(
             protocolVersion: version,
             width: width,
@@ -270,13 +276,32 @@ enum WireDecoder {
             let cy = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian)
             let cz = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian)
             guard let layer = RenderLayer(rawValue: raw.load(fromByteOffset: 16, as: UInt8.self)) else { return nil }
-            let vCount = Int(raw.loadUnaligned(fromByteOffset: 17, as: UInt32.self).littleEndian)
-            let iCount = Int(raw.loadUnaligned(fromByteOffset: 21, as: UInt32.self).littleEndian)
+            let vCountRaw = raw.loadUnaligned(fromByteOffset: 17, as: UInt32.self).littleEndian
+            let iCountRaw = raw.loadUnaligned(fromByteOffset: 21, as: UInt32.self).littleEndian
+            guard vCountRaw <= UInt32(maxVerticesPerSubchunk),
+                  iCountRaw <= UInt32(maxIndicesPerSubchunk),
+                  iCountRaw % 3 == 0 else {
+                return nil
+            }
+            let vCount = Int(vCountRaw)
+            let iCount = Int(iCountRaw)
 
-            let isV2 = payload.count >= 25 + vCount * 36 + iCount * 4
+            let expectedV2 = 25 + vCount * 36 + iCount * 4
+            let expectedV1 = 25 + vCount * 32 + iCount * 4
+            let isV2: Bool
+            if payload.count == expectedV2 {
+                isV2 = true
+            } else if payload.count == expectedV1 {
+                isV2 = false
+            } else if payload.count > expectedV2 {
+                // Allow trailing padding only if full V2 fits cleanly
+                isV2 = true
+            } else if payload.count >= expectedV1 {
+                isV2 = false
+            } else {
+                return nil
+            }
             let stride = isV2 ? 36 : 32
-            let expectedBytes = 25 + vCount * stride + iCount * 4
-            guard payload.count >= expectedBytes else { return nil }
 
             var positions: [SIMD3<Float>] = []
             var normals: [SIMD3<Float>] = []
@@ -299,6 +324,11 @@ enum WireDecoder {
                 let nz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 20, as: UInt32.self).littleEndian)
                 let u = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 24, as: UInt32.self).littleEndian)
                 let v = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 28, as: UInt32.self).littleEndian)
+                guard px.isFinite, py.isFinite, pz.isFinite,
+                      nx.isFinite, ny.isFinite, nz.isFinite,
+                      u.isFinite, v.isFinite else {
+                    return nil
+                }
                 positions.append(SIMD3<Float>(px, py, pz))
                 normals.append(SIMD3<Float>(nx, ny, nz))
                 uvs.append(SIMD2<Float>(u, v))
@@ -313,13 +343,11 @@ enum WireDecoder {
                         let maxC = max(r, max(g, b))
                         let minC = min(r, min(g, b))
                         if maxC - minC <= 12 {
-                            // Strictly neutral grayscale snapping -> mathematically prevents reddish/pinkish color drift!
                             let avg = (r + g + b) / 3
                             let step = min(7, (avg + 18) / 36)
                             let q = min(255, step * 36 + (step == 7 ? 3 : 0))
                             colors.append((q << 16) | (q << 8) | q)
                         } else {
-                            // Centered rounding per channel preserves copper, grass, ore & dyed block hues cleanly
                             let qr = min(255, ((r + 16) / 32) * 32)
                             let qg = min(255, ((g + 16) / 32) * 32)
                             let qb = min(255, ((b + 16) / 32) * 32)
@@ -336,7 +364,9 @@ enum WireDecoder {
             var indices: [UInt32] = []
             indices.reserveCapacity(iCount)
             for _ in 0..<iCount {
-                indices.append(raw.loadUnaligned(fromByteOffset: off, as: UInt32.self).littleEndian)
+                let idx = raw.loadUnaligned(fromByteOffset: off, as: UInt32.self).littleEndian
+                guard idx < vCountRaw else { return nil }
+                indices.append(idx)
                 off += 4
             }
 
@@ -355,10 +385,11 @@ enum WireDecoder {
 
     static func decodeAtlasTilePatches(_ payload: Data) -> [AtlasTilePatch] {
         guard payload.count >= 2 else { return [] }
-        let count = Int(payload.readUInt16LE(at: 0))
+        let s = payload.startIndex
+        let count = min(Int(payload.readUInt16LE(at: 0)), maxAtlasPatchesPerFrame)
         var offset = 2
         var patches: [AtlasTilePatch] = []
-        patches.reserveCapacity(count)
+        patches.reserveCapacity(min(count, 256))
         for _ in 0..<count {
             guard offset + 12 <= payload.count else { break }
             let dx = Int(payload.readUInt16LE(at: offset)); offset += 2
@@ -367,7 +398,7 @@ enum WireDecoder {
             let h = Int(payload.readUInt16LE(at: offset)); offset += 2
             let pngLen = Int(payload.readUInt32LE(at: offset)); offset += 4
             guard pngLen > 0, offset + pngLen <= payload.count else { break }
-            let png = payload.subdata(in: offset..<(offset + pngLen))
+            let png = payload.subdata(in: (s + offset)..<(s + offset + pngLen))
             offset += pngLen
             patches.append(AtlasTilePatch(destX: dx, destY: dy, width: w, height: h, pngData: png))
         }
@@ -377,7 +408,7 @@ enum WireDecoder {
     static func decodeMeshUnload(_ payload: Data) -> MeshUnloadPacket? {
         guard payload.count >= 17 else { return nil }
         return MeshUnloadPacket(
-            kind: payload[0],
+            kind: payload[payload.startIndex],
             dim: payload.readInt32LE(at: 1),
             x: payload.readInt32LE(at: 5),
             yOrTier: payload.readInt32LE(at: 9),
@@ -471,14 +502,16 @@ enum WireDecoder {
 
 private extension Data {
     func readUInt16LE(at offset: Int) -> UInt16 {
-        UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+        let i = startIndex + offset
+        return UInt16(self[i]) | (UInt16(self[i + 1]) << 8)
     }
 
     func readUInt32LE(at offset: Int) -> UInt32 {
-        UInt32(self[offset])
-            | (UInt32(self[offset + 1]) << 8)
-            | (UInt32(self[offset + 2]) << 16)
-            | (UInt32(self[offset + 3]) << 24)
+        let i = startIndex + offset
+        return UInt32(self[i])
+            | (UInt32(self[i + 1]) << 8)
+            | (UInt32(self[i + 2]) << 16)
+            | (UInt32(self[i + 3]) << 24)
     }
 
     func readInt32LE(at offset: Int) -> Int32 {

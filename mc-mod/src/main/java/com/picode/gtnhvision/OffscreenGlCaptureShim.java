@@ -117,11 +117,14 @@ public final class OffscreenGlCaptureShim {
     }
 
     public static void release() {
-        if (framebuffer != null) {
-            framebuffer.deleteFramebuffer();
-            framebuffer = null;
-        }
+        Framebuffer fb = framebuffer;
+        framebuffer = null;
         blackPixels = null;
         whitePixels = null;
+        if (fb != null) {
+            try {
+                fb.deleteFramebuffer();
+            } catch (Throwable ignored) {}
+        }
     }
 }

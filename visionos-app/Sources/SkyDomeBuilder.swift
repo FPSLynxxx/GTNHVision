@@ -8,6 +8,20 @@ import simd
 @MainActor
 enum SkyDomeBuilder {
     private static var cachedTextures: [String: TextureResource] = [:]
+    private static var cacheOrder: [String] = []
+    private static let maxCachedTextures = 16
+
+    static func cacheKey(forTicks ticks: Float, weather: WeatherKind, dimension: Int32 = 0) -> (key: String, bucket: Int) {
+        let wrapped = ticks.truncatingRemainder(dividingBy: 24000.0)
+        let normTicks = wrapped < 0 ? wrapped + 24000.0 : wrapped
+        let bucket = Int(round(normTicks / 1500.0)) % 16
+
+        let dimTheme: String
+        if dimension == -1 { dimTheme = "nether" }
+        else if dimension == 1 || dimension < -1 { dimTheme = "space" }
+        else { dimTheme = "ow_b\(bucket)_\(weather.rawValue)" }
+        return (dimTheme, bucket)
+    }
 
     static func makeSkyTexture(for time: TimeOfDay, dimension: Int32 = 0) -> TextureResource? {
         let ticks: Float
@@ -20,20 +34,50 @@ enum SkyDomeBuilder {
     }
 
     /// Generates & caches continuous-cycle equirectangular sky dome textures quantized into 16 smooth solar buckets
-    /// (`1500` ticks = 1.5 in-game hours per bucket) × weather so real-time day/night cycles run at locked 90 fps!
+    /// (`1500` ticks = 1.5 in-game hours per bucket) × weather. Prefer `makeSkyTextureAsync` at runtime to avoid main-thread stalls.
     static func makeSkyTexture(forTicks ticks: Float, weather: WeatherKind, dimension: Int32 = 0) -> TextureResource? {
-        let wrapped = ticks.truncatingRemainder(dividingBy: 24000.0)
-        let normTicks = wrapped < 0 ? wrapped + 24000.0 : wrapped
-        let bucket = Int(round(normTicks / 1500.0)) % 16
-
-        let dimTheme: String
-        if dimension == -1 { dimTheme = "nether" }
-        else if dimension == 1 || dimension < -1 { dimTheme = "space" }
-        else { dimTheme = "ow_b\(bucket)_\(weather.rawValue)" }
-
+        let (dimTheme, bucket) = cacheKey(forTicks: ticks, weather: weather, dimension: dimension)
         if let cached = cachedTextures[dimTheme] {
             return cached
         }
+        guard let cgImage = renderSkyCGImage(bucket: bucket, weather: weather, dimension: dimension) else {
+            return nil
+        }
+        return insertTexture(cgImage: cgImage, key: dimTheme)
+    }
+
+    /// Async off-main-thread sky dome texture builder so solar bucket transitions never stall 90 fps stereo rendering.
+    static func makeSkyTextureAsync(forTicks ticks: Float, weather: WeatherKind, dimension: Int32 = 0) async -> TextureResource? {
+        let (dimTheme, bucket) = cacheKey(forTicks: ticks, weather: weather, dimension: dimension)
+        if let cached = cachedTextures[dimTheme] {
+            return cached
+        }
+        let cgImage: CGImage? = await Task.detached(priority: .utility) {
+            Self.renderSkyCGImage(bucket: bucket, weather: weather, dimension: dimension)
+        }.value
+        guard let cgImage else { return nil }
+        if let cached = cachedTextures[dimTheme] {
+            return cached
+        }
+        return insertTexture(cgImage: cgImage, key: dimTheme)
+    }
+
+    private static func insertTexture(cgImage: CGImage, key: String) -> TextureResource? {
+        guard let tex = try? TextureResource(image: cgImage, options: .init(semantic: .color)) else {
+            return nil
+        }
+        if cachedTextures[key] == nil {
+            cacheOrder.append(key)
+        }
+        cachedTextures[key] = tex
+        while cacheOrder.count > maxCachedTextures {
+            let oldest = cacheOrder.removeFirst()
+            cachedTextures.removeValue(forKey: oldest)
+        }
+        return tex
+    }
+
+    nonisolated private static func renderSkyCGImage(bucket: Int, weather: WeatherKind, dimension: Int32) -> CGImage? {
         let w = 512
         let h = 256
         var pixels = [UInt8](repeating: 255, count: w * h * 4)
@@ -41,12 +85,18 @@ enum SkyDomeBuilder {
         let bucketTicks = Float(bucket) * 1500.0
         let angle = (bucketTicks / 24000.0) * Float.pi * 2.0
         let sunElev = sin(angle) // +1 noon (6000), 0 sunrise/sunset (0/12000), -1 midnight (18000)
+        // Smooth 3D solar direction on the east-west celestial arc (zero horizon discontinuity)
+        let sunDir = simd_normalize(SIMD3<Float>(cos(angle), sunElev, 0.18))
+        let moonDir = -sunDir
         let overcast: Float = (weather == .storm ? 0.72 : (weather == .rain || weather == .snow ? 0.48 : 0.0))
 
         for y in 0..<h {
             // v = 0 at zenith (top), v = 1 at nadir (bottom); horizon is v = 0.5
             let v = Float(y) / Float(h - 1)
             let elev = (0.5 - v) * 2.0 // +1 zenith, 0 horizon, -1 nadir
+            let theta = v * Float.pi
+            let sinTheta = sin(theta)
+            let cosTheta = cos(theta)
 
             for x in 0..<w {
                 let u = Float(x) / Float(w - 1)
@@ -70,7 +120,9 @@ enum SkyDomeBuilder {
                     }
                     r = sr; g = sg; b = sb
                 } else {
-                    (r, g, b) = continuousSkyColor(u: u, elev: elev, sunElev: sunElev, angle: angle, overcast: overcast, x: x, y: y)
+                    let phi = u * Float.pi * 2.0
+                    let rayDir = SIMD3<Float>(sinTheta * cos(phi), cosTheta, sinTheta * sin(phi))
+                    (r, g, b) = continuousSkyColor(rayDir: rayDir, sunDir: sunDir, moonDir: moonDir, elev: elev, sunElev: sunElev, overcast: overcast, x: x, y: y)
                 }
                 let idx = (y * w + x) * 4
                 pixels[idx] = UInt8(clamping: Int(r * 255.0))
@@ -98,13 +150,7 @@ enum SkyDomeBuilder {
               ) else {
             return nil
         }
-
-        let tex = try? TextureResource(image: cgImage, options: .init(semantic: .color))
-        if let tex {
-            if cachedTextures.count > 24 { cachedTextures.removeAll() }
-            cachedTextures[dimTheme] = tex
-        }
-        return tex
+        return cgImage
     }
 
     /// Lightweight 90 fps RealityKit weather emitter (`ParticleEmitterComponent`) for Rain / Storm / Snow.
@@ -120,18 +166,26 @@ enum SkyDomeBuilder {
         emitter.emitterShapeSize = SIMD3<Float>(span, 0.05, span)
         emitter.birthLocation = .surface
         emitter.mainEmitter.birthRate = (weather == .storm ? 320 : (weather == .rain ? 190 : 120))
-        emitter.mainEmitter.lifeSpan = isTabletop ? 1.1 : 2.2
-        emitter.mainEmitter.size = isTabletop ? (weather == .snow ? 0.008 : 0.005) : (weather == .snow ? 0.06 : 0.035)
-        emitter.speed = isTabletop ? (weather == .snow ? 0.45 : 2.2) : (weather == .snow ? 1.8 : 9.5)
+        // Ensure snow reaches floor/eye level cleanly in 1:1 immersive mode (spawns ~6m above head)
+        if weather == .snow {
+            emitter.mainEmitter.lifeSpan = isTabletop ? 2.2 : 5.5
+            emitter.speed = isTabletop ? 0.55 : 1.85
+            emitter.mainEmitter.size = isTabletop ? 0.008 : 0.055
+        } else {
+            emitter.mainEmitter.lifeSpan = isTabletop ? 1.1 : 2.2
+            emitter.speed = isTabletop ? 2.2 : 9.5
+            emitter.mainEmitter.size = isTabletop ? 0.005 : 0.035
+        }
         entity.components.set(emitter)
         entity.isEnabled = true
     }
 
-    private static func continuousSkyColor(
-        u: Float,
+    nonisolated private static func continuousSkyColor(
+        rayDir: SIMD3<Float>,
+        sunDir: SIMD3<Float>,
+        moonDir: SIMD3<Float>,
         elev: Float,
         sunElev: Float,
-        angle: Float,
         overcast: Float,
         x: Int,
         y: Int
@@ -164,17 +218,28 @@ enum SkyDomeBuilder {
             b = mix(b, luma * 1.05, overcast)
         }
 
-        // Moving Sun disc along the solar arc
+        // Smooth 3D angular Sun disc along the continuous celestial arc
         if elev >= -0.05 && sunElev > -0.15 && overcast < 0.65 {
-            let sunU: Float = cos(angle) >= 0 ? 0.25 : 0.75
-            let du = min(abs(u - sunU), 1.0 - abs(u - sunU))
-            let de = elev - max(0.02, sunElev * 0.85)
-            let dist = sqrt(du * du * 4.0 + de * de)
-            if dist < 0.085 {
-                let s = max(0.0, 1.0 - dist / 0.085) * (1.0 - overcast)
-                r = min(1.0, r + s * 0.68)
-                g = min(1.0, g + s * 0.58)
-                b = min(1.0, b + s * 0.34)
+            let cosAng = max(-1.0, min(1.0, simd_dot(rayDir, sunDir)))
+            let ang = acos(cosAng)
+            if ang < 0.16 {
+                let s = max(0.0, 1.0 - ang / 0.16) * (1.0 - overcast)
+                let core = s * s
+                r = min(1.0, r + core * 0.72)
+                g = min(1.0, g + core * 0.60)
+                b = min(1.0, b + core * 0.34)
+            }
+        }
+
+        // Smooth 3D angular Moon disc on the opposite celestial hemisphere
+        if elev >= 0.0 && nightFactor > 0.15 && overcast < 0.55 {
+            let cosAng = max(-1.0, min(1.0, simd_dot(rayDir, moonDir)))
+            let ang = acos(cosAng)
+            if ang < 0.09 {
+                let m = max(0.0, 1.0 - ang / 0.09) * nightFactor * (1.0 - overcast)
+                r = min(1.0, mix(r, 0.90, m))
+                g = min(1.0, mix(g, 0.94, m))
+                b = min(1.0, mix(b, 1.00, m))
             }
         }
 
@@ -196,94 +261,12 @@ enum SkyDomeBuilder {
         let mesh = MeshResource.generateSphere(radius: 120.0)
         var mat = UnlitMaterial(color: .white)
         mat.faceCulling = .none
-        if let tex = makeSkyTexture(for: .day) {
-            mat.color = .init(texture: .init(tex))
-        }
         let dome = ModelEntity(mesh: mesh, materials: [mat])
         dome.name = "ProceduralSkyDome"
         return dome
     }
 
-    private static func skyColor(u: Float, elev: Float, time: TimeOfDay, x: Int, y: Int) -> (Float, Float, Float) {
-        let up = max(0.0, elev)
-        let down = max(0.0, -elev)
-
-        switch time {
-        case .day:
-            if elev >= 0 {
-                // Classic crisp Minecraft sky blue -> bright misty horizon
-                let t = pow(up, 0.55)
-                var r = mix(0.74, 0.30, t)
-                var g = mix(0.86, 0.58, t)
-                var b = mix(0.98, 0.98, t)
-                // Warm sun disc near u=0.25, elev=0.45
-                let du = min(abs(u - 0.25), 1.0 - abs(u - 0.25))
-                let de = elev - 0.45
-                let dist = sqrt(du * du * 4.0 + de * de)
-                if dist < 0.08 {
-                    let s = max(0.0, 1.0 - dist / 0.08)
-                    r = min(1.0, r + s * 0.65)
-                    g = min(1.0, g + s * 0.58)
-                    b = min(1.0, b + s * 0.35)
-                }
-                return (r, g, b)
-            } else {
-                let t = pow(down, 0.6)
-                return (mix(0.68, 0.22, t), mix(0.78, 0.28, t), mix(0.90, 0.36, t))
-            }
-
-        case .sunset:
-            if elev >= 0 {
-                let t = pow(up, 0.5)
-                var r = mix(0.96, 0.18, t)
-                var g = mix(0.46, 0.14, t)
-                var b = mix(0.24, 0.36, t)
-                let du = min(abs(u - 0.20), 1.0 - abs(u - 0.20))
-                let de = elev - 0.12
-                let dist = sqrt(du * du * 4.0 + de * de)
-                if dist < 0.10 {
-                    let s = max(0.0, 1.0 - dist / 0.10)
-                    r = min(1.0, r + s * 0.55)
-                    g = min(1.0, g + s * 0.48)
-                    b = min(1.0, b + s * 0.20)
-                }
-                return (r, g, b)
-            } else {
-                let t = pow(down, 0.55)
-                return (mix(0.55, 0.10, t), mix(0.28, 0.08, t), mix(0.24, 0.14, t))
-            }
-
-        case .night:
-            if elev >= 0 {
-                let t = pow(up, 0.5)
-                var r = mix(0.08, 0.02, t)
-                var g = mix(0.11, 0.03, t)
-                var b = mix(0.22, 0.08, t)
-                // Deterministic crisp starfield
-                let h = (x &* 374761393) ^ (y &* 668265263)
-                let hash = ((h ^ (h >> 13)) &* 1274126177) & 0xFFF
-                if hash > 4075 && up > 0.08 {
-                    let star: Float = hash > 4088 ? 0.92 : 0.55
-                    r = max(r, star)
-                    g = max(g, star)
-                    b = max(b, min(1.0, star + 0.08))
-                }
-                // Moon disc
-                let du = min(abs(u - 0.72), 1.0 - abs(u - 0.72))
-                let de = elev - 0.42
-                let dist = sqrt(du * du * 4.0 + de * de)
-                if dist < 0.055 {
-                    return (0.90, 0.94, 1.0)
-                }
-                return (r, g, b)
-            } else {
-                let t = pow(down, 0.6)
-                return (mix(0.06, 0.01, t), mix(0.08, 0.02, t), mix(0.15, 0.04, t))
-            }
-        }
-    }
-
-    private static func mix(_ a: Float, _ b: Float, _ t: Float) -> Float {
+    nonisolated private static func mix(_ a: Float, _ b: Float, _ t: Float) -> Float {
         a + (b - a) * t
     }
 }

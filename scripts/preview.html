@@ -1648,7 +1648,7 @@ class PreviewWindowManager {
         const r = state.inspected;
         strip.innerHTML = r
           ? `<span style="color:var(--accent-cyan);font-weight:700;">⬡ ${escapeHtml(r.name)}</span>
-             <span style="color:var(--text-secondary);">(${r.x}, ${r.y}, ${r.z})</span>
+             <span style="color:var(--text-secondary);">(${safeInt(r.x)}, ${safeInt(r.y)}, ${safeInt(r.z)})</span>
              <button class="small cyan" data-act="fly">Fly</button>
              <button class="win-chrome-btn cyan-btn" data-act="unpin" title="Unpin HUD">✕</button>`
           : `<span style="color:var(--text-secondary);">⬡ Click any block to inspect</span>
@@ -1971,6 +1971,17 @@ function buildControlsBody() {
   return wrap;
 }
 
+function safeInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
+
+function safeBase64Png(str) {
+  if (typeof str !== 'string' || str.length === 0 || str.length > 8 * 1024 * 1024) return null;
+  const cleaned = str.replace(/\s+/g, '');
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) ? cleaned : null;
+}
+
 function buildInspectorBody() {
   const wrap = document.createElement('div');
   wrap.className = 'inspector-body';
@@ -1979,15 +1990,13 @@ function buildInspectorBody() {
     wrap.innerHTML = `<div class="inspector-stage"><div class="inspector-status">Click any block to inspect its 1:1 WAILA tooltip</div></div>`;
     return wrap;
   }
-  const hasImg = typeof r.wailaImage === 'string' && r.wailaImage.length > 0;
+  const safeImg = safeBase64Png(r.wailaImage);
   wrap.innerHTML = `
-    <div class="inspector-stage">
-      ${hasImg
-        ? `<img src="data:image/png;base64,${r.wailaImage}" alt="WAILA tooltip" draggable="false" />`
-        : `<div class="inspector-status">${escapeHtml(r.wailaError ? `WAILA capture failed: ${r.wailaError}` : 'Waiting for 1:1 WAILA tooltip…')}</div>`}
+    <div class="inspector-stage" data-stage="1">
+      ${safeImg ? '' : `<div class="inspector-status">${escapeHtml(r.wailaError ? `WAILA capture failed: ${r.wailaError}` : 'Waiting for 1:1 WAILA tooltip…')}</div>`}
     </div>
     <div class="row" style="justify-content:space-between;">
-      <span style="font-size:11.5px;color:var(--text-secondary);font-family:ui-monospace,monospace;">${r.x}, ${r.y}, ${r.z}</span>
+      <span style="font-size:11.5px;color:var(--text-secondary);font-family:ui-monospace,monospace;">${safeInt(r.x)}, ${safeInt(r.y)}, ${safeInt(r.z)}</span>
       <div class="row" style="gap:6px;">
         <button id="insp-dup-lock" class="small cyan" title="Duplicate and lock to this block without locking WAILA">🔒 Duplicate &amp; Lock</button>
         <button id="insp-pin3d" class="small" title="Pin an independent 3D copy tethered above this block">📍 Pin 3D</button>
@@ -1995,9 +2004,16 @@ function buildInspectorBody() {
       </div>
     </div>
   `;
+  if (safeImg) {
+    const imgEl = document.createElement('img');
+    imgEl.src = 'data:image/png;base64,' + safeImg;
+    imgEl.alt = 'WAILA tooltip';
+    imgEl.draggable = false;
+    wrap.querySelector('[data-stage="1"]').appendChild(imgEl);
+  }
   wrap.querySelector('#insp-dup-lock').onclick = () => pinInspectorCopyIn3D(r, true);
   wrap.querySelector('#insp-pin3d').onclick = () => pinInspectorCopyIn3D(r, false);
-  wrap.querySelector('#insp-fly').onclick = () => flyToBlock(r.x, r.y, r.z);
+  wrap.querySelector('#insp-fly').onclick = () => flyToBlock(safeInt(r.x), safeInt(r.y), safeInt(r.z));
   return wrap;
 }
 
@@ -2037,7 +2053,7 @@ function buildAlertsBody() {
         <span class="alert-dot ${a.severity === 'fault' ? 'fault' : 'maintenance'}"></span>
         <div class="alert-meta">
           <div class="alert-label">${a.kind === 'powerfail' ? '⚡ ' : ''}${escapeHtml(a.label)}</div>
-          <div class="alert-detail">${escapeHtml(a.detail)} · ${a.x}, ${a.y}, ${a.z}</div>
+          <div class="alert-detail">${escapeHtml(a.detail)} · ${safeInt(a.x)}, ${safeInt(a.y)}, ${safeInt(a.z)}</div>
         </div>
         <button class="small">Fly</button>
       `;
@@ -2164,6 +2180,7 @@ function renderPinnedCard(item) {
     : `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(titleText)}</span>
        <button class="win-chrome-btn" data-act="rename" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Rename card">✎</button>`;
 
+  const safeImg = safeBase64Png(r.wailaImage);
   const bodyHtml = isInvalid
     ? `<div class="invalid-banner">
          <div class="invalid-banner-title">⛔ Pinned Block Invalid</div>
@@ -2173,23 +2190,28 @@ function renderPinnedCard(item) {
            <button class="small danger" data-act="remove" style="flex:1;">🗑 Remove</button>
          </div>
        </div>`
-    : (hasImg
-        ? `<img src="data:image/png;base64,${r.wailaImage}" alt="Locked WAILA" />`
-        : `<div style="font-size:11px;color:var(--text-secondary);">No WAILA image</div>`);
+    : (safeImg ? '' : `<div style="font-size:11px;color:var(--text-secondary);">No WAILA image</div>`);
 
   item.el.innerHTML = `
     <div class="pinned-3d-header" style="${item.floatingLocked ? 'cursor:grab;' : ''}">
       <span style="color:${isInvalid ? 'var(--accent-red)' : 'var(--accent-cyan)'};">${isInvalid ? '⚠' : (item.floatingLocked ? '🔒' : '📍')}</span>
       ${headerTitleHtml}
-      <span style="font-size:10px;color:var(--text-secondary);font-family:monospace;">${r.x},${r.y},${r.z}</span>
+      <span style="font-size:10px;color:var(--text-secondary);font-family:monospace;">${safeInt(r.x)},${safeInt(r.y)},${safeInt(r.z)}</span>
       <button class="win-chrome-btn cyan-btn" data-act="teleport" style="height:22px;padding:0 7px;font-size:10px;" title="Teleport camera directly to this block">◎ Teleport</button>
       <button class="win-chrome-btn cyan-btn" data-act="toggle-tether" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Toggle 3D tether vs floating">${item.floatingLocked ? '📍' : '🔓'}</button>
       <button class="win-chrome-btn close-btn" data-act="close" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;">✕</button>
     </div>
-    <div class="pinned-3d-body">
+    <div class="pinned-3d-body" data-pbody="1">
       ${bodyHtml}
     </div>
   `;
+  if (!isInvalid && safeImg) {
+    const imgEl = document.createElement('img');
+    imgEl.src = 'data:image/png;base64,' + safeImg;
+    imgEl.alt = 'Locked WAILA';
+    imgEl.draggable = false;
+    item.el.querySelector('[data-pbody="1"]').appendChild(imgEl);
+  }
 
   if (item.editingTitle) {
     const inp = item.el.querySelector('[data-act="rename-input"]');
@@ -2511,15 +2533,19 @@ function handleBinaryFrame(buf) {
   if (buf.byteLength < 5 + payloadLen) return;
 
   if (msgType === 0x01) {
+    if (payloadLen < 24) return;
+    const frameEnd = 5 + payloadLen;
     let off = 5;
     off += 4; // version
     const width = view.getUint32(off, true); off += 4;
     const height = view.getUint32(off, true); off += 4;
     off += 4; // tilePx + tpr
     const nameLen = view.getUint32(off, true); off += 4;
+    if (nameLen > 4096 || off + nameLen + 4 > frameEnd) return;
     state.worldName = new TextDecoder().decode(new Uint8Array(buf, off, nameLen)); off += nameLen;
 
     const pngLen = view.getUint32(off, true); off += 4;
+    if (pngLen === 0 || off + pngLen > frameEnd) return;
     const pngBytes = new Uint8Array(buf, off, pngLen);
     const blob = new Blob([pngBytes], { type: 'image/png' });
     const objUrl = URL.createObjectURL(blob);
@@ -2556,6 +2582,7 @@ function handleBinaryFrame(buf) {
 
   } else if (msgType === 0x02) {
     // NEAR_SUBCHUNK_MESH (25-byte header: dim, cx, cy, cz, layer, vCount, iCount)
+    if (payloadLen < 25) return;
     let off = 5;
     const dim = view.getInt32(off, true); off += 4;
     const cx = view.getInt32(off, true); off += 4;
@@ -2564,6 +2591,7 @@ function handleBinaryFrame(buf) {
     const layer = view.getUint8(off); off += 1;
     const vertexCount = view.getUint32(off, true); off += 4;
     const indexCount = view.getUint32(off, true); off += 4;
+    if (vertexCount > 262144 || indexCount > 786432 || (indexCount % 3) !== 0) return;
 
     const key = `${dim}:${cx}:${cy}:${cz}:${layer}`;
     const existing = state.meshes.get(key);
@@ -2577,6 +2605,7 @@ function handleBinaryFrame(buf) {
 
     const isV2 = payloadLen >= 25 + vertexCount * 36 + indexCount * 4;
     const stride = isV2 ? 36 : 32;
+    if (payloadLen < 25 + vertexCount * stride + indexCount * 4) return;
     const positions = new Float32Array(vertexCount * 3);
     const normals = new Float32Array(vertexCount * 3);
     const uvs = new Float32Array(vertexCount * 2);
@@ -2603,7 +2632,9 @@ function handleBinaryFrame(buf) {
 
     const indices = new Uint32Array(indexCount);
     for (let i = 0; i < indexCount; i++) {
-      indices[i] = view.getUint32(off, true);
+      const idx = view.getUint32(off, true);
+      if (idx >= vertexCount) return;
+      indices[i] = idx;
       off += 4;
     }
 
@@ -2644,6 +2675,8 @@ function handleBinaryFrame(buf) {
 
   } else if (msgType === 0x05) {
     if (payloadLen >= 20) {
+      const bDim = view.getInt32(5, true);
+      if (state.dim !== null && bDim !== state.dim) return;
       const px = view.getFloat32(9, true);
       const py = view.getFloat32(13, true);
       const pz = view.getFloat32(17, true);
@@ -2685,6 +2718,7 @@ function handleBinaryFrame(buf) {
     const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
     try {
       const r = JSON.parse(jsonStr);
+      if (r.widgetPoll === true || r.runSelfTest === true) return;
       if (r.validateId) {
         const item = state.pinnedCopies.get(r.validateId);
         if (item) {

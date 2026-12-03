@@ -16,9 +16,15 @@ final class CustomDashboardStore: ObservableObject {
 
     private static let persistenceKey = "gtnhvision.customDashboards.v1"
     private let maxHistorySamples = 60
+    private let maxBlockSnapshots = 64
+    private let ephemeral: Bool
+    private var lastObservedDimension: Int32? = nil
 
-    init() {
-        load()
+    init(ephemeral: Bool = false) {
+        self.ephemeral = ephemeral
+        if !ephemeral {
+            load()
+        }
         if dashboards.isEmpty {
             let starter = CustomDashboardSpec.powerGridTemplate(id: "custom-power-default")
             dashboards = [starter]
@@ -27,6 +33,11 @@ final class CustomDashboardStore: ObservableObject {
         } else {
             activeDashboardId = dashboards.first?.id
         }
+    }
+
+    func clearLiveCaches() {
+        polledBlockMetrics.removeAll()
+        blockSnapshots.removeAll()
     }
 
     var activeDashboard: CustomDashboardSpec? {
@@ -56,6 +67,12 @@ final class CustomDashboardStore: ObservableObject {
     // MARK: - Live Telemetry & Explicit Assigned-Block Ingestion
 
     func recordTelemetry(_ tick: TelemetryTick, alertCount: Int) {
+        if let dim = tick.dim {
+            if let prev = lastObservedDimension, prev != dim {
+                clearLiveCaches()
+            }
+            lastObservedDimension = dim
+        }
         for dash in dashboards {
             for widget in dash.widgets where widget.kind == .graph {
                 guard case .systemMetric(let metric) = widget.source else { continue }
@@ -108,7 +125,11 @@ final class CustomDashboardStore: ObservableObject {
 
     func recordBlockInspect(_ result: InspectResult) {
         let key = "\(result.x),\(result.y),\(result.z)"
-        blockSnapshots[key] = result
+        if blockSnapshots.count >= maxBlockSnapshots && blockSnapshots[key] == nil,
+           let oldestKey = blockSnapshots.keys.first {
+            blockSnapshots.removeValue(forKey: oldestKey)
+        }
+        blockSnapshots[key] = result.strippingWailaImage()
     }
 
     /// Evaluates live display values for a single widget from either global server metrics or its explicitly assigned block.
@@ -370,6 +391,11 @@ final class CustomDashboardStore: ObservableObject {
     }
 
     func deleteDashboard(id: String) {
+        if let removed = dashboards.first(where: { $0.id == id }) {
+            for w in removed.widgets {
+                histories.removeValue(forKey: w.id)
+            }
+        }
         dashboards.removeAll { $0.id == id }
         if activeDashboardId == id {
             activeDashboardId = dashboards.first?.id
@@ -386,6 +412,10 @@ final class CustomDashboardStore: ObservableObject {
     func updateWidget(in dashboardId: String, widget: DashboardWidget) {
         guard let dIdx = dashboards.firstIndex(where: { $0.id == dashboardId }),
               let wIdx = dashboards[dIdx].widgets.firstIndex(where: { $0.id == widget.id }) else { return }
+        let old = dashboards[dIdx].widgets[wIdx]
+        if old.source != widget.source || old.kind != widget.kind {
+            histories.removeValue(forKey: widget.id)
+        }
         dashboards[dIdx].widgets[wIdx] = widget
         save()
     }
@@ -445,6 +475,7 @@ final class CustomDashboardStore: ObservableObject {
     }
 
     private func save() {
+        guard !ephemeral else { return }
         if let data = try? JSONEncoder().encode(dashboards) {
             UserDefaults.standard.set(data, forKey: Self.persistenceKey)
         }

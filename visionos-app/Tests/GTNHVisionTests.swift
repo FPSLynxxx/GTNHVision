@@ -274,5 +274,72 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertTrue(sm.isRainHazardActive)
         XCTAssertEqual(sm.biomeName, "Magical Forest")
         XCTAssertEqual(sm.pollutionDisplay.tierLabel, "Smog Warning")
+
+        // Pollution disabled (-1) must display clean "Disabled" readout
+        let tickOff = TelemetryTick(
+            world: "GTNH", mode: "client", dim: 0, dimName: "Overworld",
+            tps: 20.0, mspt: 10.0, nearSubchunks: 10, dhTiles: 0, totalTriangles: nil,
+            originX: 0, originY: 72, originZ: 0,
+            worldTime: 6000, dayCount: 48, moonPhase: 0,
+            rainStrength: 0.0, thunderStrength: 0.0,
+            biome: "Plains", biomeTemp: 0.8, biomeHumidity: 0.4, canSnow: false,
+            skyLight: 15, blockLight: 12, pollution: -1
+        )
+        sm.applyEnvironmentTelemetry(tickOff)
+        XCTAssertEqual(sm.pollutionDisplay.valueText, "Disabled")
+    }
+
+    // MARK: - 6. Audit Hardening Regressions (WireDecoder Safety, Non-Zero Slices, Dock Cycles & UUIDs)
+
+    func testWireDecoderRejectsInvalidIndicesNaNAndHandlesNonZeroDataSlice() {
+        // Non-zero startIndex Data slice must decode cleanly
+        var padded = Data([0xAA, 0xBB, 0xCC])
+        let cancel = WireDecoder.encodeInspectCancel()
+        padded.append(cancel)
+        let slice = padded.subdata(in: 3..<padded.count)
+        let rawSlice = padded[3...]
+        XCTAssertNotNil(WireDecoder.decodeHeader(slice))
+        XCTAssertNotNil(WireDecoder.decodeHeader(rawSlice))
+
+        // Out-of-range index (>= vCount) must be rejected
+        var badIdx = Data()
+        func putU32(_ d: inout Data, _ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+        putU32(&badIdx, 0); putU32(&badIdx, 0); putU32(&badIdx, 0); putU32(&badIdx, 0)
+        badIdx.append(RenderLayer.opaque.rawValue)
+        putU32(&badIdx, 3) // vCount
+        putU32(&badIdx, 3) // iCount
+        for _ in 0..<3 {
+            for _ in 0..<8 { putU32(&badIdx, Float(1.0).bitPattern) }
+            badIdx.append(contentsOf: [255, 255, 255, 255])
+        }
+        putU32(&badIdx, 0); putU32(&badIdx, 1); putU32(&badIdx, 99) // 99 >= 3 -> invalid!
+        XCTAssertNil(WireDecoder.decodeNearSubchunk(badIdx))
+    }
+
+    @MainActor
+    func testDuplicateLockedIdsNeverCollideAndZoomDoesNotRatchet() {
+        let mgr = SpatialWindowManager(ephemeral: true)
+        let snap = InspectResult(
+            x: 10, y: 64, z: -20, meta: 0, name: "EBF", mod: "gregtech", category: "machine",
+            status: "Running", statusColor: "green", progress: 0.5, progressText: "50%",
+            euText: "120 EU/t", lines: [], items: [],
+            wailaImage: "iVBORw0KGgo=", wailaImageWidth: 32, wailaImageHeight: 32,
+            wailaError: nil, validateId: nil, isValid: nil
+        )
+        mgr.duplicateAndLockInspector(result: snap)
+        mgr.duplicateAndLockInspector(result: snap)
+        let lockedIds = mgr.pinnedCopies.map { $0.id }
+        XCTAssertEqual(Set(lockedIds).count, lockedIds.count)
+        XCTAssertNil(snap.strippingWailaImage().wailaImage)
+
+        // Repeated Tabletop zoom in -> zoom out must return to original X position (no inward ratchet)
+        mgr.open(.controls)
+        let origX = mgr.window(kind: .controls)!.position.x
+        for _ in 0..<4 {
+            mgr.adjustGlobalScale(delta: 0.50)
+            mgr.resetGlobalScale()
+        }
+        let finalX = mgr.window(kind: .controls)!.position.x
+        XCTAssertEqual(finalX, origX, accuracy: 0.02)
     }
 }

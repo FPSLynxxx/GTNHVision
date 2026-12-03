@@ -631,11 +631,27 @@ final class TesrModelExtractor {
         }
     }
 
-    private static List<RawPoly> decimatePolys(List<RawPoly> in, int limit) {
-        List<RawPoly> out = new ArrayList<>(limit);
-        int step = Math.max(1, (in.size() + limit - 1) / limit);
-        for (int i = 0; i < in.size() && out.size() < limit; i += step) {
-            out.add(in.get(i));
+    private static List<RawPoly> decimatePolys(List<RawPoly> in, int maxTris) {
+        int totalTris = 0;
+        for (RawPoly p : in) {
+            totalTris += p.isQuad ? 2 : 1;
+        }
+        if (totalTris <= maxTris) {
+            return in;
+        }
+        // Uniform Bresenham/fractional sampling respecting exact triangle count (never Swiss-cheese halves 601 -> 301!)
+        int n = in.size();
+        int targetCount = Math.max(1, (int) (((long) n * maxTris) / Math.max(1, totalTris)));
+        List<RawPoly> out = new ArrayList<>(targetCount);
+        int emittedTris = 0;
+        for (int k = 0; k < targetCount; k++) {
+            int idx = (int) (((long) k * n) / targetCount);
+            if (idx >= n) break;
+            RawPoly p = in.get(idx);
+            int pt = p.isQuad ? 2 : 1;
+            if (emittedTris + pt > maxTris && !out.isEmpty()) break;
+            out.add(p);
+            emittedTris += pt;
         }
         return out;
     }
