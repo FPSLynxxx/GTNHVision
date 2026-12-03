@@ -5,8 +5,14 @@ import simd
 
 /// Generates 360-degree equirectangular procedural sky textures (Day, Sunset, Night)
 /// using premultipliedLast RGBA CGContext per visionOS/CoreGraphics requirements.
+@MainActor
 enum SkyDomeBuilder {
+    private static var cachedTextures: [TimeOfDay: TextureResource] = [:]
+
     static func makeSkyTexture(for time: TimeOfDay) -> TextureResource? {
+        if let cached = cachedTextures[time] {
+            return cached
+        }
         let w = 512
         let h = 256
         var pixels = [UInt8](repeating: 255, count: w * h * 4)
@@ -46,7 +52,9 @@ enum SkyDomeBuilder {
             return nil
         }
 
-        return try? TextureResource(image: cgImage, options: .init(semantic: .color))
+        let tex = try? TextureResource(image: cgImage, options: .init(semantic: .color))
+        if let tex { cachedTextures[time] = tex }
+        return tex
     }
 
     static func makeSkyDomeEntity() -> ModelEntity {

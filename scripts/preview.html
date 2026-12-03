@@ -324,27 +324,17 @@
   </div>
 </div>
 
-<!-- Floating Liquid Glass Tap-to-Inspect Card (1:1 with InspectorCardView.swift) -->
-<div id="inspector-card" style="display:none; position:fixed; top:20px; right:20px; width:290px; z-index:45; background:rgba(22,26,38,0.82); backdrop-filter:blur(24px); -webkit-backdrop-filter:blur(24px); border:1px solid rgba(255,255,255,0.16); border-radius:22px; padding:16px; color:#fff; box-shadow:0 16px 40px rgba(0,0,0,0.45); font-size:12px;">
-  <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
-    <div style="display:flex; gap:8px; align-items:flex-start;">
-      <span id="insp-dot" style="width:10px; height:10px; border-radius:50%; background:#38bdf8; margin-top:4px; flex-shrink:0;"></span>
-      <div>
-        <div id="insp-name" style="font-size:14px; font-weight:700; line-height:1.2;">Block</div>
-        <div id="insp-sub" style="font-size:11px; color:rgba(255,255,255,0.65); margin-top:2px;">minecraft</div>
-      </div>
-    </div>
-    <button id="insp-close" style="width:26px; height:26px; border-radius:50%; padding:0; font-size:12px;">✕</button>
+<!-- Captured WAILA tooltip PNG; viewer controls stay outside the image. -->
+<div id="inspector-card" style="display:none; position:fixed; top:20px; right:20px; max-width:calc(100vw - 40px); z-index:45; color:white;">
+  <div id="insp-viewport" style="max-width:calc(100vw - 40px); max-height:calc(100vh - 120px); overflow:auto;">
+    <img id="insp-image" alt="WAILA tooltip" draggable="false" style="display:none; max-width:none; image-rendering:crisp-edges; image-rendering:pixelated;" />
+    <div id="insp-status" style="display:none; padding:10px 12px; font:13px/18px monospace; background:#1a1a1a; border:1px solid #333; border-radius:6px;"></div>
   </div>
-  <div id="insp-progress-wrap" style="display:none; margin-top:10px;">
-    <div style="height:6px; border-radius:4px; background:rgba(255,255,255,0.12); overflow:hidden;">
-      <div id="insp-progress-bar" style="height:100%; width:0%; background:#34c759;"></div>
-    </div>
-    <div id="insp-progress-text" style="font-size:10px; color:rgba(255,255,255,0.65); margin-top:3px;"></div>
+  <div style="display:flex; align-items:center; justify-content:flex-end; gap:12px; margin-top:12px;">
+    <span id="insp-coordinates" style="flex:1; font:12px monospace;"></span>
+    <button id="insp-fly" style="min-width:48px; min-height:48px;">Fly Here (1:1)</button>
+    <button id="insp-close" aria-label="Close inspector" style="width:48px; height:48px;">✕</button>
   </div>
-  <div id="insp-eu" style="display:none; margin-top:8px; font-weight:700; color:#fde047; font-variant-numeric:tabular-nums;"></div>
-  <div id="insp-lines" style="margin-top:8px; display:flex; flex-direction:column; gap:2px; color:rgba(255,255,255,0.88); font-size:11px;"></div>
-  <div id="insp-items" style="display:none; margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.12); flex-direction:column; gap:2px; color:rgba(255,255,255,0.92); font-size:11px;"></div>
 </div>
 
 <!-- Raw Atlas Inspector -->
@@ -427,11 +417,14 @@ const selectionBox = new THREE.Mesh(
 selectionBox.visible = false;
 worldRoot.add(selectionBox);
 let currentInspected = null;
+let inspectStreamActive = false;
+const inspectorCard = document.getElementById('inspector-card');
+const inspectorImage = document.getElementById('insp-image');
+const inspectorStatus = document.getElementById('insp-status');
 
-function sendInspectRequest(fx, fy, fz) {
+function sendInspectMessage(message) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const json = JSON.stringify({ dim: 0, fx, fy, fz });
-  const payload = new TextEncoder().encode(json);
+  const payload = new TextEncoder().encode(JSON.stringify(message));
   const frame = new Uint8Array(5 + payload.length);
   const dv = new DataView(frame.buffer);
   dv.setUint8(0, 0x08);
@@ -440,59 +433,76 @@ function sendInspectRequest(fx, fy, fz) {
   ws.send(frame.buffer);
 }
 
+function sendInspectRequest(fx, fy, fz) {
+  // A new target replaces the active tooltip stream; no cancel is sent.
+  inspectStreamActive = true;
+  sendInspectMessage({ dim: 0, fx, fy, fz });
+}
+
+function dismissInspector() {
+  if (inspectStreamActive) sendInspectMessage({ cancel: true });
+  inspectStreamActive = false;
+  showInspectorCard(null);
+}
+
+// Largest integer device-pixel scale that fits the viewport; larger images scroll at 1×.
+function layoutInspectorImage() {
+  const w = Number(inspectorImage.dataset.width), h = Number(inspectorImage.dataset.height);
+  if (!(w > 0 && h > 0)) return;
+  const dpr = window.devicePixelRatio || 1;
+  const availW = Math.min(640, window.innerWidth - 40), availH = window.innerHeight - 120;
+  const scale = Math.max(1, Math.floor(Math.min(availW * dpr / w, availH * dpr / h)));
+  inspectorImage.style.width = `${w * scale / dpr}px`;
+  inspectorImage.style.height = `${h * scale / dpr}px`;
+}
+window.addEventListener('resize', layoutInspectorImage);
+
 function showInspectorCard(r) {
   currentInspected = r;
-  const card = document.getElementById('inspector-card');
   if (!r) {
-    card.style.display = 'none';
+    inspectorCard.style.display = 'none';
+    inspectorImage.style.display = 'none';
+    inspectorImage.removeAttribute('src');
     selectionBox.visible = false;
     return;
   }
   selectionBox.position.set(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z);
   selectionBox.visible = true;
-  const colors = { green: '#34c759', orange: '#ff9f0a', red: '#ff3b30', cyan: '#38bdf8' };
-  const c = colors[r.statusColor] || '#38bdf8';
-  document.getElementById('insp-dot').style.background = c;
-  document.getElementById('insp-name').textContent = r.name || 'Block';
-  document.getElementById('insp-sub').textContent = `${r.status || 'Block'} · ${r.mod || 'minecraft'}`;
-  const pw = document.getElementById('insp-progress-wrap');
-  if (typeof r.progress === 'number' && r.progress >= 0) {
-    pw.style.display = 'block';
-    document.getElementById('insp-progress-bar').style.width = `${Math.round(r.progress * 100)}%`;
-    document.getElementById('insp-progress-bar').style.background = c;
-    document.getElementById('insp-progress-text').textContent = r.progressText || '';
+  document.getElementById('insp-coordinates').textContent = `${r.x}, ${r.y}, ${r.z}`;
+  const w = r.wailaImageWidth, h = r.wailaImageHeight;
+  const hasImage = typeof r.wailaImage === 'string' && r.wailaImage.length > 0
+    && Number.isInteger(w) && w > 0 && Number.isInteger(h) && h > 0;
+  if (hasImage) {
+    const src = `data:image/png;base64,${r.wailaImage}`;
+    if (inspectorImage.getAttribute('src') !== src) inspectorImage.src = src;
+    inspectorImage.dataset.width = w;
+    inspectorImage.dataset.height = h;
+    layoutInspectorImage();
+    inspectorImage.style.display = 'block';
+    inspectorStatus.style.display = 'none';
   } else {
-    pw.style.display = 'none';
+    inspectorImage.style.display = 'none';
+    inspectorImage.removeAttribute('src');
+    inspectorStatus.textContent = r.wailaError
+      ? `WAILA tooltip unavailable: ${r.wailaError}`
+      : (r.wailaImage ? 'WAILA tooltip unavailable: image dimensions missing' : 'Waiting for WAILA tooltip…');
+    inspectorStatus.style.display = 'block';
   }
-  const euEl = document.getElementById('insp-eu');
-  if (r.euText) {
-    euEl.style.display = 'block';
-    euEl.textContent = `⚡ ${r.euText}`;
-  } else {
-    euEl.style.display = 'none';
-  }
-  const linesEl = document.getElementById('insp-lines');
-  linesEl.innerHTML = '';
-  for (const line of (r.lines || []).slice(0, 4)) {
-    const div = document.createElement('div');
-    div.textContent = line;
-    linesEl.appendChild(div);
-  }
-  const itemsEl = document.getElementById('insp-items');
-  itemsEl.innerHTML = '';
-  if (r.items && r.items.length > 0) {
-    itemsEl.style.display = 'flex';
-    for (const item of r.items.slice(0, 4)) {
-      const div = document.createElement('div');
-      div.textContent = `• ${item}`;
-      itemsEl.appendChild(div);
-    }
-  } else {
-    itemsEl.style.display = 'none';
-  }
-  card.style.display = 'block';
+  document.getElementById('insp-fly').style.display = state.isImmersive ? 'block' : 'none';
+  inspectorCard.style.display = 'block';
 }
-document.getElementById('insp-close').onclick = () => showInspectorCard(null);
+document.getElementById('insp-fly').onclick = () => {
+  if (!currentInspected || !state.isImmersive) return;
+  const r = currentInspected;
+  const target = worldRoot.localToWorld(new THREE.Vector3(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z));
+  controls.target.copy(target);
+  camera.position.copy(target).add(new THREE.Vector3(0, 1.5, 3));
+  controls.update();
+};
+document.getElementById('insp-close').onclick = dismissInspector;
+window.addEventListener('pagehide', () => {
+  if (inspectStreamActive) sendInspectMessage({ cancel: true });
+});
 
 const raycaster = new THREE.Raycaster();
 let downPos = null;
@@ -516,7 +526,7 @@ renderer.domElement.addEventListener('pointerup', (e) => {
     const localPt = worldRoot.worldToLocal(hits[0].point.clone());
     sendInspectRequest(localPt.x + state.origin.x, localPt.y + state.origin.y, localPt.z + state.origin.z);
   } else {
-    showInspectorCard(null);
+    dismissInspector();
   }
 });
 
@@ -749,6 +759,7 @@ function applyViewMode() {
     controls.target.set(0, 0, 0);
   }
   controls.update();
+  if (currentInspected) showInspectorCard(currentInspected);
 }
 
 function repositionAllMeshes() {
@@ -980,7 +991,8 @@ function handleBinaryFrame(buf) {
       document.getElementById('footer-tps').textContent = `${state.tps.toFixed(1)} TPS`;
     } catch {}
   } else if (msgType === 0x09) {
-    // INSPECT_RESPONSE (Spatial Tap-to-Inspect)
+    // INSPECT_RESPONSE: tooltip stream frames; late frames after cancel are dropped.
+    if (!inspectStreamActive) return;
     const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
     try {
       showInspectorCard(JSON.parse(jsonStr));

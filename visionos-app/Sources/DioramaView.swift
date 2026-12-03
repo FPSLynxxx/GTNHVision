@@ -6,9 +6,11 @@ struct DioramaView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var profiler: PerfProfiler
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
+    @EnvironmentObject private var windowManager: SpatialWindowManager
 
+    @State private var windowRig = SpatialWindowRig()
+    @State private var activeWindowDragId: String? = nil
+    @State private var activeWindowResizeId: String? = nil
     @State private var dragStartOffset: SIMD3<Float>? = nil
     @State private var rotateStartYaw: Float? = nil
     @State private var pinchStartScale: Float? = nil
@@ -16,7 +18,7 @@ struct DioramaView: View {
     @State private var tabletopSun: DirectionalLight?
 
     var body: some View {
-        RealityView { content in
+        RealityView { content, attachments in
             sceneManager.attachToDiorama()
             // Always detach from any stale torn-down scene before re-adding so reopening Tabletop after 1:1 works 100%!
             sceneManager.dioramaContainer.removeFromParent()
@@ -38,6 +40,24 @@ struct DioramaView: View {
             pedestal.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.92, 0.04, 0.92))]))
             content.add(pedestal)
 
+            // Mount detached SpatialWindowManager workspace + top-rim status bar inside the tabletop volume
+            windowRig.workspaceRoot.removeFromParent()
+            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.06, 0.34)
+            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.68)
+            content.add(windowRig.workspaceRoot)
+
+            windowRig.statusBarRoot.removeFromParent()
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.44, 0.34)
+            content.add(windowRig.statusBarRoot)
+
+            windowRig.sync(
+                manager: windowManager,
+                attachments: attachments,
+                dockPosition: SIMD3<Float>(0, 0.46, 0.0),
+                sceneManager: sceneManager,
+                isImmersive: false
+            )
+
             // Tabletop sun light with crisp miniature shadows
             let sun = DirectionalLight()
             sun.name = "TabletopSun"
@@ -58,7 +78,7 @@ struct DioramaView: View {
                     )
                 }
             }
-        } update: { _ in
+        } update: { _, attachments in
             if !sceneManager.isImmersiveOpen {
                 sceneManager.attachToDiorama()
             }
@@ -66,28 +86,59 @@ struct DioramaView: View {
             if let sun = tabletopSun {
                 updateTabletopSun(sun)
             }
+            windowRig.sync(
+                manager: windowManager,
+                attachments: attachments,
+                dockPosition: SIMD3<Float>(0, 0.46, 0.0),
+                sceneManager: sceneManager,
+                isImmersive: false
+            )
+        } attachments: {
+            Attachment(id: SpatialWindowRig.dockAttachmentId) {
+                SpatialDockPillView(
+                    windowManager: windowManager,
+                    bridge: bridge,
+                    profiler: profiler,
+                    sceneManager: sceneManager
+                )
+            }
+            ForEach(windowManager.windows) { win in
+                Attachment(id: win.id) {
+                    SpatialManagedWindowView(window: win)
+                        .environmentObject(bridge)
+                        .environmentObject(sceneManager)
+                        .environmentObject(profiler)
+                        .environmentObject(windowManager)
+                }
+            }
         }
         .onAppear {
             sceneManager.isTabletopOpen = true
-            if !sceneManager.isControlPanelOpen {
-                sceneManager.isControlPanelOpen = true
-                openWindow(id: "ControlPanel")
+            windowManager.onWindowClosed = { kind in
+                if kind == .inspector {
+                    bridge.dismissInspector()
+                }
             }
         }
         .onDisappear {
             frameSub?.cancel()
             frameSub = nil
+            windowRig.teardown()
             sceneManager.dioramaContainer.removeFromParent()
             sceneManager.isTabletopOpen = false
         }
-        // Quick gaze + single pinch: VR Tap-to-Inspect any block on the tabletop (opens front-of-you InspectorWindow)
+        // Quick gaze + single pinch: VR Tap-to-Inspect any block on the tabletop
         .simultaneousGesture(
             SpatialTapGesture()
                 .targetedToAnyEntity()
                 .onEnded { value in
+                    if SpatialWindowRig.isWindowChromeEntity(value.entity) {
+                        return
+                    }
                     if value.entity.name == "TabletopPedestal" {
-                        sceneManager.setInspectedBlock(nil)
-                        dismissWindow(id: "InspectorWindow")
+                        if windowManager.window(kind: .inspector)?.pinMode == .floating {
+                            windowManager.close(.inspector)
+                        }
                         return
                     }
                     let localPt = value.convert(value.location3D, from: .local, to: sceneManager.worldRoot)
@@ -95,30 +146,51 @@ struct DioramaView: View {
                         forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
                     )
                     bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z)
-                    if !sceneManager.isInspectorWindowOpen {
-                        sceneManager.isInspectorWindowOpen = true
-                        openWindow(id: "InspectorWindow")
-                    }
+                    windowManager.open(.inspector)
                 }
         )
-        // 1-hand pinch & move: pan the tabletop hologram in 3D space
+        // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize handles first, otherwise pans the tabletop hologram
         .simultaneousGesture(
             DragGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if dragStartOffset == nil {
-                        dragStartOffset = sceneManager.dioramaOffset
+                    if activeWindowDragId == nil && activeWindowResizeId == nil && dragStartOffset == nil {
+                        if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
+                            activeWindowDragId = winId
+                            windowManager.beginDrag(id: winId)
+                        } else if let winId = SpatialWindowRig.resizeWindowId(from: value.entity) {
+                            activeWindowResizeId = winId
+                            windowManager.beginResize(id: winId)
+                        } else {
+                            dragStartOffset = sceneManager.dioramaOffset
+                        }
                     }
-                    let d = value.convert(value.translation3D, from: .local, to: .scene)
-                    let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
-                    let start = dragStartOffset ?? sceneManager.dioramaOffset
-                    sceneManager.dioramaOffset = SIMD3<Float>(
-                        min(max(start.x + delta.x, -0.45), 0.45),
-                        min(max(start.y + delta.y, -0.35), 0.35),
-                        min(max(start.z + delta.z, -0.45), 0.45)
-                    )
+
+                    if let winId = activeWindowDragId {
+                        let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
+                        windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                    } else if let winId = activeWindowResizeId {
+                        let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
+                        windowManager.updateResize(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                    } else {
+                        let d = value.convert(value.translation3D, from: .local, to: .scene)
+                        let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        let start = dragStartOffset ?? sceneManager.dioramaOffset
+                        sceneManager.dioramaOffset = SIMD3<Float>(
+                            min(max(start.x + delta.x, -0.45), 0.45),
+                            min(max(start.y + delta.y, -0.35), 0.35),
+                            min(max(start.z + delta.z, -0.45), 0.45)
+                        )
+                    }
                 }
                 .onEnded { _ in
+                    if let winId = activeWindowDragId {
+                        windowManager.endDrag(id: winId)
+                        activeWindowDragId = nil
+                    } else if let winId = activeWindowResizeId {
+                        windowManager.endResize(id: winId)
+                        activeWindowResizeId = nil
+                    }
                     dragStartOffset = nil
                 }
         )
@@ -127,6 +199,7 @@ struct DioramaView: View {
             RotateGesture3D(constrainedToAxis: .y)
                 .targetedToAnyEntity()
                 .onChanged { value in
+                    if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
                     if rotateStartYaw == nil {
                         rotateStartYaw = sceneManager.yawRadians
                     }
@@ -143,6 +216,7 @@ struct DioramaView: View {
             MagnifyGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
+                    if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
                     if pinchStartScale == nil {
                         pinchStartScale = sceneManager.dioramaScale
                     }
@@ -154,38 +228,6 @@ struct DioramaView: View {
                     pinchStartScale = nil
                 }
         )
-        // Minimal top-front pill only (so you can always reopen the detached Control Panel if closed)
-        .ornament(attachmentAnchor: .scene(.topFront), contentAlignment: .bottom) {
-            if sceneManager.showPerfHud {
-                HStack(spacing: 12) {
-                    Circle()
-                        .fill(bridge.isConnected ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(String(format: "%.0f fps · %.1fms · %.0f MB", profiler.fps, profiler.avgFrameMs, profiler.rssMB))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(Color.white)
-                    Button {
-                        if !sceneManager.isControlPanelOpen {
-                            sceneManager.isControlPanelOpen = true
-                            openWindow(id: "ControlPanel")
-                        }
-                    } label: {
-                        Text("Controls")
-                            .font(.caption.bold())
-                            .foregroundStyle(sceneManager.isControlPanelOpen ? Color.secondary : Color.white)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 30)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(sceneManager.isControlPanelOpen)
-                    .hoverEffect(.highlight)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .glassBackgroundEffect(in: Capsule())
-                .padding(.bottom, 12)
-            }
-        }
     }
 
     private func updateDioramaTransform() {

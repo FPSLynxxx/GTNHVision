@@ -7,9 +7,12 @@ struct ImmersiveWorldView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var profiler: PerfProfiler
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
+    @EnvironmentObject private var windowManager: SpatialWindowManager
 
+    @State private var windowRig = SpatialWindowRig()
+    @State private var headAnchor = AnchorEntity(.head)
+    @State private var activeWindowDragId: String? = nil
+    @State private var activeWindowResizeId: String? = nil
     @State private var gestureTarget = Entity()
     @State private var dragStartOffset: SIMD3<Float>? = nil
     @State private var rotateStartYaw: Float? = nil
@@ -20,7 +23,7 @@ struct ImmersiveWorldView: View {
     @State private var lastAppliedSky: TimeOfDay = .day
 
     var body: some View {
-        RealityView { content in
+        RealityView { content, attachments in
             // 1. 360-degree Procedural Sky Dome (Day / Sunset / Night)
             let dome = SkyDomeBuilder.makeSkyDomeEntity()
             content.add(dome)
@@ -54,6 +57,27 @@ struct ImmersiveWorldView: View {
             gestureTarget.components.set(CollisionComponent(shapes: walls))
             content.add(gestureTarget)
 
+            // 2c. Mount our detached SpatialWindowManager workspace (unbounded 360° room space!)
+            windowRig.workspaceRoot.removeFromParent()
+            windowRig.workspaceRoot.position = SIMD3<Float>(0, 1.42, -1.25)
+            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 1.0)
+            content.add(windowRig.workspaceRoot)
+
+            // 2d. Head-tracked HUD Status Bar anchor so windows pinned to `.statusBar` follow your gaze cleanly!
+            headAnchor.removeFromParent()
+            windowRig.statusBarRoot.removeFromParent()
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.25, -1.08)
+            headAnchor.addChild(windowRig.statusBarRoot)
+            content.add(headAnchor)
+
+            windowRig.sync(
+                manager: windowManager,
+                attachments: attachments,
+                dockPosition: SIMD3<Float>(0, -0.34, 0.05),
+                sceneManager: sceneManager,
+                isImmersive: true
+            )
+
             // 3. Dynamic Time-of-Day Sun DirectionalLight
             let sun = DirectionalLight()
             sun.name = "ImmersiveSun"
@@ -72,22 +96,58 @@ struct ImmersiveWorldView: View {
                     maxY: (sceneManager.maxSubchunkY + 1) * 16
                 )
             }
-        } update: { _ in
+        } update: { _, attachments in
             sceneManager.immersiveContainer.position = sceneManager.immersiveFlyOffset
             sceneManager.immersiveContainer.orientation = simd_quatf(
                 angle: sceneManager.immersiveYawRadians,
                 axis: SIMD3<Float>(0, 1, 0)
             )
+            windowRig.sync(
+                manager: windowManager,
+                attachments: attachments,
+                dockPosition: SIMD3<Float>(0, -0.34, 0.05),
+                sceneManager: sceneManager,
+                isImmersive: true
+            )
             applySkyAndSun(force: false)
+        } attachments: {
+            Attachment(id: SpatialWindowRig.dockAttachmentId) {
+                SpatialDockPillView(
+                    windowManager: windowManager,
+                    bridge: bridge,
+                    profiler: profiler,
+                    sceneManager: sceneManager
+                )
+            }
+            ForEach(windowManager.windows) { win in
+                Attachment(id: win.id) {
+                    SpatialManagedWindowView(window: win)
+                        .environmentObject(bridge)
+                        .environmentObject(sceneManager)
+                        .environmentObject(profiler)
+                        .environmentObject(windowManager)
+                }
+            }
         }
-        // Quick gaze + single pinch: VR Tap-to-Inspect any block in 1:1 space (opens front-of-you InspectorWindow; tap sky to dismiss)
+        .onAppear {
+            windowManager.onWindowClosed = { kind in
+                if kind == .inspector {
+                    bridge.dismissInspector()
+                }
+            }
+        }
+        // Quick gaze + single pinch: VR Tap-to-Inspect any block in 1:1 space (tap sky to dismiss unpinned WAILA)
         .simultaneousGesture(
             SpatialTapGesture()
                 .targetedToAnyEntity()
                 .onEnded { value in
+                    if SpatialWindowRig.isWindowChromeEntity(value.entity) {
+                        return
+                    }
                     if value.entity.name == "ImmersiveGestureTarget" {
-                        sceneManager.setInspectedBlock(nil)
-                        dismissWindow(id: "InspectorWindow")
+                        if windowManager.window(kind: .inspector)?.pinMode == .floating {
+                            windowManager.close(.inspector)
+                        }
                         return
                     }
                     let localPt = value.convert(value.location3D, from: .local, to: sceneManager.worldRoot)
@@ -95,27 +155,48 @@ struct ImmersiveWorldView: View {
                         forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
                     )
                     bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z)
-                    if !sceneManager.isInspectorWindowOpen {
-                        sceneManager.isInspectorWindowOpen = true
-                        openWindow(id: "InspectorWindow")
-                    }
+                    windowManager.open(.inspector)
                 }
         )
-        // 1-hand pinch & move: grab the 1:1 world and glide smoothly through your base
+        // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize handles first, otherwise glides through the 1:1 base
         .simultaneousGesture(
             DragGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if dragStartOffset == nil {
-                        dragStartOffset = sceneManager.immersiveFlyOffset
+                    if activeWindowDragId == nil && activeWindowResizeId == nil && dragStartOffset == nil {
+                        if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
+                            activeWindowDragId = winId
+                            windowManager.beginDrag(id: winId)
+                        } else if let winId = SpatialWindowRig.resizeWindowId(from: value.entity) {
+                            activeWindowResizeId = winId
+                            windowManager.beginResize(id: winId)
+                        } else {
+                            dragStartOffset = sceneManager.immersiveFlyOffset
+                        }
                     }
-                    let d = value.convert(value.translation3D, from: .local, to: .scene)
-                    let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
-                    let sensitivity: Float = 3.5
-                    let start = dragStartOffset ?? sceneManager.immersiveFlyOffset
-                    sceneManager.immersiveFlyOffset = start + delta * sensitivity
+
+                    if let winId = activeWindowDragId {
+                        let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
+                        windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                    } else if let winId = activeWindowResizeId {
+                        let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
+                        windowManager.updateResize(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                    } else {
+                        let d = value.convert(value.translation3D, from: .local, to: .scene)
+                        let delta = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        let sensitivity: Float = 3.5
+                        let start = dragStartOffset ?? sceneManager.immersiveFlyOffset
+                        sceneManager.immersiveFlyOffset = start + delta * sensitivity
+                    }
                 }
                 .onEnded { _ in
+                    if let winId = activeWindowDragId {
+                        windowManager.endDrag(id: winId)
+                        activeWindowDragId = nil
+                    } else if let winId = activeWindowResizeId {
+                        windowManager.endResize(id: winId)
+                        activeWindowResizeId = nil
+                    }
                     dragStartOffset = nil
                 }
         )
@@ -124,6 +205,7 @@ struct ImmersiveWorldView: View {
             RotateGesture3D(constrainedToAxis: .y)
                 .targetedToAnyEntity()
                 .onChanged { value in
+                    if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
                     if rotateStartYaw == nil {
                         rotateStartYaw = sceneManager.immersiveYawRadians
                         rotateStartOffset = sceneManager.immersiveFlyOffset
@@ -143,6 +225,8 @@ struct ImmersiveWorldView: View {
         .onDisappear {
             frameSub?.cancel()
             frameSub = nil
+            windowRig.teardown()
+            headAnchor.removeFromParent()
             sceneManager.immersiveContainer.removeFromParent()
             sceneManager.isImmersiveOpen = false
             sceneManager.attachToDiorama()

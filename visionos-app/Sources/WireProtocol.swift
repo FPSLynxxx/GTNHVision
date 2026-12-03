@@ -139,6 +139,13 @@ struct InspectResult: Codable, Equatable {
     let euText: String
     let lines: [String]
     let items: [String]
+    /// Base64 PNG of the actual WAILA tooltip as captured in-game; nil means unavailable or still loading.
+    let wailaImage: String?
+    /// Native pixel dimensions of `wailaImage`.
+    let wailaImageWidth: Int?
+    let wailaImageHeight: Int?
+    /// Reason the tooltip capture failed, when it actually failed.
+    let wailaError: String?
 }
 
 enum WireDecoder {
@@ -178,75 +185,77 @@ enum WireDecoder {
 
     static func decodeNearSubchunk(_ payload: Data) -> NearSubchunkPacket? {
         guard payload.count >= 25 else { return nil }
-        let dim = payload.readInt32LE(at: 0)
-        let cx = payload.readInt32LE(at: 4)
-        let cy = payload.readInt32LE(at: 8)
-        let cz = payload.readInt32LE(at: 12)
-        guard let layer = RenderLayer(rawValue: payload[16]) else { return nil }
-        let vCount = Int(payload.readUInt32LE(at: 17))
-        let iCount = Int(payload.readUInt32LE(at: 21))
+        return payload.withUnsafeBytes { raw -> NearSubchunkPacket? in
+            let dim = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian)
+            let cx = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian)
+            let cy = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian)
+            let cz = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian)
+            guard let layer = RenderLayer(rawValue: raw.load(fromByteOffset: 16, as: UInt8.self)) else { return nil }
+            let vCount = Int(raw.loadUnaligned(fromByteOffset: 17, as: UInt32.self).littleEndian)
+            let iCount = Int(raw.loadUnaligned(fromByteOffset: 21, as: UInt32.self).littleEndian)
 
-        let isV2 = payload.count >= 25 + vCount * 36 + iCount * 4
-        let stride = isV2 ? 36 : 32
-        let expectedBytes = 25 + vCount * stride + iCount * 4
-        guard payload.count >= expectedBytes else { return nil }
+            let isV2 = payload.count >= 25 + vCount * 36 + iCount * 4
+            let stride = isV2 ? 36 : 32
+            let expectedBytes = 25 + vCount * stride + iCount * 4
+            guard payload.count >= expectedBytes else { return nil }
 
-        var positions: [SIMD3<Float>] = []
-        var normals: [SIMD3<Float>] = []
-        var uvs: [SIMD2<Float>] = []
-        var colors: [UInt32] = []
-        positions.reserveCapacity(vCount)
-        normals.reserveCapacity(vCount)
-        uvs.reserveCapacity(vCount)
-        colors.reserveCapacity(vCount)
+            var positions: [SIMD3<Float>] = []
+            var normals: [SIMD3<Float>] = []
+            var uvs: [SIMD2<Float>] = []
+            var colors: [UInt32] = []
+            positions.reserveCapacity(vCount)
+            normals.reserveCapacity(vCount)
+            uvs.reserveCapacity(vCount)
+            colors.reserveCapacity(vCount)
 
-        var off = 25
-        for _ in 0..<vCount {
-            let px = payload.readFloat32LE(at: off)
-            let py = payload.readFloat32LE(at: off + 4)
-            let pz = payload.readFloat32LE(at: off + 8)
-            let nx = payload.readFloat32LE(at: off + 12)
-            let ny = payload.readFloat32LE(at: off + 16)
-            let nz = payload.readFloat32LE(at: off + 20)
-            let u = payload.readFloat32LE(at: off + 24)
-            let v = payload.readFloat32LE(at: off + 28)
-            positions.append(SIMD3<Float>(px, py, pz))
-            normals.append(SIMD3<Float>(nx, ny, nz))
-            uvs.append(SIMD2<Float>(u, v))
-            if isV2 {
-                let r = UInt32(payload[off + 32])
-                let g = UInt32(payload[off + 33])
-                let b = UInt32(payload[off + 34])
-                if r >= 242 && g >= 242 && b >= 242 {
-                    colors.append(0xFFFFFF)
+            var off = 25
+            for _ in 0..<vCount {
+                let px = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off, as: UInt32.self).littleEndian)
+                let py = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 4, as: UInt32.self).littleEndian)
+                let pz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 8, as: UInt32.self).littleEndian)
+                let nx = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 12, as: UInt32.self).littleEndian)
+                let ny = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 16, as: UInt32.self).littleEndian)
+                let nz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 20, as: UInt32.self).littleEndian)
+                let u = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 24, as: UInt32.self).littleEndian)
+                let v = Float(bitPattern: raw.loadUnaligned(fromByteOffset: off + 28, as: UInt32.self).littleEndian)
+                positions.append(SIMD3<Float>(px, py, pz))
+                normals.append(SIMD3<Float>(nx, ny, nz))
+                uvs.append(SIMD2<Float>(u, v))
+                if isV2 {
+                    let r = UInt32(raw.load(fromByteOffset: off + 32, as: UInt8.self))
+                    let g = UInt32(raw.load(fromByteOffset: off + 33, as: UInt8.self))
+                    let b = UInt32(raw.load(fromByteOffset: off + 34, as: UInt8.self))
+                    if r >= 242 && g >= 242 && b >= 242 {
+                        colors.append(0xFFFFFF)
+                    } else {
+                        let qr = min(255, (r & 0xF0) | (r >> 4))
+                        let qg = min(255, (g & 0xF0) | (g >> 4))
+                        let qb = min(255, (b & 0xF0) | (b >> 4))
+                        colors.append((qr << 16) | (qg << 8) | qb)
+                    }
                 } else {
-                    let qr = min(255, (r & 0xF0) | (r >> 4))
-                    let qg = min(255, (g & 0xF0) | (g >> 4))
-                    let qb = min(255, (b & 0xF0) | (b >> 4))
-                    colors.append((qr << 16) | (qg << 8) | qb)
+                    colors.append(0xFFFFFF)
                 }
-            } else {
-                colors.append(0xFFFFFF)
+                off += stride
             }
-            off += stride
-        }
 
-        var indices: [UInt32] = []
-        indices.reserveCapacity(iCount)
-        for _ in 0..<iCount {
-            indices.append(payload.readUInt32LE(at: off))
-            off += 4
-        }
+            var indices: [UInt32] = []
+            indices.reserveCapacity(iCount)
+            for _ in 0..<iCount {
+                indices.append(raw.loadUnaligned(fromByteOffset: off, as: UInt32.self).littleEndian)
+                off += 4
+            }
 
-        let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
-        return NearSubchunkPacket(
-            key: key,
-            positions: positions,
-            normals: normals,
-            uvs: uvs,
-            colors: colors,
-            indices: indices
-        )
+            let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
+            return NearSubchunkPacket(
+                key: key,
+                positions: positions,
+                normals: normals,
+                uvs: uvs,
+                colors: colors,
+                indices: indices
+            )
+        }
     }
 
     static func decodeMeshUnload(_ payload: Data) -> MeshUnloadPacket? {
@@ -308,6 +317,16 @@ enum WireDecoder {
     static func encodeInspectRequest(dim: Int32, fx: Float, fy: Float, fz: Float) -> Data? {
         let req = InspectRequestPayload(dim: dim, fx: fx, fy: fy, fz: fz)
         guard let json = try? JSONEncoder().encode(req) else { return nil }
+        var frame = Data(capacity: 5 + json.count)
+        frame.append(WireMsgType.inspectRequest.rawValue)
+        frame.appendLE(UInt32(json.count))
+        frame.append(json)
+        return frame
+    }
+
+    /// Stops the active WAILA tooltip stream (`{"cancel":true}` on the inspect request type).
+    static func encodeInspectCancel() -> Data {
+        let json = Data(#"{"cancel":true}"#.utf8)
         var frame = Data(capacity: 5 + json.count)
         frame.append(WireMsgType.inspectRequest.rawValue)
         frame.appendLE(UInt32(json.count))

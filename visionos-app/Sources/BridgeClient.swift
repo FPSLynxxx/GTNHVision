@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 @MainActor
 final class BridgeClient: ObservableObject {
@@ -20,6 +21,8 @@ final class BridgeClient: ObservableObject {
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
+    /// True between an inspect request and its cancellation; the bridge streams tooltip updates meanwhile.
+    private var isInspectStreamActive = false
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
@@ -52,6 +55,7 @@ final class BridgeClient: ObservableObject {
         wsTask = nil
         if isConnected { isConnected = false }
         statusText = "Disconnected"
+        isInspectStreamActive = false
     }
 
     func sendCameraFocus(dim: Int32, x: Float, y: Float, z: Float, immersive: Bool, nearRadius: UInt8, dhEnabled: Bool) {
@@ -78,6 +82,20 @@ final class BridgeClient: ObservableObject {
         guard let wsTask, isConnected,
               let frame = WireDecoder.encodeInspectRequest(dim: dim, fx: fx, fy: fy, fz: fz) else { return }
         wsTask.send(.data(frame)) { _ in }
+        isInspectStreamActive = true
+    }
+
+    /// Stops the live tooltip stream and clears the inspected block. Replacing the target uses `sendInspectRequest` instead.
+    func dismissInspector() {
+        if isInspectStreamActive {
+            isInspectStreamActive = false
+            if let wsTask, isConnected {
+                wsTask.send(.data(WireDecoder.encodeInspectCancel())) { _ in }
+            }
+        }
+        if sceneManager.inspectedBlock != nil {
+            sceneManager.setInspectedBlock(nil)
+        }
     }
 
     private func receiveLoop(task: URLSessionWebSocketTask) async {
@@ -108,15 +126,26 @@ final class BridgeClient: ObservableObject {
         }
         switch msgType {
         case .helloAtlas:
-            if let packet = WireDecoder.decodeHelloAtlas(payload) {
-                if worldName != packet.worldName {
-                    worldName = packet.worldName
+            // Decode the 8192x8192 PNG off the main thread so connecting never stalls the 90 fps compositor!
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let packet = WireDecoder.decodeHelloAtlas(payload),
+                      let uiImage = UIImage(data: packet.pngData),
+                      let cgImage = uiImage.cgImage else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    if self.worldName != packet.worldName {
+                        self.worldName = packet.worldName
+                    }
+                    self.sceneManager.installAtlas(cgImage: cgImage)
                 }
-                sceneManager.installAtlas(pngData: packet.pngData)
             }
         case .nearSubchunkMesh:
-            if let packet = WireDecoder.decodeNearSubchunk(payload) {
-                sceneManager.enqueueSubchunk(packet)
+            // Decode binary mesh buffers off the main thread before enqueueing on @MainActor
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let packet = WireDecoder.decodeNearSubchunk(payload) else { return }
+                await MainActor.run {
+                    self?.sceneManager.enqueueSubchunk(packet)
+                }
             }
         case .meshUnload:
             if let packet = WireDecoder.decodeMeshUnload(payload), packet.kind == 0 {
@@ -140,7 +169,10 @@ final class BridgeClient: ObservableObject {
                 sceneManager.updateAlertBeacons(batch.alerts)
             }
         case .inspectResponse:
-            if let result = try? JSONDecoder().decode(InspectResult.self, from: payload) {
+            // Updates that arrive after cancellation belong to a dismissed inspector.
+            guard isInspectStreamActive,
+                  let result = try? JSONDecoder().decode(InspectResult.self, from: payload) else { break }
+            if sceneManager.inspectedBlock != result {
                 sceneManager.setInspectedBlock(result)
             }
         default:

@@ -36,7 +36,7 @@ final class SceneManager: ObservableObject {
             }
         }
     }
-    var pendingMeshCount: Int { pendingPackets.count }
+    var pendingMeshCount: Int { pendingByKey.count }
 
     @Published var xrayFilter: XRayFilter = .off {
         didSet {
@@ -57,7 +57,10 @@ final class SceneManager: ObservableObject {
     private var entityColorBuckets: [SubchunkKey: [UInt32]] = [:]
     private var tintedMaterialCache: [String: RealityKit.Material] = [:]
     private var triangleCounts: [SubchunkKey: Int] = [:]
-    private var pendingPackets: [NearSubchunkPacket] = []
+    private var runningTriangleTotal: Int = 0
+    private var pendingByKey: [SubchunkKey: NearSubchunkPacket] = [:]
+    private var pendingOrder: [SubchunkKey] = []
+    private var collisionTasks: [SubchunkKey: Task<Void, Never>] = [:]
     private var drainTimer: Timer?
     private var atlasTexture: TextureResource?
     private var playerBeaconEntity: ModelEntity?
@@ -258,15 +261,20 @@ final class SceneManager: ObservableObject {
         var removed = false
         for layer in RenderLayer.allCases {
             let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
+            collisionTasks.removeValue(forKey: key)?.cancel()
+            pendingByKey.removeValue(forKey: key)
             if let existing = entities.removeValue(forKey: key) {
                 existing.removeFromParent()
-                triangleCounts.removeValue(forKey: key)
+                entityColorBuckets.removeValue(forKey: key)
+                if let oldTris = triangleCounts.removeValue(forKey: key) {
+                    runningTriangleTotal = max(0, runningTriangleTotal - oldTris)
+                }
                 removed = true
             }
         }
         if removed {
             activeEntitiesCount = entities.count
-            activeTriangles = triangleCounts.values.reduce(0, +)
+            activeTriangles = runningTriangleTotal
         }
     }
 
@@ -305,8 +313,14 @@ final class SceneManager: ObservableObject {
 
     func installAtlas(pngData: Data) {
         guard let uiImage = UIImage(data: pngData),
-              let cgImage = uiImage.cgImage,
-              let texture = try? TextureResource(image: cgImage, options: .init(semantic: .color)) else {
+              let cgImage = uiImage.cgImage else {
+            return
+        }
+        installAtlas(cgImage: cgImage)
+    }
+
+    func installAtlas(cgImage: CGImage) {
+        guard let texture = try? TextureResource(image: cgImage, options: .init(semantic: .color)) else {
             return
         }
         atlasTexture = texture
@@ -314,16 +328,26 @@ final class SceneManager: ObservableObject {
     }
 
     func enqueueSubchunk(_ packet: NearSubchunkPacket) {
-        pendingPackets.append(packet)
+        let key = packet.key
+        if pendingByKey[key] == nil {
+            pendingOrder.append(key)
+        }
+        // Coalesce rapid updates for the same subchunk so only the newest geometry is built
+        pendingByKey[key] = packet
     }
 
     func clearWorld() {
-        pendingPackets.removeAll()
+        for (_, task) in collisionTasks { task.cancel() }
+        collisionTasks.removeAll()
+        pendingByKey.removeAll()
+        pendingOrder.removeAll()
         for (_, entity) in entities {
             entity.removeFromParent()
         }
         entities.removeAll()
+        entityColorBuckets.removeAll()
         triangleCounts.removeAll()
+        runningTriangleTotal = 0
         activeEntitiesCount = 0
         activeTriangles = 0
     }
@@ -387,30 +411,34 @@ final class SceneManager: ObservableObject {
     }
 
     private func flushPendingMeshes(limit: Int) {
-        guard !pendingPackets.isEmpty else { return }
-        let count = min(limit, pendingPackets.count)
-        let batch = pendingPackets.prefix(count)
-        pendingPackets.removeFirst(count)
-
+        guard !pendingOrder.isEmpty else { return }
+        var processed = 0
         var changed = false
-        for packet in batch {
+        while processed < limit && !pendingOrder.isEmpty {
+            let key = pendingOrder.removeFirst()
+            guard let packet = pendingByKey.removeValue(forKey: key) else { continue }
             applySubchunkPacket(packet)
+            processed += 1
             changed = true
         }
         if changed {
             activeEntitiesCount = entities.count
-            activeTriangles = triangleCounts.values.reduce(0, +)
+            activeTriangles = runningTriangleTotal
         }
     }
 
     private func applySubchunkPacket(_ packet: NearSubchunkPacket) {
         let key = packet.key
+        collisionTasks.removeValue(forKey: key)?.cancel()
+
         if packet.indices.isEmpty {
             if let existing = entities.removeValue(forKey: key) {
                 existing.removeFromParent()
             }
             entityColorBuckets.removeValue(forKey: key)
-            triangleCounts.removeValue(forKey: key)
+            if let oldTris = triangleCounts.removeValue(forKey: key) {
+                runningTriangleTotal = max(0, runningTriangleTotal - oldTris)
+            }
             return
         }
 
@@ -439,15 +467,56 @@ final class SceneManager: ObservableObject {
         descriptors.reserveCapacity(bucketOrder.count)
         mats.reserveCapacity(bucketOrder.count)
 
-        for (idx, rgb) in bucketOrder.enumerated() {
-            guard let idxs = bucketIndices[rgb], !idxs.isEmpty else { continue }
-            var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_\(idx)")
+        if bucketOrder.count == 1, let rgb = bucketOrder.first {
+            // Fast path: single-color subchunk uses packet buffers directly with zero copying
+            var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_0")
             desc.positions = MeshBuffer(packet.positions)
             desc.normals = MeshBuffer(packet.normals)
             desc.textureCoordinates = MeshBuffer(packet.uvs)
-            desc.primitives = .triangles(idxs)
+            desc.primitives = .triangles(packet.indices)
             descriptors.append(desc)
             mats.append(material(for: key.layer, rgb: rgb))
+        } else {
+            // Multi-color path: compact ONLY referenced vertices per bucket so GPU VRAM & collision meshes
+            // never duplicate the entire subchunk's vertex arrays N times!
+            let totalVerts = packet.positions.count
+            var remap = [Int32](repeating: -1, count: totalVerts)
+            var usedOriginal: [Int] = []
+            usedOriginal.reserveCapacity(256)
+
+            for (idx, rgb) in bucketOrder.enumerated() {
+                guard let rawIdxs = bucketIndices[rgb], !rawIdxs.isEmpty else { continue }
+                var bPos: [SIMD3<Float>] = []
+                var bNorm: [SIMD3<Float>] = []
+                var bUv: [SIMD2<Float>] = []
+                var bIdx: [UInt32] = []
+                bIdx.reserveCapacity(rawIdxs.count)
+
+                for origIdx32 in rawIdxs {
+                    let orig = Int(origIdx32)
+                    var mapped = remap[orig]
+                    if mapped < 0 {
+                        mapped = Int32(bPos.count)
+                        remap[orig] = mapped
+                        usedOriginal.append(orig)
+                        bPos.append(packet.positions[orig])
+                        bNorm.append(packet.normals[orig])
+                        bUv.append(packet.uvs[orig])
+                    }
+                    bIdx.append(UInt32(mapped))
+                }
+                // Reset only touched entries in O(bucketVerts)
+                for orig in usedOriginal { remap[orig] = -1 }
+                usedOriginal.removeAll(keepingCapacity: true)
+
+                var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_\(idx)")
+                desc.positions = MeshBuffer(bPos)
+                desc.normals = MeshBuffer(bNorm)
+                desc.textureCoordinates = MeshBuffer(bUv)
+                desc.primitives = .triangles(bIdx)
+                descriptors.append(desc)
+                mats.append(material(for: key.layer, rgb: rgb))
+            }
         }
 
         guard !descriptors.isEmpty, let mesh = try? MeshResource.generate(from: descriptors) else {
@@ -469,16 +538,20 @@ final class SceneManager: ObservableObject {
             entities[key] = entity
             targetEntity = entity
         }
-        // Generate exact static mesh collision off the main thread so VR gaze-tap hits the exact block face at 90 fps
+        // Generate exact static mesh collision off the main thread; cancelled automatically if superseded or unloaded
         let meshForCollision = mesh
-        Task.detached(priority: .utility) {
-            if let shape = try? await ShapeResource.generateStaticMesh(from: meshForCollision) {
-                await MainActor.run {
-                    targetEntity.collision = CollisionComponent(shapes: [shape], isStatic: true)
-                }
+        collisionTasks[key] = Task.detached(priority: .utility) { [weak targetEntity] in
+            guard !Task.isCancelled,
+                  let shape = try? await ShapeResource.generateStaticMesh(from: meshForCollision),
+                  !Task.isCancelled else { return }
+            await MainActor.run {
+                targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
             }
         }
-        triangleCounts[key] = packet.indices.count / 3
+        let newTris = packet.indices.count / 3
+        let oldTris = triangleCounts[key] ?? 0
+        triangleCounts[key] = newTris
+        runningTriangleTotal = max(0, runningTriangleTotal - oldTris + newTris)
     }
 
     private func subchunkPosition(for key: SubchunkKey) -> SIMD3<Float> {
