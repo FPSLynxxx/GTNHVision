@@ -2,6 +2,11 @@
 
 This document defines the architecture, engineering constraints, performance budgets, and build/deployment rules for **GTNH Vision Viewer**: an interactive, real-time 3D spatial viewer for a locally hosted **GregTech: New Horizons (GTNH) 2.9.0** server on **Apple Vision Pro (visionOS 2.0)**, with full support for **Distant Horizons (DH)** far-field LOD rendering.
 
+> **END-GOAL ARCHITECTURAL DIRECTIVE (MANDATORY):**
+> The **end goal** of this project is to be **entirely a server-side mode** — **no Minecraft client required and ZERO rendering done on a Minecraft client**.
+> All rendering, meshing, atlas baking, LOD compilation, and UI/tooltip/WAILA generation must run **either on the server/bridge host OR natively on the Apple Vision Pro (AVP)** — choosing whichever side has **less performance impact and makes the most architectural sense** for that workload (e.g., off-tick async chunk meshing, texture atlas baking, DH LOD generation, and raw machine/WAILA data extraction on the server/bridge host; native GPU rendering, shaders, lighting, spatial window management, and SwiftUI/Liquid Glass UI rendering on AVP).
+> Any current Minecraft-client capture shim (`mc-mod/` `CLIENT` mode) is strictly a **temporary development/prototyping bridge** to be retired once full server-side parity is reached.
+
 ---
 
 ## 1. Project Context & Environment
@@ -9,7 +14,7 @@ This document defines the architecture, engineering constraints, performance bud
 - **Game / Modpack:** GregTech: New Horizons (**GTNH 2.9.0**), Minecraft `1.7.10` running on modern Java (LWJGL3ify / Java 17–25), with `EndlessIDs`, GregTech 5 Unofficial (GTNH fork), AE2, and the **Distant Horizons** 1.7.10 backport.
 - **World Host:** Locally hosted GTNH 2.9.0 server (Crafty-4) at `K:\crafty-4\servers\27ec32fc-7049-4caa-8141-7f5a8ffc0630`.
   - **STRICT READ-ONLY SAFETY RULE:** **NEVER** modify, write, or delete any file inside `K:\crafty-4\servers\27ec32fc-7049-4caa-8141-7f5a8ffc0630` without first asking the user and receiving explicit permission. All `bridge/` reads (`level.dat`, `.mca`, `mods/*.jar`, `DistantHorizons.sqlite`) must open files strictly **read-only**.
-- **GTNH 2.9.0 Client Instance (Path A Dual-Mode Mod):** `C:\Users\refle\AppData\Roaming\PrismLauncher\instances\GT_New_Horizons_2.9.0_Java_17-26(1)\.minecraft\mods\gtnhvision.jar` (telemetry logs write to `...\logs\gtnh-vision-telemetry.jsonl`).
+- **GTNH 2.9.0 Client Instance (Temporary Dev Prototype Bridge Only):** `C:\Users\refle\AppData\Roaming\PrismLauncher\instances\GT_New_Horizons_2.9.0_Java_17-26(1)\.minecraft\mods\gtnhvision.jar` (telemetry logs write to `...\logs\gtnh-vision-telemetry.jsonl`). *Transitional only — the target architecture eliminates the Minecraft client completely.*
 - **Target Device:** Apple Vision Pro (`visionOS 2.0`, `arm64`, `RealityDevice14,1`) — 90 Hz stereo rendering.
 - **Dev & Deploy Pipeline (No Mac, No Paid Apple Developer Account):**
   - **Code & Bridge Host:** Windows (PowerShell 5.1).
@@ -21,7 +26,7 @@ This document defines the architecture, engineering constraints, performance bud
 
 ## 2. System Architecture
 
-The repository is split into three cleanly decoupled components sharing a compact binary WebSocket protocol:
+The repository is split into three cleanly decoupled components sharing a compact binary WebSocket protocol. **Target deployment is 100% server-side + Apple Vision Pro (zero client-side Minecraft rendering):** every rendering/compute responsibility belongs on either the **server/bridge host** (off-tick background threads) or **Apple Vision Pro** (M2 GPU / native SwiftUI & RealityKit), whichever minimizes performance impact and fits the workload cleanly.
 
 ```text
 gtnh-vision-viewer/
