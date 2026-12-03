@@ -872,6 +872,9 @@ const state = {
   meshes: new Map(),
   totalTris: 0,
   tps: 20.0,
+  mspt: 12.0,
+  dim: null,
+  dimName: 'Overworld',
   fps: 0,
   alerts: [],
   inspected: null,
@@ -1864,9 +1867,9 @@ function buildControlsBody() {
     <div class="row" style="justify-content:space-between;">
       <div class="row" style="gap:7px;min-width:0;">
         <span class="status-dot ${state.connected ? 'connected' : ''}"></span>
-        <span style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(state.worldName)}</span>
+        <span style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(state.dimName || state.worldName)}</span>
       </div>
-      <span style="font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums;">${state.fps.toFixed(0)} fps · ${state.tps.toFixed(1)} TPS</span>
+      <span style="font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums;">${state.fps.toFixed(0)} fps · ${state.tps.toFixed(1)} TPS · ${state.mspt.toFixed(0)}ms</span>
     </div>
 
     <div class="section-label">GTNH Bridge</div>
@@ -2656,6 +2659,14 @@ function handleBinaryFrame(buf) {
     try {
       const tick = JSON.parse(jsonStr);
       state.tps = tick.tps ?? 20.0;
+      state.mspt = tick.mspt ?? 12.0;
+      if (tick.dimName) state.dimName = tick.dimName;
+      if (tick.dim !== undefined && state.dim !== null && state.dim !== tick.dim) {
+        clearSceneMeshes();
+        state.alerts = [];
+        state.inspected = null;
+      }
+      if (tick.dim !== undefined) state.dim = tick.dim;
       if (!state.originLocked) {
         state.origin.set(tick.originX || 0, tick.originY || 65, tick.originZ || 0);
         state.originLocked = true;

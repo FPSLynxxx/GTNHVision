@@ -1,0 +1,2155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GTNH Vision — Interactive visionOS Window Manager &amp; Custom GUI Builder Preview</title>
+<style>
+  :root {
+    --glass-bg: rgba(24, 28, 42, 0.54);
+    --glass-border: rgba(255, 255, 255, 0.20);
+    --cyan: #38e8ff;
+    --blue: #4f9cff;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --purple: #c084fc;
+    --red: #f87171;
+    --text: #f3f6ff;
+    --muted: rgba(215, 224, 248, 0.68);
+    --global-scale: 1;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+    color: var(--text);
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #141720;
+    position: relative;
+  }
+
+  /* Simulated visionOS Passthrough Room / Sky Dome Backdrop */
+  #backdrop {
+    position: fixed; inset: 0; z-index: 0;
+    transition: background 0.5s ease;
+    background:
+      radial-gradient(ellipse 80% 55% at 50% 35%, rgba(118, 134, 175, 0.22), transparent 70%),
+      radial-gradient(ellipse 90% 40% at 50% 100%, rgba(168, 128, 92, 0.28), transparent 65%),
+      linear-gradient(180deg, #1b1f2e 0%, #262b3d 48%, #2e2926 78%, #1e1b19 100%);
+  }
+  #backdrop.sky-day {
+    background: linear-gradient(180deg, #4b8fe8 0%, #86bdf5 48%, #b6daf9 62%, #4a6382 100%);
+  }
+  #backdrop.sky-sunset {
+    background: linear-gradient(180deg, #2d3062 0%, #9b4b63 44%, #ee965b 62%, #2a2433 100%);
+  }
+  #backdrop.sky-night {
+    background: linear-gradient(180deg, #070b18 0%, #111936 52%, #1d284d 68%, #0a0e1b 100%);
+  }
+  #backdrop.sky-nether {
+    background: linear-gradient(180deg, #220807 0%, #4a120f 52%, #2e0a09 100%);
+  }
+  #backdrop.sky-space {
+    background: radial-gradient(circle at 30% 25%, #1d2548 0%, #070912 65%);
+  }
+  /* Subtle passthrough desk surface */
+  #passthrough-desk {
+    position: fixed; left: 50%; bottom: -80px; transform: translateX(-50%) perspective(900px) rotateX(68deg);
+    width: 1100px; height: 460px; border-radius: 36px;
+    background: linear-gradient(180deg, rgba(162, 126, 92, 0.34), rgba(92, 70, 52, 0.42));
+    border: 1px solid rgba(255,255,255,0.12);
+    box-shadow: 0 -20px 80px rgba(0,0,0,0.45);
+    pointer-events: none; z-index: 1;
+    transition: opacity 0.4s ease;
+  }
+
+  /* Interactive Tabletop Hologram Canvas (Center Stage, Zero Volume Culling) */
+  #tabletop-stage {
+    position: fixed; inset: 0; z-index: 2; pointer-events: auto;
+  }
+  #tabletop-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  #tabletop-canvas:active { cursor: grabbing; }
+
+  /* Option 1: Auto-Facing Front Edge Pill */
+  #front-pill-wrap {
+    position: fixed; z-index: 25;
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    transform: translate(-50%, -50%);
+    transition: opacity 0.25s ease, transform 0.12s ease-out;
+  }
+  #front-pill-wrap.hidden-inside { opacity: 0; pointer-events: none; }
+  .front-pill {
+    display: flex; align-items: center; gap: 10px;
+    padding: 6px 10px;
+    border-radius: 999px;
+    background: rgba(20, 24, 38, 0.62);
+    backdrop-filter: blur(22px) saturate(145%);
+    -webkit-backdrop-filter: blur(22px) saturate(145%);
+    border: 1.2px solid rgba(56, 232, 255, 0.48);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255,255,255,0.18);
+  }
+  .front-pill-grab {
+    width: 96px; height: 7px; border-radius: 999px;
+    background: rgba(165, 230, 255, 0.48);
+    cursor: grab; transition: background 0.15s, transform 0.15s;
+  }
+  .front-pill-grab:hover, .front-pill-grab.active {
+    background: var(--cyan); transform: scaleX(1.12);
+  }
+
+  /* Sandbox Top-Left Info Strip */
+  #sandbox-bar {
+    position: fixed; top: 12px; left: 14px; z-index: 200;
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 7px 12px; border-radius: 999px;
+    background: rgba(16, 19, 30, 0.78);
+    backdrop-filter: blur(18px);
+    border: 1px solid rgba(255,255,255,0.16);
+    font-size: 11.5px;
+  }
+  #sandbox-bar .tag {
+    font-weight: 700; color: var(--cyan); letter-spacing: 0.3px;
+  }
+
+  /* Upper-Field Compact HUD Status Bar (Pinned Windows) */
+  #status-bar-root {
+    position: fixed; top: 58px; left: 50%; transform: translateX(-50%);
+    z-index: 80; display: flex; gap: 12px; align-items: center;
+    pointer-events: none;
+  }
+  .hud-capsule {
+    pointer-events: auto;
+    display: flex; align-items: center; gap: 10px;
+    height: 50px; padding: 0 14px;
+    border-radius: 999px;
+    background: rgba(20, 24, 38, 0.64);
+    backdrop-filter: blur(22px) saturate(145%);
+    border: 1.4px solid rgba(56, 232, 255, 0.52);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.42);
+    font-size: 12.5px;
+  }
+
+  /* 3D Cylindrical Cockpit Workspace Container */
+  #workspace-root {
+    position: fixed; inset: 0; z-index: 40;
+    pointer-events: none;
+    perspective: 1400px;
+    transform-style: preserve-3d;
+  }
+
+  /* SVG Tether Layer for 3D World-Pinned Cards */
+  #tether-svg {
+    position: fixed; inset: 0; z-index: 35; pointer-events: none;
+    width: 100%; height: 100%;
+  }
+
+  /* Spatial Liquid Glass Window */
+  .spatial-win {
+    position: absolute;
+    pointer-events: auto;
+    transform-origin: center center;
+    will-change: transform, left, top;
+    transition: box-shadow 0.15s ease;
+  }
+  .win-glass {
+    width: 100%; height: 100%;
+    border-radius: 26px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(24px) saturate(145%);
+    -webkit-backdrop-filter: blur(24px) saturate(145%);
+    border: 1.2px solid var(--glass-border);
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    display: flex; flex-direction: column; overflow: hidden;
+    position: relative;
+  }
+  .spatial-win.locked .win-glass,
+  .spatial-win.docked .win-glass {
+    border-color: rgba(56, 232, 255, 0.58);
+    border-width: 1.6px;
+  }
+  .spatial-win.invalid .win-glass {
+    border-color: rgba(248, 113, 113, 0.85);
+    border-width: 1.8px;
+  }
+  .spatial-win.tab-target .win-glass {
+    border-color: var(--cyan);
+    border-width: 2.6px;
+    box-shadow: 0 0 32px rgba(56, 232, 255, 0.35), 0 22px 54px rgba(0,0,0,0.5);
+  }
+
+  /* Title Bar */
+  .win-titlebar {
+    height: 52px; min-height: 52px;
+    padding: 0 12px;
+    display: flex; align-items: center; gap: 7px;
+    background: rgba(255, 255, 255, 0.055);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.13);
+    cursor: grab;
+  }
+  .win-titlebar:active { cursor: grabbing; }
+  .win-title-text {
+    font-size: 14px; font-weight: 700; color: #fff;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    flex: 1; min-width: 0;
+  }
+  .win-title-input {
+    flex: 1; min-width: 80px;
+    background: rgba(0,0,0,0.42); color: #fff;
+    border: 1px solid var(--cyan); border-radius: 8px;
+    padding: 4px 8px; font-size: 13px; outline: none;
+    user-select: text; -webkit-user-select: text;
+  }
+  .badge-pill {
+    font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    white-space: nowrap;
+  }
+  .badge-locked { background: var(--cyan); color: #06131c; }
+  .badge-invalid { background: var(--red); color: #fff; }
+  .badge-scale { background: rgba(0,0,0,0.55); color: var(--cyan); font-variant-numeric: tabular-nums; }
+
+  /* Tabs inside Title Bar */
+  .tab-strip { display: flex; gap: 5px; flex: 1; overflow-x: auto; align-items: center; }
+  .tab-chip {
+    display: flex; align-items: center; gap: 5px;
+    padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    background: rgba(255,255,255,0.10); color: rgba(255,255,255,0.88);
+    cursor: pointer; white-space: nowrap; border: none;
+  }
+  .tab-chip.active { background: var(--cyan); color: #06131c; }
+  .tab-detach {
+    margin-left: 2px; opacity: 0.75; cursor: pointer; font-size: 11px;
+    padding: 0 3px; border-radius: 999px;
+  }
+  .tab-detach:hover { opacity: 1; background: rgba(0,0,0,0.22); }
+
+  /* HIG Circular & Capsule Buttons */
+  .icon-btn {
+    width: 34px; height: 34px; min-width: 34px;
+    border-radius: 999px; border: none;
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff; font-size: 13px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: background 0.14s, transform 0.14s;
+  }
+  .icon-btn:hover { background: rgba(255, 255, 255, 0.25); transform: scale(1.06); }
+  .icon-btn.cyan { background: rgba(56, 232, 255, 0.22); color: var(--cyan); }
+  .icon-btn.danger { background: rgba(248, 113, 113, 0.22); color: var(--red); }
+
+  .pill-btn {
+    height: 36px; padding: 0 13px; border-radius: 999px; border: none;
+    background: rgba(255, 255, 255, 0.13); color: #fff;
+    font-size: 12px; font-weight: 700; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    white-space: nowrap; transition: background 0.14s, transform 0.12s;
+  }
+  .pill-btn:hover { background: rgba(255, 255, 255, 0.24); transform: translateY(-0.5px); }
+  .pill-btn.cyan { background: var(--cyan); color: #051621; }
+  .pill-btn.blue { background: var(--blue); color: #fff; }
+  .pill-btn.indigo { background: #6366f1; color: #fff; }
+  .pill-btn.teal { background: #14b8a6; color: #04201c; }
+  .pill-btn.orange { background: #f59e0b; color: #1f1103; }
+  .pill-btn.green { background: var(--green); color: #052014; }
+  .pill-btn.red { background: #ef4444; color: #fff; }
+  .pill-btn.purple { background: #a855f7; color: #fff; }
+  .pill-btn.sm { height: 30px; padding: 0 10px; font-size: 11px; }
+
+  /* Window Body */
+  .win-body {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 14px;
+    scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent;
+  }
+
+  /* Native Apple visionOS Slim Bottom Grab Bar & Single Bottom-Right Resize Arc */
+  .win-grab-bar {
+    position: absolute; left: 50%; bottom: -17px; transform: translateX(-50%);
+    height: 8px; width: 44%; min-width: 84px; max-width: 170px;
+    border-radius: 999px;
+    background: rgba(226, 236, 255, 0.36);
+    cursor: grab; transition: background 0.14s, transform 0.14s;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+  }
+  .win-grab-bar:hover, .spatial-win.dragging .win-grab-bar {
+    background: var(--cyan); transform: translateX(-50%) scaleX(1.08);
+  }
+  .win-resize-br {
+    position: absolute; right: -10px; bottom: -10px;
+    width: 24px; height: 24px; cursor: nwse-resize;
+    border-right: 4px solid rgba(212, 230, 255, 0.42);
+    border-bottom: 4px solid rgba(212, 230, 255, 0.42);
+    border-bottom-right-radius: 13px;
+    transition: border-color 0.14s, transform 0.14s;
+  }
+  .win-resize-br:hover, .spatial-win.resizing .win-resize-br {
+    border-color: var(--cyan); transform: scale(1.12);
+  }
+
+  /* Magnetic Snap Seam Indicator */
+  #snap-preview {
+    position: fixed; z-index: 150; pointer-events: none;
+    background: var(--cyan);
+    border-radius: 999px;
+    box-shadow: 0 0 18px rgba(56, 232, 255, 0.9);
+    display: none;
+  }
+
+  /* Tab Merge Overlay */
+  .tab-merge-overlay {
+    position: absolute; inset: 0; z-index: 20;
+    background: rgba(6, 24, 38, 0.52);
+    display: flex; align-items: center; justify-content: center;
+    pointer-events: none;
+  }
+  .tab-merge-badge {
+    padding: 8px 16px; border-radius: 999px;
+    background: rgba(56, 232, 255, 0.24);
+    border: 1.5px solid var(--cyan); color: #fff;
+    font-size: 13px; font-weight: 700;
+  }
+
+  /* Draggable Spatial Dock / Taskbar */
+  #dock-wrap {
+    position: fixed; z-index: 120;
+    display: flex; flex-direction: column; align-items: center; gap: 7px;
+    transform: translate(-50%, 0);
+  }
+  #dock-pill {
+    display: flex; align-items: center; gap: 7px; flex-wrap: nowrap;
+    padding: 7px 12px; border-radius: 999px;
+    background: rgba(20, 24, 38, 0.66);
+    backdrop-filter: blur(24px) saturate(150%);
+    border: 1.2px solid rgba(255,255,255,0.22);
+    box-shadow: 0 16px 42px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255,255,255,0.16);
+  }
+  .dock-sep { width: 1px; height: 22px; background: rgba(255,255,255,0.18); margin: 0 2px; }
+  #dock-grab {
+    width: 170px; height: 7px; border-radius: 999px;
+    background: rgba(226, 236, 255, 0.36); cursor: grab;
+    transition: background 0.14s, transform 0.14s;
+  }
+  #dock-grab:hover, #dock-grab.active { background: var(--cyan); transform: scaleX(1.08); }
+
+  /* WAILA Tooltip Box (Authentic Minecraft 1.7.10 Dark Purple Frame) */
+  .waila-box {
+    background: rgba(16, 0, 16, 0.92);
+    border: 2px solid #5000ff;
+    outline: 2px solid rgba(16, 0, 16, 0.95);
+    border-radius: 5px;
+    padding: 10px 12px;
+    font-family: "Consolas", "Courier New", monospace;
+    font-size: 12px; line-height: 1.48;
+    color: #e2e8f0;
+    box-shadow: inset 0 0 12px rgba(80, 0, 255, 0.25);
+  }
+  .waila-title { color: #fff; font-weight: 700; font-size: 13px; margin-bottom: 3px; }
+  .waila-mod { color: #60a5fa; font-style: italic; margin-top: 3px; }
+
+  /* Custom GUI Builder Cards & Widgets */
+  .dash-toolbar {
+    display: flex; align-items: center; gap: 6px; padding-bottom: 10px;
+    margin-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.12);
+    flex-wrap: wrap;
+  }
+  .dash-row { display: grid; gap: 10px; margin-bottom: 10px; }
+  .dash-row.cols-1 { grid-template-columns: 1fr; }
+  .dash-row.cols-2 { grid-template-columns: 1fr 1fr; }
+  .w-card {
+    padding: 11px 12px; border-radius: 16px;
+    background: rgba(255, 255, 255, 0.065);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .w-card.editing { border-color: rgba(56, 232, 255, 0.45); }
+  .w-card.section { background: transparent; border-color: transparent; padding: 4px 2px; }
+  .w-head { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; color: rgba(255,255,255,0.92); }
+  .w-val { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .w-sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar-track { height: 10px; border-radius: 999px; background: rgba(255,255,255,0.14); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width 0.35s ease; }
+  .spark-canvas { width: 100%; height: 58px; border-radius: 10px; background: rgba(0,0,0,0.24); display: block; }
+  .w-edit-bar {
+    display: flex; align-items: center; gap: 5px; padding-top: 7px;
+    border-top: 1px solid rgba(255,255,255,0.10);
+  }
+  .palette-box {
+    padding: 11px; border-radius: 16px;
+    background: rgba(56, 232, 255, 0.08);
+    border: 1px solid rgba(56, 232, 255, 0.25);
+    margin-top: 4px;
+  }
+  .palette-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; margin-top: 8px; }
+
+  /* HIG Widget Configuration Modal Sheet */
+  #sheet-backdrop {
+    position: fixed; inset: 0; z-index: 300;
+    background: rgba(6, 9, 18, 0.56);
+    backdrop-filter: blur(8px);
+    display: none; align-items: center; justify-content: center;
+  }
+  #sheet-backdrop.open { display: flex; }
+  .hig-sheet {
+    width: 450px; max-width: 92vw; max-height: 86vh; overflow-y: auto;
+    border-radius: 26px; padding: 18px 20px;
+    background: rgba(24, 29, 46, 0.88);
+    backdrop-filter: blur(28px);
+    border: 1.4px solid rgba(255,255,255,0.22);
+    box-shadow: 0 28px 70px rgba(0,0,0,0.65);
+    display: flex; flex-direction: column; gap: 13px;
+  }
+  .sheet-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+  .sheet-field label { font-weight: 700; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .sheet-input, .sheet-select {
+    background: rgba(0,0,0,0.36); color: #fff;
+    border: 1px solid rgba(255,255,255,0.20); border-radius: 10px;
+    padding: 8px 10px; font-size: 13px; outline: none;
+    user-select: text; -webkit-user-select: text;
+  }
+  .sheet-select option { background: #1a1f30; color: #fff; }
+  .swatch-row { display: flex; gap: 9px; }
+  .swatch {
+    width: 28px; height: 28px; border-radius: 999px; cursor: pointer;
+    border: 2.5px solid transparent; transition: transform 0.12s;
+  }
+  .swatch.active { border-color: #fff; transform: scale(1.14); }
+
+  /* Controls Helpers */
+  .ctrl-section-title { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; margin: 10px 0 6px; }
+  .ctrl-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .ctrl-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 7px; }
+  .ctrl-divider { height: 1px; background: rgba(255,255,255,0.12); margin: 10px 0; }
+  .toast {
+    position: fixed; top: 14px; right: 16px; z-index: 400;
+    padding: 9px 15px; border-radius: 999px;
+    background: rgba(16, 22, 36, 0.88); border: 1px solid var(--cyan);
+    color: #fff; font-size: 12px; font-weight: 700;
+    opacity: 0; transform: translateY(-8px); pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+  <div id="backdrop"></div>
+  <div id="passthrough-desk"></div>
+
+  <div id="tabletop-stage">
+    <canvas id="tabletop-canvas"></canvas>
+  </div>
+
+  <!-- Option 1 Auto-Facing Front Edge Pill -->
+  <div id="front-pill-wrap">
+    <div class="front-pill">
+      <span style="color:var(--cyan);font-size:12px;font-weight:700;padding-left:4px;">::: Tabletop</span>
+      <span style="width:1px;height:18px;background:rgba(255,255,255,0.2);"></span>
+      <button class="pill-btn cyan sm" id="front-pill-1to1">⤢ 1:1</button>
+      <button class="icon-btn" id="front-pill-reset" style="width:30px;height:30px;min-width:30px;" title="Reset Tabletop">↺</button>
+    </div>
+    <div class="front-pill-grab" id="front-pill-grab" title="Drag to move Tabletop in 3D"></div>
+  </div>
+
+  <!-- Sandbox Quick Controls Bar -->
+  <div id="sandbox-bar">
+    <span class="tag">visionOS 2.0 Interactive Preview</span>
+    <span style="color:var(--muted);">Click any 3D block to inspect · Drag bottom bars to snap/tab · Scroll to zoom Tabletop ↔ 1:1</span>
+    <button class="pill-btn sm" id="sb-sim-invalid">Simulate Broken Block</button>
+    <button class="pill-btn sm" id="sb-sim-alert">Toggle GT Fault</button>
+    <button class="pill-btn sm cyan" id="sb-demo-power">Demo Multi-Block Power GUI</button>
+  </div>
+
+  <div id="status-bar-root"></div>
+  <svg id="tether-svg"></svg>
+  <div id="workspace-root"></div>
+  <div id="snap-preview"></div>
+
+  <!-- Draggable Spatial Taskbar / Dock -->
+  <div id="dock-wrap">
+    <div id="dock-pill"></div>
+    <div id="dock-grab" title="Drag to orbit entire workspace"></div>
+  </div>
+
+  <!-- Apple HIG Widget Configuration Sheet -->
+  <div id="sheet-backdrop">
+    <div class="hig-sheet" id="widget-sheet"></div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  // ==================== Simulated Live GTNH 2.9.0 Base Blocks ====================
+  const MOCK_BLOCKS = [
+    {
+      id: 'lsc', x: -252, y: 64, z: 140, name: 'Lapotronic Supercapacitor', mod: 'KekzTech',
+      colTop: '#38bdf8', colSide: '#0284c7', colFront: '#0ea5e9', bx: -48, by: 0, bz: -34, bw: 24, bh: 28, bd: 24,
+      status: 'Running', progress: 0.74, progressText: '74.2%',
+      euStoredNum: 1.48e11, euCapNum: 2.0e11, euRateNum: 32768,
+      fluidName: null, fluidStored: 0, fluidCap: 0, itemCount: -1, itemCap: 0
+    },
+    {
+      id: 'oil', x: -249, y: 63, z: 132, name: 'Super Tank I', mod: 'GregTech',
+      colTop: '#64748b', colSide: '#334155', colFront: '#475569', bx: -14, by: 0, bz: -30, bw: 16, bh: 18, bd: 16,
+      status: 'Running', progress: 0.885, progressText: '88.5%',
+      euStoredNum: 0, euCapNum: 0, euRateNum: 0,
+      fluidName: 'Oil', fluidStored: 3542417, fluidCap: 4000000, itemCount: -1, itemCap: 0
+    },
+    {
+      id: 'fuel', x: -245, y: 66, z: 129, name: 'Low Voltage Fluid Tank', mod: 'GregTech',
+      colTop: '#f59e0b', colSide: '#b45309', colFront: '#d97706', bx: 8, by: 0, bz: -28, bw: 16, bh: 18, bd: 16,
+      status: 'Running', progress: 0.96, progressText: '96.0%',
+      euStoredNum: 0, euCapNum: 0, euRateNum: 0,
+      fluidName: 'Diesel Fuel', fluidStored: 61440, fluidCap: 64000, itemCount: -1, itemCap: 0
+    },
+    {
+      id: 'steam', x: -243, y: 67, z: 139, name: 'Iron Tank Gauge', mod: 'Railcraft',
+      colTop: '#cbd5e1', colSide: '#64748b', colFront: '#94a3b8', bx: 30, by: 0, bz: -30, bw: 20, bh: 26, bd: 20,
+      status: 'Formed: Yes', progress: 0.72, progressText: '72.0%',
+      euStoredNum: 0, euCapNum: 0, euRateNum: 0,
+      fluidName: 'Steam', fluidStored: 1440000, fluidCap: 2000000, itemCount: -1, itemCap: 0
+    },
+    {
+      id: 'grinder', x: -245, y: 64, z: 150, name: 'Steam Grinder', mod: 'GregTech',
+      colTop: '#ea8c55', colSide: '#9a4d22', colFront: '#c96f38', bx: -24, by: 0, bz: 8, bw: 20, bh: 20, bd: 20,
+      status: 'Running', progress: 0.16, progressText: '5.0s / 32.0s',
+      euStoredNum: 0, euCapNum: 0, euRateNum: -400,
+      fluidName: 'Steam', fluidStored: 12000, fluidCap: 16000, itemCount: -1, itemCap: 0
+    },
+    {
+      id: 'ebf', x: -236, y: 64, z: 146, name: 'Electric Blast Furnace', mod: 'GregTech',
+      colTop: '#fb923c', colSide: '#7c2d12', colFront: '#c2410c', bx: 6, by: 0, bz: 8, bw: 22, bh: 28, bd: 22,
+      status: 'Running', progress: 0.42, progressText: '12.6s / 30.0s',
+      euStoredNum: 81920, euCapNum: 131072, euRateNum: -480,
+      fluidName: null, fluidStored: 0, fluidCap: 0, itemCount: -1, itemCap: 0
+    },
+    {
+      id: 'barrel', x: -229, y: 64, z: 152, name: 'JABBA Barrel (Steel Ingot)', mod: 'JABBA',
+      colTop: '#a16207', colSide: '#713f12', colFront: '#854d0e', bx: 34, by: 0, bz: 12, bw: 14, bh: 16, bd: 14,
+      status: 'Active', progress: 0.68, progressText: '2784 / 4096',
+      euStoredNum: 0, euCapNum: 0, euRateNum: 0,
+      fluidName: null, fluidStored: 0, fluidCap: 0, itemName: 'Steel Ingot', itemCount: 2784, itemCap: 4096
+    }
+  ];
+
+  // ==================== App & Window Manager State (1:1 visionOS Parity) ====================
+  const DOCK_GAP_X = 24;
+  const DOCK_GAP_Y = 44; // Clears slim bottom window grab bar completely!
+  const SNAP_RADIUS = 56;
+  const TAB_MERGE_RADIUS = 68;
+  const ACCENTS = {
+    cyan: '#38e8ff', emerald: '#34d399', amber: '#fbbf24',
+    purple: '#c084fc', red: '#f87171', blue: '#4f9cff'
+  };
+
+  const state = {
+    tps: 20.0, mspt: 11.4, fps: 90,
+    dim: 0, dimName: 'Overworld',
+    usePassthrough: true,
+    timeOfDay: 'day',
+    xray: 'All',
+    ySlice: 256,
+    tableScale: 0.18, // 0.05..1.0 continuum (<= 0.35 tabletop, > 0.35 inside!)
+    targetTableScale: 0.18,
+    tableOffsetX: 0, tableOffsetY: 36,
+    tableYaw: 0.42,
+    workspaceOffsetX: 0, workspaceOffsetY: 0,
+    globalUIScale: 1.0,
+    hideAll: false,
+    inspectedBlock: MOCK_BLOCKS[4],
+    alerts: [],
+    beaconsOn: true,
+    simInvalidBlocks: false,
+    nextZ: 20,
+    dupCounter: 0,
+    activeSnap: null,
+    draggingWinId: null,
+    resizingWinId: null,
+    renamingWinId: null,
+    editingDashboard: false,
+    activeDashboardId: 'dash-power',
+    dashboards: [
+      {
+        id: 'dash-power',
+        title: 'Power GUI',
+        icon: '⚡',
+        widgets: [
+          {
+            id: 'w-sec-1', kind: 'sectionLabel', label: 'POWER & FUEL SYSTEMS',
+            accent: 'cyan', colSpan: 2,
+            source: { type: 'staticText', text: '100% manually assigned — tap Edit or "Demo Multi-Block Power GUI" above' }
+          },
+          {
+            id: 'w-tps', kind: 'metricText', label: 'Server Tick', accent: 'blue', colSpan: 1,
+            source: { type: 'systemMetric', metric: 'serverTps' }
+          },
+          {
+            id: 'w-alerts', kind: 'statusBadge', label: 'GT Alerts', accent: 'amber', colSpan: 1,
+            source: { type: 'systemMetric', metric: 'alertCount' }
+          }
+        ]
+      }
+    ],
+    histories: {}, // widgetId -> number[]
+    windows: [
+      {
+        id: 'controls', kind: 'controls', title: 'GTNH Controls', customTitle: null,
+        w: 364, h: 520, scale: 1.0, x: -420, y: 10, isOpen: true, isMinimized: false,
+        pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: null,
+        lockedBlockId: null, invalid: false, z: 10
+      },
+      {
+        id: 'inspector', kind: 'inspector', title: 'WAILA Inspector', customTitle: null,
+        w: 446, h: 312, scale: 1.0, x: 410, y: -115, isOpen: true, isMinimized: false,
+        pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: null,
+        lockedBlockId: null, invalid: false, z: 11
+      },
+      {
+        id: 'alerts', kind: 'alerts', title: 'Machine Alerts', customTitle: null,
+        w: 358, h: 300, scale: 1.0, x: 410, y: 225, isOpen: false, isMinimized: false,
+        pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: null,
+        lockedBlockId: null, invalid: false, z: 12
+      },
+      {
+        id: 'dashboards', kind: 'dashboards', title: 'Custom GUIs', customTitle: null,
+        w: 454, h: 510, scale: 1.0, x: 410, y: 20, isOpen: true, isMinimized: false,
+        pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: null,
+        lockedBlockId: null, invalid: false, z: 13
+      }
+    ]
+  };
+
+  // Restore saved dashboards if present
+  try {
+    const savedDash = localStorage.getItem('gtnhvision.preview.dashboards.v1');
+    if (savedDash) {
+      const parsed = JSON.parse(savedDash);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        state.dashboards = parsed;
+        state.activeDashboardId = parsed[0].id;
+      }
+    }
+  } catch {}
+
+  function saveDashboards() {
+    try { localStorage.setItem('gtnhvision.preview.dashboards.v1', JSON.stringify(state.dashboards)); } catch {}
+  }
+
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  // ==================== Formatting Helpers ====================
+  function fmtEu(v) {
+    const a = Math.abs(v);
+    if (a >= 1e12) return (v / 1e12).toFixed(2) + 'T EU';
+    if (a >= 1e9) return (v / 1e9).toFixed(2) + 'G EU';
+    if (a >= 1e6) return (v / 1e6).toFixed(2) + 'M EU';
+    if (a >= 1e3) return (v / 1e3).toFixed(1) + 'k EU';
+    return Math.round(v) + ' EU';
+  }
+  function fmtRate(v) {
+    const s = v > 0 ? '+' : (v < 0 ? '-' : '');
+    const a = Math.abs(v);
+    if (a >= 1e6) return s + (a / 1e6).toFixed(2) + 'M EU/t';
+    if (a >= 1e3) return s + (a / 1e3).toFixed(1) + 'k EU/t';
+    return s + Math.round(a) + ' EU/t';
+  }
+  function fmtLiters(v) {
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M L';
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + 'k L';
+    return Math.round(v) + ' L';
+  }
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  // ==================== Window Geometry, Anti-Overlap & Snapping ====================
+  const getWin = id => state.windows.find(w => w.id === id);
+  const effScale = w => w.scale * state.globalUIScale;
+  const effW = w => w.w * effScale(w);
+  const effH = w => w.h * effScale(w);
+  const isVisibleFloat = w => !state.hideAll && w.isOpen && !w.isMinimized && !w.tabParentId && w.pinMode === 'floating';
+
+  function collectSubtree(rootId) {
+    const res = new Set([rootId]);
+    const q = [rootId];
+    while (q.length) {
+      const cur = q.pop();
+      for (const w of state.windows) {
+        if (w.dockedTo && w.dockedTo.targetId === cur && !res.has(w.id)) {
+          res.add(w.id); q.push(w.id);
+        }
+      }
+    }
+    return res;
+  }
+
+  function wouldOverlap(cx, cy, hw, hh, excluding) {
+    const padX = DOCK_GAP_X * 0.45, padY = DOCK_GAP_Y * 0.45;
+    for (const o of state.windows) {
+      if (!isVisibleFloat(o) || excluding.has(o.id)) continue;
+      const ohw = effW(o) * 0.5, ohh = effH(o) * 0.5;
+      if ((hw + ohw + padX) - Math.abs(cx - o.x) > 5 && (hh + ohh + padY) - Math.abs(cy - o.y) > 5) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function alignAxis(src, sHalf, dst, dHalf) {
+    const tol = 38;
+    if (Math.abs(src - dst) < tol) return dst;
+    const high = (dst + dHalf) - sHalf;
+    if (Math.abs(src - high) < tol) return high;
+    const low = (dst - dHalf) + sHalf;
+    if (Math.abs(src - low) < tol) return low;
+    return src;
+  }
+
+  function findBestSnap(srcId, px, py, excluding) {
+    const src = getWin(srcId);
+    if (!src) return null;
+    const sw = effW(src), sh = effH(src), shw = sw * 0.5, shh = sh * 0.5;
+
+    // 1. Intentional Center / Title-bar Tab Merge (non-locked single windows)
+    if (!src.lockedBlockId && excluding.size === 1) {
+      let bestTab = null, bestD = TAB_MERGE_RADIUS;
+      for (const t of state.windows) {
+        if (!isVisibleFloat(t) || t.lockedBlockId || excluding.has(t.id)) continue;
+        const thh = effH(t) * 0.5;
+        const dCenter = Math.hypot(px - t.x, py - t.y);
+        const dTitle = Math.hypot(px - t.x, py - (t.y - thh + 26));
+        const d = Math.min(dCenter, dTitle);
+        if (d < bestD) {
+          bestD = d;
+          bestTab = { sourceId: srcId, targetId: t.id, kind: 'tabMerge' };
+        }
+      }
+      if (bestTab) return bestTab;
+    }
+
+    // 2. Collision-Free Edge Docking (with exact DOCK_GAP_X=24 & DOCK_GAP_Y=44!)
+    let best = null, bestDist = SNAP_RADIUS;
+    for (const t of state.windows) {
+      if (!isVisibleFloat(t) || excluding.has(t.id)) continue;
+      const tw = effW(t), th = effH(t), thw = tw * 0.5, thh = th * 0.5;
+      const sumW = shw + thw + DOCK_GAP_X;
+      const sumH = shh + thh + DOCK_GAP_Y;
+      const yOv = Math.abs(py - t.y) <= (shh + thh + 28);
+      const xOv = Math.abs(px - t.x) <= (shw + thw + 28);
+      const excl = new Set([...excluding, t.id]);
+
+      const checks = [
+        { edge: 'right', ok: yOv, dist: Math.abs(px - (t.x + sumW)),
+          cx: t.x + sumW, cy: alignAxis(py, shh, t.y, thh),
+          seamX: t.x + thw + DOCK_GAP_X * 0.5, seamY: (alignAxis(py, shh, t.y, thh) + t.y) * 0.5,
+          seamW: 6, seamH: Math.min(sh, th) * 0.85 },
+        { edge: 'left', ok: yOv, dist: Math.abs(px - (t.x - sumW)),
+          cx: t.x - sumW, cy: alignAxis(py, shh, t.y, thh),
+          seamX: t.x - thw - DOCK_GAP_X * 0.5, seamY: (alignAxis(py, shh, t.y, thh) + t.y) * 0.5,
+          seamW: 6, seamH: Math.min(sh, th) * 0.85 },
+        { edge: 'bottom', ok: xOv, dist: Math.abs(py - (t.y + sumH)),
+          cx: alignAxis(px, shw, t.x, thw), cy: t.y + sumH,
+          seamX: (alignAxis(px, shw, t.x, thw) + t.x) * 0.5, seamY: t.y + thh + DOCK_GAP_Y * 0.5,
+          seamW: Math.min(sw, tw) * 0.85, seamH: 6 },
+        { edge: 'top', ok: xOv, dist: Math.abs(py - (t.y - sumH)),
+          cx: alignAxis(px, shw, t.x, thw), cy: t.y - sumH,
+          seamX: (alignAxis(px, shw, t.x, thw) + t.x) * 0.5, seamY: t.y - thh - DOCK_GAP_Y * 0.5,
+          seamW: Math.min(sw, tw) * 0.85, seamH: 6 }
+      ];
+      for (const c of checks) {
+        if (c.ok && c.dist < bestDist && !wouldOverlap(c.cx, c.cy, shw, shh, excl)) {
+          bestDist = c.dist;
+          best = {
+            sourceId: srcId, targetId: t.id, kind: 'edge', edge: c.edge,
+            alignOffset: (c.edge === 'left' || c.edge === 'right') ? (c.cy - t.y) : (c.cx - t.x),
+            cx: c.cx, cy: c.cy, seamX: c.seamX, seamY: c.seamY, seamW: c.seamW, seamH: c.seamH
+          };
+        }
+      }
+    }
+    return best;
+  }
+
+  function recomputeDocked() {
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      for (const w of state.windows) {
+        if (!isVisibleFloat(w) || !w.dockedTo) continue;
+        const p = getWin(w.dockedTo.targetId);
+        if (!p || !isVisibleFloat(p)) { w.dockedTo = null; continue; }
+        const sumW = effW(w) * 0.5 + effW(p) * 0.5 + DOCK_GAP_X;
+        const sumH = effH(w) * 0.5 + effH(p) * 0.5 + DOCK_GAP_Y;
+        let nx = w.x, ny = w.y;
+        if (w.dockedTo.edge === 'right') { nx = p.x + sumW; ny = p.y + w.dockedTo.alignOffset; }
+        else if (w.dockedTo.edge === 'left') { nx = p.x - sumW; ny = p.y + w.dockedTo.alignOffset; }
+        else if (w.dockedTo.edge === 'bottom') { nx = p.x + w.dockedTo.alignOffset; ny = p.y + sumH; }
+        else if (w.dockedTo.edge === 'top') { nx = p.x + w.dockedTo.alignOffset; ny = p.y - sumH; }
+        if (Math.hypot(nx - w.x, ny - w.y) > 0.5) { w.x = nx; w.y = ny; changed = true; }
+      }
+      if (!changed) break;
+    }
+  }
+
+  function resolveOverlaps(movingId) {
+    const win = getWin(movingId);
+    if (!win || !isVisibleFloat(win) || win.dockedTo) return;
+    const cluster = collectSubtree(movingId);
+    for (let iter = 0; iter < 4; iter++) {
+      const hw = effW(win) * 0.5, hh = effH(win) * 0.5;
+      let pushX = 0, pushY = 0;
+      for (const o of state.windows) {
+        if (!isVisibleFloat(o) || cluster.has(o.id)) continue;
+        const ohw = effW(o) * 0.5, ohh = effH(o) * 0.5;
+        const dx = win.x - o.x, dy = win.y - o.y;
+        const penX = (hw + ohw + DOCK_GAP_X) - Math.abs(dx);
+        const penY = (hh + ohh + DOCK_GAP_Y) - Math.abs(dy);
+        if (penX > 4 && penY > 4) {
+          if (penX <= penY) pushX += (dx >= 0 ? penX : -penX);
+          else pushY += (dy >= 0 ? penY : -penY);
+        }
+      }
+      if (Math.hypot(pushX, pushY) < 2) break;
+      for (const cid of cluster) {
+        const cw = getWin(cid);
+        if (cw) { cw.x += pushX; cw.y += pushY; }
+      }
+    }
+    recomputeDocked();
+  }
+
+  // ==================== Custom GUI Builder Evaluation ====================
+  function resolveWidget(w) {
+    const hist = state.histories[w.id] || [];
+    const accent = ACCENTS[w.accent] || ACCENTS.cyan;
+    const src = w.source;
+
+    if (src.type === 'staticText') {
+      return { primary: src.text || w.label, secondary: '', ratio: null, color: accent, hist, block: null };
+    }
+    if (src.type === 'systemMetric') {
+      if (src.metric === 'serverTps') {
+        const c = state.tps < 15 ? ACCENTS.red : (state.tps < 18.5 ? ACCENTS.amber : ACCENTS.emerald);
+        return { primary: `${state.tps.toFixed(1)} TPS`, secondary: `${state.mspt.toFixed(1)} ms/tick`, ratio: state.tps / 20, color: c, hist, block: null };
+      }
+      if (src.metric === 'serverMspt') {
+        return { primary: `${state.mspt.toFixed(1)} ms`, secondary: '50 ms tick budget', ratio: state.mspt / 50, color: accent, hist, block: null };
+      }
+      const n = state.alerts.length;
+      return {
+        primary: n === 0 ? 'All Healthy' : `${n} Active`,
+        secondary: n === 0 ? '0 faults / maint' : state.alerts[0].label,
+        ratio: null, color: n === 0 ? ACCENTS.emerald : ACCENTS.amber, hist, block: n ? state.alerts[0].block : null
+      };
+    }
+    if (src.type === 'worldBlock') {
+      const b = MOCK_BLOCKS.find(mb => mb.id === src.blockId);
+      if (!b) return { primary: 'Unloaded', secondary: 'Block missing', ratio: 0, color: ACCENTS.red, hist, block: null };
+      if (src.field === 'energyCharge') {
+        const pct = b.euCapNum > 0 ? (b.euStoredNum / b.euCapNum) * 100 : 0;
+        const c = pct < 15 ? ACCENTS.red : (pct < 40 ? ACCENTS.amber : accent);
+        return {
+          primary: b.euCapNum > 0 ? `${pct.toFixed(1)}%` : '—',
+          secondary: b.euCapNum > 0 ? `${fmtEu(b.euStoredNum)} / ${fmtEu(b.euCapNum)}` : b.name,
+          ratio: pct / 100, color: c, hist, block: b
+        };
+      }
+      if (src.field === 'energyRate') {
+        return {
+          primary: fmtRate(b.euRateNum),
+          secondary: b.name, ratio: null,
+          color: b.euRateNum < 0 ? ACCENTS.amber : accent, hist, block: b
+        };
+      }
+      if (src.field === 'fluidLevel') {
+        const pct = b.fluidCap > 0 ? (b.fluidStored / b.fluidCap) * 100 : 0;
+        const c = pct < 12 ? ACCENTS.red : (pct < 35 ? ACCENTS.amber : accent);
+        return {
+          primary: b.fluidCap > 0 ? `${pct.toFixed(1)}%` : '—',
+          secondary: b.fluidCap > 0 ? `${fmtLiters(b.fluidStored)} / ${fmtLiters(b.fluidCap)} ${b.fluidName}` : b.name,
+          ratio: pct / 100, color: c, hist, block: b
+        };
+      }
+      if (src.field === 'machineProgress') {
+        return { primary: b.progressText, secondary: b.name, ratio: b.progress, color: accent, hist, block: b };
+      }
+      if (src.field === 'machineStatus') {
+        const fault = state.alerts.find(a => a.block.id === b.id);
+        const st = fault ? fault.detail : b.status;
+        const c = fault ? ACCENTS.red : ACCENTS.emerald;
+        return { primary: st, secondary: b.name, ratio: null, color: c, hist, block: b };
+      }
+      if (src.field === 'storageCount') {
+        const ratio = b.itemCap > 0 ? b.itemCount / b.itemCap : null;
+        return {
+          primary: b.itemCount >= 0 ? String(b.itemCount) : '—',
+          secondary: b.itemCap > 0 ? `${b.itemName} (max ${b.itemCap})` : b.name,
+          ratio, color: accent, hist, block: b
+        };
+      }
+    }
+    return { primary: '—', secondary: '', ratio: null, color: accent, hist, block: null };
+  }
+
+  // ==================== 3D Tabletop Canvas Renderer ====================
+  const canvas = document.getElementById('tabletop-canvas');
+  const ctx = canvas.getContext('2d');
+  let blockHitRegions = [];
+
+  function project3D(x, y, z, cx, cy, sc, yaw) {
+    const cyaw = Math.cos(yaw), syaw = Math.sin(yaw);
+    const rx = x * cyaw - z * syaw;
+    const rz = x * syaw + z * cyaw;
+    const tilt = 0.44 - Math.min(0.28, (state.tableScale - 0.18) * 0.35);
+    const py = y * Math.cos(tilt) - rz * Math.sin(tilt);
+    const pz = y * Math.sin(tilt) + rz * Math.cos(tilt);
+    const persp = 680 / Math.max(140, 680 + pz * sc);
+    return { x: cx + rx * sc * persp, y: cy - py * sc * persp, z: pz, s: persp };
+  }
+
+  function drawVoxelBox(x0, y0, z0, x1, y1, z1, cx, cy, sc, yaw, cTop, cSide, cFront, highlight=false) {
+    const pts = [
+      project3D(x0,y0,z0,cx,cy,sc,yaw), project3D(x1,y0,z0,cx,cy,sc,yaw),
+      project3D(x1,y0,z1,cx,cy,sc,yaw), project3D(x0,y0,z1,cx,cy,sc,yaw),
+      project3D(x0,y1,z0,cx,cy,sc,yaw), project3D(x1,y1,z0,cx,cy,sc,yaw),
+      project3D(x1,y1,z1,cx,cy,sc,yaw), project3D(x0,y1,z1,cx,cy,sc,yaw)
+    ];
+    const face = (idxs, fill) => {
+      ctx.beginPath();
+      ctx.moveTo(pts[idxs[0]].x, pts[idxs[0]].y);
+      for (let i = 1; i < idxs.length; i++) ctx.lineTo(pts[idxs[i]].x, pts[idxs[i]].y);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = highlight ? '#38e8ff' : 'rgba(8,10,18,0.62)';
+      ctx.lineWidth = highlight ? 2.2 : 1;
+      ctx.stroke();
+    };
+    face([3,2,6,7], cFront);
+    face([1,2,6,5], cSide);
+    face([4,5,6,7], cTop);
+    const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+    return {
+      minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys),
+      topCenter: { x: (pts[4].x + pts[5].x + pts[6].x + pts[7].x) * 0.25, y: (pts[4].y + pts[5].y + pts[6].y + pts[7].y) * 0.25 }
+    };
+  }
+
+  function renderTabletop() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = window.innerWidth, H = window.innerHeight;
+    if (canvas.width !== Math.floor(W * dpr) || canvas.height !== Math.floor(H * dpr)) {
+      canvas.width = Math.floor(W * dpr); canvas.height = Math.floor(H * dpr);
+    }
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, W, H);
+
+    // Smooth scale spring
+    state.tableScale += (state.targetTableScale - state.tableScale) * 0.14;
+    const sc = 0.75 + state.tableScale * 5.6;
+    const cx = W * 0.5 + state.tableOffsetX;
+    const cy = H * 0.54 + state.tableOffsetY;
+    const yaw = state.tableYaw;
+
+    // Base stone floor slab (dims in X-Ray mode!)
+    ctx.globalAlpha = state.xray === 'All' ? 0.96 : 0.18;
+    drawVoxelBox(-62, -7, -46, 58, 0, 42, cx, cy, sc, yaw, '#475569', '#1e293b', '#334155');
+    // CropsNH green patch
+    drawVoxelBox(-54, 0, 6, -30, 7, 32, cx, cy, sc, yaw, '#4ade80', '#166534', '#22c55e');
+
+    // Sort blocks back-to-front by projected center depth
+    const sorted = MOCK_BLOCKS.map(b => {
+      const p = project3D(b.bx + b.bw * 0.5, b.by + b.bh * 0.5, b.bz + b.bd * 0.5, cx, cy, sc, yaw);
+      return { b, z: p.z };
+    }).sort((a, b) => b.z - a.z);
+
+    blockHitRegions = [];
+    for (const { b } of sorted) {
+      const isEu = (b.id === 'lsc' || b.id === 'ebf');
+      const isPipe = (b.id === 'oil' || b.id === 'fuel' || b.id === 'steam' || b.id === 'grinder');
+      let alpha = 0.98;
+      if (state.xray === 'EU Power' && !isEu) alpha = 0.18;
+      if (state.xray === 'GT Pipes' && !isPipe) alpha = 0.18;
+      if (state.xray === 'AE2') alpha = 0.22;
+      ctx.globalAlpha = alpha;
+
+      const selected = state.inspectedBlock && state.inspectedBlock.id === b.id;
+      const box = drawVoxelBox(b.bx, b.by, b.bz, b.bx + b.bw, b.by + b.bh, b.bz + b.bd, cx, cy, sc, yaw, b.colTop, b.colSide, b.colFront, selected);
+      blockHitRegions.push({ block: b, ...box });
+
+      // Label above selected or faulted block
+      const fault = state.alerts.find(a => a.block.id === b.id);
+      if (fault && state.beaconsOn) {
+        ctx.globalAlpha = 0.95;
+        ctx.fillStyle = 'rgba(248, 113, 113, 0.78)';
+        ctx.fillRect(box.topCenter.x - 3, box.topCenter.y - 54, 6, 54);
+        ctx.beginPath();
+        const bob = Math.sin(performance.now() * 0.004) * 5;
+        ctx.arc(box.topCenter.x, box.topCenter.y - 60 + bob, 9, 0, Math.PI * 2);
+        ctx.fillStyle = '#f87171';
+        ctx.fill();
+      }
+      if (selected) {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = 'rgba(10, 18, 32, 0.85)';
+        ctx.font = '700 11px system-ui';
+        const tw = ctx.measureText(b.name).width + 16;
+        ctx.beginPath();
+        ctx.roundRect(box.topCenter.x - tw/2, box.topCenter.y - 26, tw, 20, 10);
+        ctx.fill();
+        ctx.fillStyle = '#38e8ff';
+        ctx.textAlign = 'center';
+        ctx.fillText(b.name, box.topCenter.x, box.topCenter.y - 12);
+      }
+    }
+    ctx.restore();
+
+    // Update Option 1 Auto-Facing Front Edge Pill pose & auto-hide when zoomed inside!
+    const frontPill = document.getElementById('front-pill-wrap');
+    const insideMode = state.tableScale > 0.35;
+    frontPill.classList.toggle('hidden-inside', insideMode);
+    if (!insideMode) {
+      const pFront = project3D(0, -4, 58, cx, cy, sc, yaw * 0.15);
+      frontPill.style.left = Math.min(Math.max(pFront.x, 150), W - 150) + 'px';
+      frontPill.style.top = Math.min(Math.max(pFront.y, 120), H - 125) + 'px';
+    }
+
+    // Update 3D World-Pinned Card Tether Lines
+    renderWorldTethers();
+  }
+
+  function renderWorldTethers() {
+    const svg = document.getElementById('tether-svg');
+    const pinned = state.windows.filter(w => !state.hideAll && w.isOpen && !w.isMinimized && w.pinMode === 'worldObject');
+    if (!pinned.length) { svg.innerHTML = ''; return; }
+    let html = '';
+    for (const w of pinned) {
+      let bId = w.lockedBlockId;
+      if (!bId && w.poppedDashboardId) {
+        const pd = state.dashboards.find(d => d.id === w.poppedDashboardId);
+        const firstBlkW = pd && pd.widgets.find(x => x.source && x.source.type === 'worldBlock');
+        if (firstBlkW) bId = firstBlkW.source.blockId;
+      }
+      bId = bId || (state.inspectedBlock && state.inspectedBlock.id) || 'lsc';
+      const hit = blockHitRegions.find(r => r.block.id === bId);
+      if (!hit) continue;
+      const sx = hit.topCenter.x, sy = hit.topCenter.y;
+      const ex = window.innerWidth * 0.5 + state.workspaceOffsetX + w.x;
+      const ey = window.innerHeight * 0.5 + state.workspaceOffsetY + w.y + effH(w) * 0.5;
+      html += `<line x1="${sx}" y1="${sy}" x2="${ex}" y2="${ey}" stroke="#38e8ff" stroke-width="2.2" stroke-opacity="0.82" stroke-dasharray="4 3" />`;
+      html += `<circle cx="${sx}" cy="${sy}" r="5.5" fill="#38e8ff" />`;
+    }
+    svg.innerHTML = html;
+  }
+
+  // ==================== Render All Spatial Windows, HUD Bar & Taskbar ====================
+  function renderAll() {
+    recomputeDocked();
+    renderBackdrop();
+    renderHudStatusBar();
+    renderWindows();
+    renderDock();
+  }
+
+  function renderBackdrop() {
+    const bd = document.getElementById('backdrop');
+    const desk = document.getElementById('passthrough-desk');
+    bd.className = '';
+    if (state.usePassthrough) {
+      desk.style.opacity = '1';
+    } else {
+      desk.style.opacity = '0';
+      if (state.dim === -1) bd.classList.add('sky-nether');
+      else if (state.dim === 1) bd.classList.add('sky-space');
+      else bd.classList.add('sky-' + state.timeOfDay);
+    }
+  }
+
+  function renderHudStatusBar() {
+    const root = document.getElementById('status-bar-root');
+    const hudWins = state.hideAll ? [] : state.windows.filter(w => w.isOpen && !w.isMinimized && !w.tabParentId && w.pinMode === 'statusBar');
+    root.innerHTML = hudWins.map(w => {
+      let summary = '';
+      if (w.kind === 'controls') summary = `<span>${state.dimName} · ${state.usePassthrough ? 'Passthrough' : 'Sky Dome'} · X-Ray: <b>${state.xray}</b></span>`;
+      else if (w.kind === 'alerts') summary = `<span style="color:${state.alerts.length ? '#fbbf24' : '#34d399'}"><b>${state.alerts.length ? state.alerts.length + ' Active Faults' : 'All Machines OK'}</b></span>`;
+      else if (w.kind === 'dashboards') {
+        const d = (w.poppedDashboardId ? state.dashboards.find(x => x.id === w.poppedDashboardId) : null)
+          || state.dashboards.find(x => x.id === state.activeDashboardId) || state.dashboards[0];
+        summary = `<span>${d ? d.icon : '⊞'} <b>${esc(w.customTitle || (d ? d.title : 'Custom GUIs'))}</b> · ${d ? d.widgets.length : 0} widgets</span>`;
+      } else {
+        const b = MOCK_BLOCKS.find(mb => mb.id === w.lockedBlockId) || state.inspectedBlock;
+        summary = `<span><b>${esc(w.customTitle || (b ? b.name : 'WAILA'))}</b> ${b ? `(${b.x}, ${b.y}, ${b.z})` : ''}</span>`;
+      }
+      return `<div class="hud-capsule">
+        <span style="color:var(--cyan);">◈</span>
+        ${summary}
+        <button class="icon-btn cyan" data-unpin="${w.id}" title="Unpin from HUD">✕</button>
+      </div>`;
+    }).join('');
+    root.querySelectorAll('[data-unpin]').forEach(btn => {
+      btn.onclick = () => {
+        const w = getWin(btn.dataset.unpin);
+        if (w) { w.pinMode = 'floating'; renderAll(); }
+      };
+    });
+  }
+
+  function renderDock() {
+    const wrap = document.getElementById('dock-wrap');
+    wrap.style.left = (window.innerWidth * 0.5 + state.workspaceOffsetX) + 'px';
+    wrap.style.bottom = Math.max(14, 18 - state.workspaceOffsetY) + 'px';
+
+    const pill = document.getElementById('dock-pill');
+    const kinds = [
+      { kind: 'controls', label: 'Controls', icon: '⚙' },
+      { kind: 'inspector', label: 'WAILA', icon: '🧊' },
+      { kind: 'alerts', label: 'Alerts', icon: '⚠' },
+      { kind: 'dashboards', label: 'GUIs', icon: '⊞' }
+    ];
+    let html = `<span style="font-size:11.5px;font-weight:700;color:var(--green);padding:0 6px;font-variant-numeric:tabular-nums;">● ${state.fps} fps</span>`;
+    html += `<div class="dock-sep"></div>`;
+    for (const k of kinds) {
+      const w = getWin(k.kind);
+      const active = w && w.isOpen && !w.isMinimized && !state.hideAll;
+      html += `<button class="pill-btn sm ${active ? 'blue' : ''}" data-dock-toggle="${k.kind}">${k.icon} ${k.label}</button>`;
+    }
+    html += `<div class="dock-sep"></div>`;
+    html += `<button class="icon-btn" id="dock-scale-dn" style="width:30px;height:30px;min-width:30px;">−</button>`;
+    html += `<button class="pill-btn sm" id="dock-scale-rst" style="min-width:48px;font-variant-numeric:tabular-nums;">${Math.round(state.globalUIScale * 100)}%</button>`;
+    html += `<button class="icon-btn" id="dock-scale-up" style="width:30px;height:30px;min-width:30px;">+</button>`;
+    html += `<div class="dock-sep"></div>`;
+    html += `<button class="pill-btn sm ${state.hideAll ? 'cyan' : ''}" id="dock-hide-all">${state.hideAll ? '👁 Show All' : '🙈 Hide All'}</button>`;
+    html += `<button class="pill-btn sm" id="dock-recenter" title="Recenter workspace">◎ Recenter</button>`;
+
+    // Minimized chips
+    const mins = state.windows.filter(w => w.isOpen && w.isMinimized && !w.tabParentId);
+    if (mins.length) {
+      html += `<div class="dock-sep"></div>`;
+      for (const m of mins) {
+        html += `<button class="pill-btn sm purple" data-restore="${m.id}">↗ ${esc(m.customTitle || m.title)}</button>`;
+      }
+    }
+    pill.innerHTML = html;
+
+    pill.querySelectorAll('[data-dock-toggle]').forEach(btn => {
+      btn.onclick = () => {
+        if (state.hideAll) state.hideAll = false;
+        const w = getWin(btn.dataset.dockToggle);
+        if (!w) return;
+        if (w.tabParentId) {
+          const host = getWin(w.tabParentId);
+          if (host) { host.activeTabId = w.id; host.isOpen = true; host.isMinimized = false; }
+        } else if (!w.isOpen || w.isMinimized) {
+          w.isOpen = true; w.isMinimized = false; w.z = ++state.nextZ; resolveOverlaps(w.id);
+        } else {
+          w.isOpen = false;
+        }
+        renderAll();
+      };
+    });
+    pill.querySelectorAll('[data-restore]').forEach(btn => {
+      btn.onclick = () => {
+        const w = getWin(btn.dataset.restore);
+        if (w) { w.isMinimized = false; w.z = ++state.nextZ; renderAll(); }
+      };
+    });
+    document.getElementById('dock-scale-dn').onclick = () => { state.globalUIScale = Math.max(0.75, +(state.globalUIScale - 0.05).toFixed(2)); renderAll(); };
+    document.getElementById('dock-scale-up').onclick = () => { state.globalUIScale = Math.min(1.40, +(state.globalUIScale + 0.05).toFixed(2)); renderAll(); };
+    document.getElementById('dock-scale-rst').onclick = () => { state.globalUIScale = 1.0; renderAll(); };
+    document.getElementById('dock-hide-all').onclick = () => { state.hideAll = !state.hideAll; renderAll(); };
+    document.getElementById('dock-recenter').onclick = () => {
+      state.workspaceOffsetX = 0; state.workspaceOffsetY = 0; renderAll(); toast('Workspace recentered to view');
+    };
+  }
+
+  function renderWindows() {
+    const root = document.getElementById('workspace-root');
+    const visible = state.hideAll ? [] : state.windows.filter(w => w.isOpen && !w.isMinimized && !w.tabParentId && w.pinMode !== 'statusBar');
+
+    root.innerHTML = '';
+    const cx0 = window.innerWidth * 0.5 + state.workspaceOffsetX;
+    const cy0 = window.innerHeight * 0.5 + state.workspaceOffsetY;
+
+    for (const win of visible) {
+      const members = [win, ...state.windows.filter(m => m.tabParentId === win.id && m.isOpen)];
+      const activeTab = members.find(m => m.id === win.activeTabId) || win;
+      const sc = effScale(win);
+      const wPx = win.w, hPx = win.h;
+
+      // Cylindrical cockpit curvature (R = 1520px mirrors visionOS R = 1.52m!)
+      const theta = Math.max(-0.42, Math.min(0.42, win.x / 1520));
+      const yawDeg = (-theta * 180 / Math.PI) * 0.55;
+
+      const el = document.createElement('div');
+      el.className = 'spatial-win'
+        + (win.lockedBlockId ? ' locked' : '')
+        + (win.dockedTo ? ' docked' : '')
+        + (win.invalid ? ' invalid' : '')
+        + (state.draggingWinId === win.id ? ' dragging' : '')
+        + (state.resizingWinId === win.id ? ' resizing' : '')
+        + (state.activeSnap && state.activeSnap.kind === 'tabMerge' && state.activeSnap.targetId === win.id ? ' tab-target' : '');
+      el.style.width = wPx + 'px';
+      el.style.height = hPx + 'px';
+      el.style.left = (cx0 + win.x - wPx * 0.5) + 'px';
+      el.style.top = (cy0 + win.y - hPx * 0.5) + 'px';
+      el.style.zIndex = win.z;
+      el.style.transform = `scale(${sc}) rotateY(${yawDeg.toFixed(1)}deg)`;
+      el.dataset.winId = win.id;
+
+      const titleHtml = members.length > 1
+        ? `<div class="tab-strip">${members.map(m => `
+            <button class="tab-chip ${m.id === activeTab.id ? 'active' : ''}" data-select-tab="${win.id}|${m.id}">
+              ${esc(m.customTitle || m.title)}
+              ${m.id !== win.id ? `<span class="tab-detach" data-detach-tab="${m.id}" title="Detach tab">✕</span>` : ''}
+            </button>`).join('')}</div>`
+        : (state.renamingWinId === win.id
+          ? `<input class="win-title-input" id="rename-input-${win.id}" value="${esc(win.customTitle || win.title)}" />
+             <button class="icon-btn cyan" data-save-rename="${win.id}">✓</button>
+             <button class="icon-btn" data-cancel-rename="${win.id}">✕</button>`
+          : `<span style="color:${win.invalid ? 'var(--red)' : 'var(--cyan)'};font-size:14px;">${win.invalid ? '⚠' : (win.lockedBlockId ? '🔒' : '◈')}</span>
+             <span class="win-title-text">${esc(win.customTitle || win.title)}</span>
+             <button class="icon-btn" data-start-rename="${win.id}" title="Rename element">✎</button>
+             ${win.invalid ? '<span class="badge-pill badge-invalid">Invalid</span>' : (win.lockedBlockId ? '<span class="badge-pill badge-locked">Locked</span>' : (win.poppedDashboardId ? '<span class="badge-pill" style="background:rgba(129,140,248,0.88);color:#fff;">Custom</span>' : ''))}
+             ${win.dockedTo ? `<button class="icon-btn cyan" data-undock="${win.id}" title="Undock window">🔗</button>` : ''}`);
+
+      const pinIcon = win.pinMode === 'floating' ? '📌' : (win.pinMode === 'worldObject' ? '📍' : '▬');
+      el.innerHTML = `
+        <div class="win-glass">
+          <div class="win-titlebar" data-drag-win="${win.id}">
+            ${titleHtml}
+            ${state.resizingWinId === win.id ? `<span class="badge-pill badge-scale">${Math.round(win.scale * 100)}%</span>` : ''}
+            <button class="icon-btn ${win.pinMode !== 'floating' ? 'cyan' : ''}" data-cycle-pin="${win.id}" title="Cycle Pin: Free → HUD → 3D Pin">${pinIcon}</button>
+            ${!win.lockedBlockId ? `<button class="icon-btn" data-min-win="${win.id}" title="Minimize">−</button>` : ''}
+            <button class="icon-btn danger" data-close-win="${win.id}" title="Close">✕</button>
+          </div>
+          <div class="win-body">${renderWindowBody(activeTab)}</div>
+          ${state.activeSnap && state.activeSnap.kind === 'tabMerge' && state.activeSnap.targetId === win.id
+            ? `<div class="tab-merge-overlay"><div class="tab-merge-badge">Drop to Merge as Tab</div></div>` : ''}
+        </div>
+        <div class="win-grab-bar" data-drag-win="${win.id}" title="Drag to move / snap / merge"></div>
+        <div class="win-resize-br" data-resize-win="${win.id}" title="Drag corner to resize"></div>
+      `;
+      root.appendChild(el);
+      bindWindowEvents(el, win, activeTab);
+    }
+
+    // Draw all sparkline canvases
+    root.querySelectorAll('canvas.spark-canvas').forEach(c => {
+      const wid = c.dataset.sparkId;
+      const color = c.dataset.sparkColor || '#38e8ff';
+      drawSparkline(c, state.histories[wid] || [], color);
+    });
+  }
+
+  function renderWindowBody(win) {
+    if (win.kind === 'controls') return renderControlsBody();
+    if (win.kind === 'inspector') return renderInspectorBody(win);
+    if (win.kind === 'alerts') return renderAlertsBody();
+    if (win.kind === 'dashboards') return renderDashboardsBody(win);
+    return '';
+  }
+
+  function renderControlsBody() {
+    const inside = state.tableScale > 0.35;
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <span style="font-weight:700;font-size:13px;"><span style="color:var(--green);">●</span> ${esc(state.dimName)}</span>
+        <span style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;">${state.fps} fps · 368 MB</span>
+      </div>
+      <div class="ctrl-grid-2" style="margin-bottom:8px;">
+        <button class="pill-btn ${inside ? 'orange' : 'indigo'}" data-act="toggle-1to1">${inside ? '↙ Tabletop' : '⤢ 1:1 Inside'}</button>
+        <button class="pill-btn ${state.usePassthrough ? 'teal' : 'blue'}" data-act="toggle-passthrough">${state.usePassthrough ? '◉ Passthrough' : '☀ Sky Dome'}</button>
+      </div>
+      <div class="ctrl-section-title">Dimension Switch (Phase 2)</div>
+      <div class="ctrl-grid-3">
+        <button class="pill-btn sm ${state.dim === 0 ? 'blue' : ''}" data-dim="0|Overworld">Overworld</button>
+        <button class="pill-btn sm ${state.dim === -1 ? 'red' : ''}" data-dim="-1|Nether">Nether</button>
+        <button class="pill-btn sm ${state.dim === 1 ? 'purple' : ''}" data-dim="1|The End">End / Space</button>
+      </div>
+      <div class="ctrl-divider"></div>
+      <div class="ctrl-section-title">Lighting &amp; Sky</div>
+      <div class="ctrl-grid-3">
+        ${['day','sunset','night'].map(t => `<button class="pill-btn sm ${state.timeOfDay === t ? 'orange' : ''}" data-tod="${t}">${t[0].toUpperCase()+t.slice(1)}</button>`).join('')}
+      </div>
+      <div class="ctrl-divider"></div>
+      <div class="ctrl-section-title">X-Ray Filter</div>
+      <div class="ctrl-grid-2">
+        ${['All','EU Power','GT Pipes','AE2'].map(x => `<button class="pill-btn sm ${state.xray === x ? 'blue' : ''}" data-xray="${x}">${x}</button>`).join('')}
+      </div>
+      <div class="ctrl-divider"></div>
+      <div class="ctrl-section-title">Layout Presets</div>
+      <div class="ctrl-grid-3">
+        <button class="pill-btn sm" data-preset="default">Default</button>
+        <button class="pill-btn sm" data-preset="factory">Factory</button>
+        <button class="pill-btn sm" data-preset="minimal">Min HUD</button>
+      </div>
+      <div class="ctrl-divider"></div>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;">
+        <span>214 meshes · 382k tris</span>
+        <span style="color:${state.tps < 16 ? 'var(--amber)' : 'var(--green)'};font-weight:700;">${state.tps.toFixed(1)} TPS · ${state.mspt.toFixed(1)} ms</span>
+      </div>
+    `;
+  }
+
+  function renderInspectorBody(win) {
+    const b = MOCK_BLOCKS.find(mb => mb.id === win.lockedBlockId) || state.inspectedBlock;
+    if (win.invalid && win.lockedBlockId) {
+      return `
+        <div style="padding:14px;border-radius:16px;background:rgba(248,113,113,0.14);border:1.4px solid rgba(248,113,113,0.55);display:flex;flex-direction:column;gap:12px;">
+          <div style="font-weight:700;color:#fff;font-size:14px;">⚠ Pinned Block Invalid</div>
+          <div style="font-size:12px;color:#fdba74;">Expected "${esc(b ? b.name : 'Block')}" at (${b ? `${b.x}, ${b.y}, ${b.z}` : '0, 0, 0'}), found Air (broken or moved).</div>
+          <div style="display:flex;gap:8px;">
+            <button class="pill-btn cyan sm" data-retry-valid="${win.id}">↻ Retry</button>
+            <button class="pill-btn red sm" data-close-win="${win.id}">🗑 Remove</button>
+          </div>
+        </div>
+      `;
+    }
+    if (!b) return `<div style="color:var(--muted);text-align:center;padding:30px;">Click any block on the tabletop to inspect its 1:1 WAILA tooltip.</div>`;
+    let lines = [];
+    if (b.euCapNum > 0) lines.push(`Stored: ${fmtEu(b.euStoredNum)} / ${fmtEu(b.euCapNum)} (${((b.euStoredNum/b.euCapNum)*100).toFixed(1)}%)`);
+    if (b.euRateNum !== 0) lines.push(`Rate: ${fmtRate(b.euRateNum)}`);
+    if (b.fluidCap > 0) lines.push(`${fmtLiters(b.fluidStored)} / ${fmtLiters(b.fluidCap)} ${b.fluidName}`);
+    if (b.itemCap > 0) lines.push(`Stored: ${b.itemCount} / ${b.itemCap} ${b.itemName}`);
+    lines.push(`Status: ${b.status} · ${b.progressText}`);
+
+    return `
+      <div style="display:flex;flex-direction:column;height:100%;justify-content:space-between;gap:12px;">
+        <div class="waila-box">
+          <div class="waila-title">${esc(b.name)}</div>
+          ${lines.map(l => `<div>${esc(l)}</div>`).join('')}
+          <div class="waila-mod">${esc(b.mod)}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+          <span style="font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;margin-right:auto;">${win.lockedBlockId ? '🔒 ' : ''}${b.x}, ${b.y}, ${b.z}</span>
+          ${!win.lockedBlockId ? `
+            <button class="pill-btn cyan sm" data-dup-lock="${b.id}">🔒 Duplicate &amp; Lock</button>
+            <button class="pill-btn sm" data-pin-3d="${b.id}">📍 Pin 3D</button>
+          ` : ''}
+          <button class="pill-btn blue sm" data-teleport="${b.id}">➤ Teleport To</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAlertsBody() {
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <span style="font-weight:700;font-size:13px;color:${state.alerts.length ? 'var(--amber)' : 'var(--green)'};">
+          ${state.alerts.length ? `⚠ ${state.alerts.length} Active Alert(s)` : '✓ All Machines OK'}
+        </span>
+        <button class="pill-btn sm ${state.beaconsOn ? 'orange' : ''}" data-act="toggle-beacons">Beacons: ${state.beaconsOn ? 'On' : 'Off'}</button>
+      </div>
+      <div class="ctrl-divider"></div>
+      ${state.alerts.length === 0
+        ? `<div style="text-align:center;color:var(--muted);padding:36px 12px;font-size:12.5px;">No GregTech power fails, maintenance, or structure faults detected.</div>`
+        : state.alerts.map(a => `
+          <div style="display:flex;align-items:center;gap:10px;padding:10px;border-radius:14px;background:rgba(255,255,255,0.08);margin-bottom:8px;">
+            <span style="color:var(--red);font-size:16px;">⚡</span>
+            <div style="flex:1;min-width:0;">
+              <div style="font-weight:700;font-size:12.5px;">${esc(a.label)}</div>
+              <div style="font-size:11px;color:var(--muted);">${esc(a.detail)} · ${a.block.x}, ${a.block.y}, ${a.block.z}</div>
+            </div>
+            <button class="pill-btn sm blue" data-teleport="${a.block.id}">Fly</button>
+          </div>
+        `).join('')}
+    `;
+  }
+
+  function renderDashboardsBody(win) {
+    const isPopped = !!(win && win.poppedDashboardId);
+    const dash = isPopped
+      ? state.dashboards.find(d => d.id === win.poppedDashboardId)
+      : (state.dashboards.find(d => d.id === state.activeDashboardId) || state.dashboards[0]);
+    if (!dash) return `<div style="color:var(--muted);text-align:center;padding:30px;">Custom GUI was deleted.</div>`;
+
+    // Pack widgets into 1-col / 2-col rows (exact SwiftUI packRows parity!)
+    const rows = [];
+    let pending = null;
+    for (const w of dash.widgets) {
+      if (w.colSpan >= 2) {
+        if (pending) { rows.push([pending]); pending = null; }
+        rows.push([w]);
+      } else {
+        if (pending) { rows.push([pending, w]); pending = null; }
+        else pending = w;
+      }
+    }
+    if (pending) rows.push([pending]);
+
+    const rowsHtml = rows.map(row => `
+      <div class="dash-row cols-${row.length}">
+        ${row.map(w => renderWidgetCard(dash.id, w)).join('')}
+      </div>
+    `).join('');
+
+    const alreadyPopped = state.windows.some(w => w.poppedDashboardId === dash.id && w.isOpen);
+
+    return `
+      <div class="dash-toolbar">
+        ${isPopped ? `
+          <span style="font-size:12px;font-weight:700;color:var(--muted);padding-left:4px;">${dash.icon} ${dash.widgets.length} widget${dash.widgets.length === 1 ? '' : 's'}</span>
+          <div style="flex:1;"></div>
+        ` : `
+          ${state.dashboards.map(d => `
+            <button class="pill-btn sm ${d.id === dash.id ? 'cyan' : ''}" data-select-dash="${d.id}">${d.icon} ${esc(d.title)}</button>
+          `).join('')}
+          <button class="icon-btn cyan" data-new-dash="1" title="New Blank Custom GUI">+</button>
+          <div style="flex:1;"></div>
+          <button class="pill-btn sm ${alreadyPopped ? 'indigo' : 'cyan'}" data-popout-dash="${dash.id}" title="Pop this Custom GUI out into its own independent Spatial Window">${alreadyPopped ? '⧉ Focus' : '↗ Pop Out'}</button>
+        `}
+        <button class="pill-btn sm ${state.editingDashboard ? 'green' : ''}" data-toggle-edit-dash="1">${state.editingDashboard ? '✓ Done' : '⚙ Edit'}</button>
+      </div>
+      ${rowsHtml}
+      ${state.editingDashboard ? `
+        <div class="palette-box">
+          <div style="font-size:10.5px;font-weight:700;color:var(--muted);letter-spacing:0.6px;">ADD WIDGET (BINDS TO INSPECTED BLOCK: ${esc(state.inspectedBlock ? state.inspectedBlock.name : 'None')})</div>
+          <div class="palette-grid">
+            <button class="pill-btn sm" data-add-widget="${dash.id}|graph">📈 + Live Graph</button>
+            <button class="pill-btn sm" data-add-widget="${dash.id}|progressBar">▬ + Fill Bar</button>
+            <button class="pill-btn sm" data-add-widget="${dash.id}|metricText">123 + Metric Text</button>
+            <button class="pill-btn sm" data-add-widget="${dash.id}|statusBadge">● + Status Pill</button>
+            <button class="pill-btn sm" data-add-widget="${dash.id}|sectionLabel" style="grid-column:span 2;">≡ + Section Label</button>
+          </div>
+        </div>
+      ` : ''}
+    `;
+  }
+
+  function renderWidgetCard(dashId, w) {
+    const r = resolveWidget(w);
+    const editBar = state.editingDashboard ? `
+      <div class="w-edit-bar">
+        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-move="${dashId}|${w.id}|-1">↑</button>
+        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-move="${dashId}|${w.id}|1">↓</button>
+        <button class="icon-btn" style="width:28px;height:28px;min-width:28px;" data-w-span="${dashId}|${w.id}" title="Toggle 1-col / 2-col">${w.colSpan === 2 ? '◫' : '▭'}</button>
+        <div style="flex:1;"></div>
+        <button class="pill-btn sm blue" data-w-config="${dashId}|${w.id}">Configure</button>
+        <button class="icon-btn danger" style="width:28px;height:28px;min-width:28px;" data-w-del="${dashId}|${w.id}">🗑</button>
+      </div>
+    ` : '';
+
+    if (w.kind === 'sectionLabel') {
+      return `
+        <div class="w-card section ${state.editingDashboard ? 'editing' : ''}">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span style="font-size:11px;font-weight:800;letter-spacing:0.8px;color:${r.color};">${esc(w.label.toUpperCase())}</span>
+            <span style="flex:1;height:1px;background:${r.color};opacity:0.3;"></span>
+          </div>
+          ${r.primary && r.primary !== w.label ? `<div class="w-sub">${esc(r.primary)}</div>` : ''}
+          ${editBar}
+        </div>
+      `;
+    }
+
+    let inner = '';
+    if (w.kind === 'graph') {
+      inner = `
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px;">
+          <span class="w-val" style="color:${r.color};">${esc(r.primary)}</span>
+          <span class="w-sub">${esc(r.secondary)}</span>
+        </div>
+        <canvas class="spark-canvas" data-spark-id="${w.id}" data-spark-color="${r.color}"></canvas>
+      `;
+    } else if (w.kind === 'progressBar') {
+      const pct = Math.max(0, Math.min(100, (r.ratio || 0) * 100));
+      inner = `
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px;">
+          <span class="w-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.secondary)}</span>
+          <span style="font-size:14px;font-weight:800;color:${r.color};font-variant-numeric:tabular-nums;">${esc(r.primary)}</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, pct).toFixed(1)}%;background:${r.color};"></div></div>
+      `;
+    } else if (w.kind === 'metricText') {
+      inner = `
+        <div class="w-val" style="color:${r.color};">${esc(r.primary)}</div>
+        <div class="w-sub">${esc(r.secondary)}</div>
+      `;
+    } else if (w.kind === 'statusBadge') {
+      inner = `
+        <div style="display:flex;align-items:center;gap:7px;">
+          <span style="width:9px;height:9px;border-radius:999px;background:${r.color};box-shadow:0 0 8px ${r.color};"></span>
+          <span style="font-size:14px;font-weight:700;color:#fff;">${esc(r.primary)}</span>
+        </div>
+        <div class="w-sub">${esc(r.secondary)}</div>
+      `;
+    }
+
+    return `
+      <div class="w-card ${state.editingDashboard ? 'editing' : ''}">
+        <div class="w-head">
+          <span style="color:${r.color};">●</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(w.label)}</span>
+          ${!state.editingDashboard && r.block ? `<button class="icon-btn cyan" style="width:26px;height:26px;min-width:26px;font-size:11px;" data-teleport="${r.block.id}" title="Teleport to ${esc(r.block.name)}">➤</button>` : ''}
+        </div>
+        ${inner}
+        ${editBar}
+      </div>
+    `;
+  }
+
+  function drawSparkline(c, values, color) {
+    const r = c.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(80, Math.floor(r.width * dpr));
+    const h = Math.max(40, Math.floor(r.height * dpr));
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const g = c.getContext('2d');
+    g.save(); g.scale(dpr, dpr);
+    const W = r.width, H = r.height;
+    g.clearRect(0, 0, W, H);
+    const pts = values.length >= 2 ? values : [0, 0];
+    const minV = Math.min(...pts), maxV = Math.max(...pts), span = Math.max(maxV - minV, 1e-4);
+
+    g.beginPath();
+    pts.forEach((v, i) => {
+      const x = (W * i) / Math.max(1, pts.length - 1);
+      const y = H - (6 + ((v - minV) / span) * (H - 12));
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    });
+    g.strokeStyle = color; g.lineWidth = 2.2; g.lineJoin = 'round'; g.lineCap = 'round'; g.stroke();
+
+    g.lineTo(W, H); g.lineTo(0, H); g.closePath();
+    const grad = g.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, color + '55');
+    grad.addColorStop(1, color + '05');
+    g.fillStyle = grad; g.fill();
+    g.restore();
+  }
+
+  // ==================== Event Wiring (Drag, Snap, Resize, Configure Sheet) ====================
+  function bindWindowEvents(el, win, activeTab) {
+    // Drag window (via bottom grab bar OR titlebar)
+    el.querySelectorAll('[data-drag-win]').forEach(handle => {
+      handle.onmousedown = e => {
+        if (e.target.closest('button, input')) return;
+        e.preventDefault();
+        win.z = ++state.nextZ;
+        state.draggingWinId = win.id;
+        const wasDocked = !!win.dockedTo;
+        let cluster = wasDocked ? new Set([win.id]) : collectSubtree(win.id);
+        const starts = new Map([...cluster].map(id => { const cw = getWin(id); return [id, { x: cw.x, y: cw.y }]; }));
+        const sx = e.clientX, sy = e.clientY;
+        const snapEl = document.getElementById('snap-preview');
+
+        const onMove = ev => {
+          const dx = ev.clientX - sx, dy = ev.clientY - sy;
+          if (wasDocked && win.dockedTo) {
+            if (Math.hypot(dx, dy) >= 48) {
+              win.dockedTo = null;
+              cluster = collectSubtree(win.id);
+              for (const cid of cluster) if (!starts.has(cid)) { const cw = getWin(cid); starts.set(cid, { x: cw.x - dx, y: cw.y - dy }); }
+            } else {
+              win.x = starts.get(win.id).x + dx * 0.22;
+              win.y = starts.get(win.id).y + dy * 0.22;
+              renderWindows(); return;
+            }
+          }
+          for (const cid of cluster) {
+            const cw = getWin(cid), st = starts.get(cid);
+            if (cw && st) { cw.x = st.x + dx; cw.y = st.y + dy; }
+          }
+          const cand = findBestSnap(win.id, win.x, win.y, cluster);
+          state.activeSnap = cand;
+          if (cand && cand.kind === 'edge') {
+            const cx0 = window.innerWidth * 0.5 + state.workspaceOffsetX;
+            const cy0 = window.innerHeight * 0.5 + state.workspaceOffsetY;
+            snapEl.style.display = 'block';
+            snapEl.style.left = (cx0 + cand.seamX - cand.seamW * 0.5) + 'px';
+            snapEl.style.top = (cy0 + cand.seamY - cand.seamH * 0.5) + 'px';
+            snapEl.style.width = cand.seamW + 'px';
+            snapEl.style.height = cand.seamH + 'px';
+          } else {
+            snapEl.style.display = 'none';
+          }
+          renderWindows();
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          snapEl.style.display = 'none';
+          const cand = state.activeSnap;
+          state.activeSnap = null;
+          state.draggingWinId = null;
+          if (cand) {
+            if (cand.kind === 'tabMerge') {
+              const host = getWin(cand.targetId);
+              if (host) {
+                win.tabParentId = host.id; win.dockedTo = null; host.activeTabId = win.id;
+                toast(`Merged "${win.title}" into "${host.title}" tabs`);
+              }
+            } else if (cand.kind === 'edge') {
+              const mdx = cand.cx - win.x, mdy = cand.cy - win.y;
+              win.x = cand.cx; win.y = cand.cy;
+              win.dockedTo = { targetId: cand.targetId, edge: cand.edge, alignOffset: cand.alignOffset };
+              for (const cid of cluster) if (cid !== win.id) { const cw = getWin(cid); if (cw) { cw.x += mdx; cw.y += mdy; } }
+              recomputeDocked();
+            }
+          } else {
+            resolveOverlaps(win.id);
+          }
+          renderAll();
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      };
+    });
+
+    // Resize window (single clean bottom-right corner arc)
+    const rHandle = el.querySelector('[data-resize-win]');
+    if (rHandle) {
+      rHandle.onmousedown = e => {
+        e.preventDefault(); e.stopPropagation();
+        state.resizingWinId = win.id;
+        const startScale = win.scale, startX = e.clientX, startY = e.clientY;
+        const onMove = ev => {
+          const delta = Math.abs(ev.clientX - startX) >= Math.abs(ev.clientY - startY)
+            ? (ev.clientX - startX) / (win.w * state.globalUIScale)
+            : (ev.clientY - startY) / (win.h * state.globalUIScale);
+          win.scale = Math.max(0.70, Math.min(1.55, startScale * (1 + delta)));
+          recomputeDocked();
+          renderWindows();
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          state.resizingWinId = null;
+          resolveOverlaps(win.id);
+          renderAll();
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      };
+    }
+
+    // Window Chrome Buttons
+    el.querySelectorAll('[data-close-win]').forEach(b => b.onclick = () => {
+      const id = b.dataset.closeWin;
+      if (id.startsWith('locked-') || id.startsWith('popped-gui-')) {
+        for (const m of state.windows) {
+          if (m.dockedTo && m.dockedTo.targetId === id) m.dockedTo = null;
+          if (m.tabParentId === id) m.tabParentId = null;
+        }
+        state.windows = state.windows.filter(x => x.id !== id);
+      } else { const t = getWin(id); if (t) t.isOpen = false; }
+      renderAll();
+    });
+    el.querySelectorAll('[data-min-win]').forEach(b => b.onclick = () => { win.isMinimized = true; renderAll(); });
+    el.querySelectorAll('[data-undock]').forEach(b => b.onclick = () => { win.dockedTo = null; win.x += 18; win.y += 18; resolveOverlaps(win.id); renderAll(); });
+    el.querySelectorAll('[data-cycle-pin]').forEach(b => b.onclick = () => {
+      win.dockedTo = null;
+      win.pinMode = win.pinMode === 'floating' ? 'statusBar' : (win.pinMode === 'statusBar' ? 'worldObject' : 'floating');
+      toast(`Pin Mode: ${win.pinMode}`);
+      renderAll();
+    });
+    el.querySelectorAll('[data-start-rename]').forEach(b => b.onclick = () => {
+      state.renamingWinId = win.id; renderWindows();
+      const inp = document.getElementById(`rename-input-${win.id}`);
+      if (inp) { inp.focus(); inp.select(); inp.onkeydown = ev => { if (ev.key === 'Enter') { win.customTitle = inp.value.trim() || null; state.renamingWinId = null; renderAll(); } }; }
+    });
+    el.querySelectorAll('[data-save-rename]').forEach(b => b.onclick = () => {
+      const inp = document.getElementById(`rename-input-${win.id}`);
+      if (inp) win.customTitle = inp.value.trim() || null;
+      state.renamingWinId = null; renderAll();
+    });
+    el.querySelectorAll('[data-cancel-rename]').forEach(b => b.onclick = () => { state.renamingWinId = null; renderAll(); });
+    el.querySelectorAll('[data-select-tab]').forEach(b => b.onclick = e => {
+      if (e.target.dataset.detachTab) return;
+      const [hId, tId] = b.dataset.selectTab.split('|');
+      const host = getWin(hId); if (host) { host.activeTabId = tId; renderAll(); }
+    });
+    el.querySelectorAll('[data-detach-tab]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      const child = getWin(b.dataset.detachTab);
+      if (child) { child.tabParentId = null; child.x = win.x + 60; child.y = win.y + 40; resolveOverlaps(child.id); renderAll(); }
+    });
+
+    // Body Actions
+    el.querySelectorAll('[data-act="toggle-1to1"]').forEach(b => b.onclick = () => toggle1To1());
+    el.querySelectorAll('[data-act="toggle-passthrough"]').forEach(b => b.onclick = () => { state.usePassthrough = !state.usePassthrough; renderAll(); });
+    el.querySelectorAll('[data-act="toggle-beacons"]').forEach(b => b.onclick = () => { state.beaconsOn = !state.beaconsOn; renderAll(); });
+    el.querySelectorAll('[data-dim]').forEach(b => b.onclick = () => {
+      const [d, name] = b.dataset.dim.split('|');
+      state.dim = Number(d); state.dimName = name; state.usePassthrough = false;
+      toast(`Switched to ${name} (old dim evicted)`);
+      renderAll();
+    });
+    el.querySelectorAll('[data-tod]').forEach(b => b.onclick = () => { state.timeOfDay = b.dataset.tod; state.usePassthrough = false; renderAll(); });
+    el.querySelectorAll('[data-xray]').forEach(b => b.onclick = () => { state.xray = b.dataset.xray; renderAll(); });
+    el.querySelectorAll('[data-preset]').forEach(b => b.onclick = () => applyPreset(b.dataset.preset));
+
+    el.querySelectorAll('[data-dup-lock]').forEach(b => b.onclick = () => {
+      const blk = MOCK_BLOCKS.find(x => x.id === b.dataset.dupLock);
+      if (!blk) return;
+      state.dupCounter++;
+      const id = `locked-${blk.id}-${state.dupCounter}`;
+      state.windows.push({
+        id, kind: 'inspector', title: blk.name, customTitle: null,
+        w: 390, h: 256, scale: 0.90, x: -20 + (state.dupCounter % 3) * 40, y: -180,
+        isOpen: true, isMinimized: false, pinMode: 'floating', dockedTo: null,
+        tabParentId: null, activeTabId: null, lockedBlockId: blk.id, invalid: state.simInvalidBlocks, z: ++state.nextZ
+      });
+      resolveOverlaps(id);
+      toast(`Duplicated & Locked "${blk.name}"`);
+      renderAll();
+    });
+    el.querySelectorAll('[data-pin-3d]').forEach(b => b.onclick = () => {
+      const blk = MOCK_BLOCKS.find(x => x.id === b.dataset.pin3d);
+      if (!blk) return;
+      state.dupCounter++;
+      const id = `locked-3d-${blk.id}-${state.dupCounter}`;
+      state.windows.push({
+        id, kind: 'inspector', title: blk.name, customTitle: null,
+        w: 350, h: 230, scale: 0.84, x: 0, y: -195,
+        isOpen: true, isMinimized: false, pinMode: 'worldObject', dockedTo: null,
+        tabParentId: null, activeTabId: null, lockedBlockId: blk.id, invalid: false, z: ++state.nextZ
+      });
+      toast(`Pinned "${blk.name}" in 3D space`);
+      renderAll();
+    });
+    el.querySelectorAll('[data-teleport]').forEach(b => b.onclick = () => {
+      const blk = MOCK_BLOCKS.find(x => x.id === b.dataset.teleport);
+      if (!blk) return;
+      state.inspectedBlock = blk;
+      state.tableOffsetX = -blk.bx * 1.4;
+      state.tableOffsetY = 30;
+      state.targetTableScale = Math.max(state.targetTableScale, 0.30);
+      toast(`Teleported focus to ${blk.name} (${blk.x}, ${blk.y}, ${blk.z})`);
+      renderAll();
+    });
+    el.querySelectorAll('[data-retry-valid]').forEach(b => b.onclick = () => {
+      const card = getWin(b.dataset.retryValid);
+      if (card) { card.invalid = state.simInvalidBlocks; toast(card.invalid ? 'Still missing in world' : 'Validated OK!'); renderAll(); }
+    });
+
+    // Custom GUI Builder Actions
+    el.querySelectorAll('[data-select-dash]').forEach(b => b.onclick = () => { state.activeDashboardId = b.dataset.selectDash; renderAll(); });
+    el.querySelectorAll('[data-popout-dash]').forEach(b => b.onclick = () => {
+      const dash = state.dashboards.find(d => d.id === b.dataset.popoutDash);
+      if (!dash) return;
+      const winId = 'popped-gui-' + dash.id;
+      const existing = getWin(winId);
+      if (existing) {
+        existing.isOpen = true; existing.isMinimized = false; existing.z = ++state.nextZ;
+        if (existing.tabParentId) {
+          const host = getWin(existing.tabParentId);
+          if (host) { host.activeTabId = existing.id; host.isOpen = true; host.isMinimized = false; host.z = ++state.nextZ; }
+        }
+        toast(`Focused popped-out "${dash.title}"`);
+        renderAll();
+        return;
+      }
+      const studio = getWin('dashboards');
+      const poppedCount = state.windows.filter(x => x.poppedDashboardId).length;
+      state.windows.push({
+        id: winId, kind: 'dashboards', title: dash.title, customTitle: null,
+        w: 446, h: 486, scale: 0.94,
+        x: (studio ? studio.x - 460 : -20) + (poppedCount % 3) * 32,
+        y: (studio ? studio.y : 0) + (poppedCount % 3) * 28,
+        isOpen: true, isMinimized: false, pinMode: 'floating', dockedTo: null,
+        tabParentId: null, activeTabId: null, lockedBlockId: null,
+        poppedDashboardId: dash.id, invalid: false, z: ++state.nextZ
+      });
+      resolveOverlaps(winId);
+      toast(`Popped out "${dash.title}" into its own Spatial Window!`);
+      renderAll();
+    });
+    el.querySelectorAll('[data-toggle-edit-dash]').forEach(b => b.onclick = () => { state.editingDashboard = !state.editingDashboard; renderAll(); });
+    el.querySelectorAll('[data-new-dash]').forEach(b => b.onclick = () => {
+      const id = 'dash-' + Date.now();
+      state.dashboards.push({
+        id, title: `Custom GUI ${state.dashboards.length + 1}`, icon: '⊞',
+        widgets: [{ id: 'w-' + Date.now(), kind: 'sectionLabel', label: 'CUSTOM SECTION', accent: 'cyan', colSpan: 2, source: { type: 'staticText', text: 'Tap + below to add graphs, bars, metrics & assigned blocks' } }]
+      });
+      state.activeDashboardId = id; state.editingDashboard = true; saveDashboards(); renderAll();
+    });
+    el.querySelectorAll('[data-add-widget]').forEach(b => b.onclick = () => {
+      const [dashId, kind] = b.dataset.addWidget.split('|');
+      const dash = state.dashboards.find(d => d.id === dashId);
+      if (!dash) return;
+      const blk = state.inspectedBlock;
+      const w = {
+        id: 'w-' + Date.now() + Math.random().toString(16).slice(2, 5),
+        kind,
+        label: kind === 'sectionLabel' ? 'NEW SECTION' : (blk ? blk.name : kind),
+        accent: 'cyan',
+        colSpan: (kind === 'graph' || kind === 'progressBar' || kind === 'sectionLabel') ? 2 : 1,
+        source: kind === 'sectionLabel'
+          ? { type: 'staticText', text: 'Custom divider label' }
+          : (blk
+            ? { type: 'worldBlock', blockId: blk.id, field: kind === 'progressBar' ? (blk.fluidCap > 0 ? 'fluidLevel' : 'energyCharge') : (kind === 'statusBadge' ? 'machineStatus' : 'energyRate') }
+            : { type: 'systemMetric', metric: 'serverTps' })
+      };
+      dash.widgets.push(w);
+      saveDashboards();
+      renderAll();
+      openWidgetSheet(dash.id, w.id);
+    });
+    el.querySelectorAll('[data-w-move]').forEach(b => b.onclick = () => {
+      const [dashId, wid, d] = b.dataset.wMove.split('|');
+      const dash = state.dashboards.find(x => x.id === dashId);
+      if (!dash) return;
+      const i = dash.widgets.findIndex(x => x.id === wid), j = i + Number(d);
+      if (i >= 0 && j >= 0 && j < dash.widgets.length) {
+        [dash.widgets[i], dash.widgets[j]] = [dash.widgets[j], dash.widgets[i]];
+        saveDashboards(); renderAll();
+      }
+    });
+    el.querySelectorAll('[data-w-span]').forEach(b => b.onclick = () => {
+      const [dashId, wid] = b.dataset.wSpan.split('|');
+      const dash = state.dashboards.find(x => x.id === dashId);
+      const w = dash && dash.widgets.find(x => x.id === wid);
+      if (w) { w.colSpan = w.colSpan === 2 ? 1 : 2; saveDashboards(); renderAll(); }
+    });
+    el.querySelectorAll('[data-w-del]').forEach(b => b.onclick = () => {
+      const [dashId, wid] = b.dataset.wDel.split('|');
+      const dash = state.dashboards.find(x => x.id === dashId);
+      if (dash) { dash.widgets = dash.widgets.filter(x => x.id !== wid); saveDashboards(); renderAll(); }
+    });
+    el.querySelectorAll('[data-w-config]').forEach(b => b.onclick = () => {
+      const [dashId, wid] = b.dataset.wConfig.split('|');
+      openWidgetSheet(dashId, wid);
+    });
+  }
+
+  // ==================== Apple HIG Widget Configuration Sheet ====================
+  function openWidgetSheet(dashId, widgetId) {
+    const dash = state.dashboards.find(d => d.id === dashId);
+    const orig = dash && dash.widgets.find(w => w.id === widgetId);
+    if (!orig) return;
+    const draft = JSON.parse(JSON.stringify(orig));
+    const backdrop = document.getElementById('sheet-backdrop');
+    const sheet = document.getElementById('widget-sheet');
+
+    function drawSheet() {
+      const isBlock = draft.source.type === 'worldBlock';
+      const isSys = draft.source.type === 'systemMetric';
+      sheet.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <h3 style="font-size:16px;">Configure Widget</h3>
+          <button class="icon-btn" id="sh-cancel">✕</button>
+        </div>
+        <div class="sheet-field">
+          <label>Custom Label</label>
+          <input class="sheet-input" id="sh-label" value="${esc(draft.label)}" />
+        </div>
+        <div class="ctrl-grid-2">
+          <div class="sheet-field">
+            <label>Widget Type</label>
+            <select class="sheet-select" id="sh-kind">
+              <option value="graph" ${draft.kind==='graph'?'selected':''}>Live Graph</option>
+              <option value="progressBar" ${draft.kind==='progressBar'?'selected':''}>Fill / Progress Bar</option>
+              <option value="metricText" ${draft.kind==='metricText'?'selected':''}>Metric Text</option>
+              <option value="statusBadge" ${draft.kind==='statusBadge'?'selected':''}>Status Pill</option>
+              <option value="sectionLabel" ${draft.kind==='sectionLabel'?'selected':''}>Section Label</option>
+            </select>
+          </div>
+          <div class="sheet-field">
+            <label>Column Width</label>
+            <select class="sheet-select" id="sh-span">
+              <option value="1" ${draft.colSpan===1?'selected':''}>Half Width (1 Col)</option>
+              <option value="2" ${draft.colSpan===2?'selected':''}>Full Width (2 Cols)</option>
+            </select>
+          </div>
+        </div>
+        <div class="sheet-field">
+          <label>Accent Color</label>
+          <div class="swatch-row">
+            ${Object.entries(ACCENTS).map(([k, hex]) => `<div class="swatch ${draft.accent===k?'active':''}" data-sw="${k}" style="background:${hex};"></div>`).join('')}
+          </div>
+        </div>
+        <div class="ctrl-divider"></div>
+        <div class="sheet-field">
+          <label>Data Source (100% Manual Assignment)</label>
+          <div class="ctrl-grid-3">
+            <button class="pill-btn sm ${isBlock?'cyan':''}" id="sh-src-blk">World Block</button>
+            <button class="pill-btn sm ${isSys?'cyan':''}" id="sh-src-sys">Server Metric</button>
+            <button class="pill-btn sm ${!isBlock&&!isSys?'cyan':''}" id="sh-src-txt">Static Text</button>
+          </div>
+        </div>
+        ${isBlock ? `
+          <div class="sheet-field">
+            <label>Assigned Block</label>
+            <select class="sheet-select" id="sh-blk-id">
+              ${MOCK_BLOCKS.map(mb => `<option value="${mb.id}" ${draft.source.blockId===mb.id?'selected':''}>${esc(mb.name)} (${mb.x}, ${mb.y}, ${mb.z})</option>`).join('')}
+            </select>
+            ${state.inspectedBlock ? `<button class="pill-btn sm blue" id="sh-use-insp" style="margin-top:4px;">Assign Inspected: ${esc(state.inspectedBlock.name)}</button>` : ''}
+          </div>
+          <div class="sheet-field">
+            <label>Extracted Live Field</label>
+            <select class="sheet-select" id="sh-blk-field">
+              <option value="energyCharge" ${draft.source.field==='energyCharge'?'selected':''}>EU Storage / Charge %</option>
+              <option value="energyRate" ${draft.source.field==='energyRate'?'selected':''}>Net EU/t Flow</option>
+              <option value="fluidLevel" ${draft.source.field==='fluidLevel'?'selected':''}>Fluid Tank Fill %</option>
+              <option value="machineProgress" ${draft.source.field==='machineProgress'?'selected':''}>Recipe Progress %</option>
+              <option value="machineStatus" ${draft.source.field==='machineStatus'?'selected':''}>Machine Status</option>
+              <option value="storageCount" ${draft.source.field==='storageCount'?'selected':''}>Stored Item Count</option>
+            </select>
+          </div>
+        ` : (isSys ? `
+          <div class="sheet-field">
+            <label>Global Server Metric</label>
+            <select class="sheet-select" id="sh-sys-metric">
+              <option value="serverTps" ${draft.source.metric==='serverTps'?'selected':''}>Server TPS</option>
+              <option value="serverMspt" ${draft.source.metric==='serverMspt'?'selected':''}>Server MSPT</option>
+              <option value="alertCount" ${draft.source.metric==='alertCount'?'selected':''}>GT Fault / Maint Alerts</option>
+            </select>
+          </div>
+        ` : `
+          <div class="sheet-field">
+            <label>Static Label / Note</label>
+            <input class="sheet-input" id="sh-static" value="${esc(draft.source.text || '')}" />
+          </div>
+        `)}
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+          <button class="pill-btn" id="sh-cancel-2">Cancel</button>
+          <button class="pill-btn cyan" id="sh-save">Save Widget</button>
+        </div>
+      `;
+
+      const close = () => backdrop.classList.remove('open');
+      sheet.querySelector('#sh-cancel').onclick = close;
+      sheet.querySelector('#sh-cancel-2').onclick = close;
+      sheet.querySelector('#sh-label').oninput = e => draft.label = e.target.value;
+      sheet.querySelector('#sh-kind').onchange = e => { draft.kind = e.target.value; drawSheet(); };
+      sheet.querySelector('#sh-span').onchange = e => draft.colSpan = Number(e.target.value);
+      sheet.querySelectorAll('[data-sw]').forEach(sw => sw.onclick = () => { draft.accent = sw.dataset.sw; drawSheet(); });
+      sheet.querySelector('#sh-src-blk').onclick = () => {
+        const b = state.inspectedBlock || MOCK_BLOCKS[0];
+        draft.source = { type: 'worldBlock', blockId: b.id, field: b.fluidCap > 0 ? 'fluidLevel' : 'energyCharge' };
+        drawSheet();
+      };
+      sheet.querySelector('#sh-src-sys').onclick = () => { draft.source = { type: 'systemMetric', metric: 'serverTps' }; drawSheet(); };
+      sheet.querySelector('#sh-src-txt').onclick = () => { draft.source = { type: 'staticText', text: draft.label }; drawSheet(); };
+      if (isBlock) {
+        sheet.querySelector('#sh-blk-id').onchange = e => { draft.source.blockId = e.target.value; };
+        sheet.querySelector('#sh-blk-field').onchange = e => { draft.source.field = e.target.value; };
+        const uiBtn = sheet.querySelector('#sh-use-insp');
+        if (uiBtn) uiBtn.onclick = () => {
+          draft.source.blockId = state.inspectedBlock.id;
+          draft.label = state.inspectedBlock.name;
+          drawSheet();
+        };
+      } else if (isSys) {
+        sheet.querySelector('#sh-sys-metric').onchange = e => draft.source.metric = e.target.value;
+      } else {
+        sheet.querySelector('#sh-static').oninput = e => draft.source.text = e.target.value;
+      }
+      sheet.querySelector('#sh-save').onclick = () => {
+        Object.assign(orig, draft);
+        saveDashboards();
+        close();
+        renderAll();
+      };
+    }
+
+    drawSheet();
+    backdrop.classList.add('open');
+  }
+
+  // ==================== Presets, Tabletop Gestures & Sandbox Buttons ====================
+  function applyPreset(p) {
+    for (const w of state.windows) if (!w.lockedBlockId && !w.poppedDashboardId) { w.dockedTo = null; w.tabParentId = null; w.activeTabId = null; w.isMinimized = false; w.pinMode = 'floating'; w.scale = 1.0; }
+    const c = getWin('controls'), i = getWin('inspector'), a = getWin('alerts'), d = getWin('dashboards');
+    if (p === 'default') {
+      c.isOpen = true; c.x = -420; c.y = 10;
+      i.isOpen = false; a.isOpen = false;
+      d.isOpen = true; d.x = 410; d.y = 10;
+    } else if (p === 'factory') {
+      c.isOpen = true; c.x = -440; c.y = 10;
+      d.isOpen = true; d.x = 420; d.y = -40;
+      i.isOpen = true; i.x = 420; i.y = 260; i.dockedTo = { targetId: 'dashboards', edge: 'bottom', alignOffset: 0 };
+      a.isOpen = false;
+    } else {
+      c.isOpen = true; c.pinMode = 'statusBar';
+      a.isOpen = true; a.pinMode = 'statusBar';
+      d.isOpen = true; d.pinMode = 'statusBar';
+      i.isOpen = false;
+    }
+    renderAll();
+  }
+
+  function toggle1To1() {
+    if (state.targetTableScale < 0.45) {
+      state.targetTableScale = 0.92;
+      toast('Expanded smoothly to 1:1 Walk-Inside (Front Pill auto-hidden)');
+    } else {
+      state.targetTableScale = 0.18;
+      state.tableOffsetX = 0; state.tableOffsetY = 36;
+      toast('Returned to Unbounded Mixed-Reality Tabletop');
+    }
+    renderAll();
+  }
+
+  // Tabletop canvas click-to-inspect, drag-to-orbit, scroll-to-zoom (0.05x <-> 1.0x!)
+  let cDrag = null;
+  canvas.onmousedown = e => {
+    cDrag = { sx: e.clientX, sy: e.clientY, yaw: state.tableYaw, ox: state.tableOffsetX, oy: state.tableOffsetY, moved: false, right: e.button === 2 };
+  };
+  window.addEventListener('mousemove', e => {
+    if (!cDrag) return;
+    const dx = e.clientX - cDrag.sx, dy = e.clientY - cDrag.sy;
+    if (Math.hypot(dx, dy) > 4) cDrag.moved = true;
+    if (cDrag.right) { state.tableOffsetX = cDrag.ox + dx; state.tableOffsetY = cDrag.oy + dy; }
+    else state.tableYaw = cDrag.yaw + dx * 0.008;
+  });
+  window.addEventListener('mouseup', e => {
+    if (!cDrag) return;
+    const wasTap = !cDrag.moved && !cDrag.right;
+    cDrag = null;
+    if (wasTap) {
+      for (let i = blockHitRegions.length - 1; i >= 0; i--) {
+        const r = blockHitRegions[i];
+        if (e.clientX >= r.minX && e.clientX <= r.maxX && e.clientY >= r.minY && e.clientY <= r.maxY) {
+          state.inspectedBlock = r.block;
+          const insp = getWin('inspector');
+          if (insp) { insp.isOpen = true; insp.isMinimized = false; insp.z = ++state.nextZ; }
+          toast(`Inspected ${r.block.name} (${r.block.x}, ${r.block.y}, ${r.block.z})`);
+          renderAll();
+          break;
+        }
+      }
+    }
+  });
+  canvas.oncontextmenu = e => e.preventDefault();
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    state.targetTableScale = Math.max(0.05, Math.min(1.0, state.targetTableScale * (e.deltaY < 0 ? 1.12 : 0.89)));
+  }, { passive: false });
+
+  // Front Edge Pill Drag & Buttons
+  document.getElementById('front-pill-1to1').onclick = () => toggle1To1();
+  document.getElementById('front-pill-reset').onclick = () => {
+    state.targetTableScale = 0.18; state.tableOffsetX = 0; state.tableOffsetY = 36; state.tableYaw = 0.42;
+    toast('Tabletop centered in front of you');
+  };
+  document.getElementById('front-pill-grab').onmousedown = e => {
+    e.preventDefault();
+    const g = document.getElementById('front-pill-grab'); g.classList.add('active');
+    const sx = e.clientX, sy = e.clientY, ox = state.tableOffsetX, oy = state.tableOffsetY;
+    const mv = ev => { state.tableOffsetX = ox + (ev.clientX - sx); state.tableOffsetY = oy + (ev.clientY - sy); };
+    const up = () => { g.classList.remove('active'); window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up);
+  };
+
+  // Taskbar Drag (Orbits entire workspace together!)
+  document.getElementById('dock-grab').onmousedown = e => {
+    e.preventDefault();
+    const g = document.getElementById('dock-grab'); g.classList.add('active');
+    const sx = e.clientX, sy = e.clientY, ox = state.workspaceOffsetX, oy = state.workspaceOffsetY;
+    const mv = ev => { state.workspaceOffsetX = ox + (ev.clientX - sx); state.workspaceOffsetY = oy + (ev.clientY - sy); renderAll(); };
+    const up = () => { g.classList.remove('active'); window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up);
+  };
+
+  // Sandbox Top-Bar Demo Buttons
+  document.getElementById('sb-sim-invalid').onclick = () => {
+    state.simInvalidBlocks = !state.simInvalidBlocks;
+    for (const w of state.windows) if (w.lockedBlockId) w.invalid = state.simInvalidBlocks;
+    toast(state.simInvalidBlocks ? 'Simulated broken blocks on locked cards' : 'Restored valid block states');
+    renderAll();
+  };
+  document.getElementById('sb-sim-alert').onclick = () => {
+    if (state.alerts.length) state.alerts = [];
+    else state.alerts = [{ label: 'Electric Blast Furnace', detail: 'Power Fail (×2)', block: MOCK_BLOCKS[5] }];
+    const aw = getWin('alerts');
+    if (state.alerts.length && aw) { aw.isOpen = true; aw.isMinimized = false; resolveOverlaps('alerts'); }
+    renderAll();
+  };
+  document.getElementById('sb-demo-power').onclick = () => {
+    const dash = {
+      id: 'dash-power-demo',
+      title: 'Power Grid',
+      icon: '⚡',
+      widgets: [
+        { id: 'dp-s1', kind: 'sectionLabel', label: 'MANUALLY ASSIGNED POWER & TANKS', accent: 'cyan', colSpan: 2, source: { type: 'staticText', text: '5 distinct blocks bound onto 1 Liquid Glass GUI' } },
+        { id: 'dp-lsc-bar', kind: 'progressBar', label: 'Main LSC Charge', accent: 'cyan', colSpan: 2, source: { type: 'worldBlock', blockId: 'lsc', field: 'energyCharge' } },
+        { id: 'dp-lsc-graph', kind: 'graph', label: 'LSC Net EU/t', accent: 'emerald', colSpan: 2, source: { type: 'worldBlock', blockId: 'lsc', field: 'energyRate' } },
+        { id: 'dp-oil', kind: 'progressBar', label: 'Main Oil Tank', accent: 'purple', colSpan: 1, source: { type: 'worldBlock', blockId: 'oil', field: 'fluidLevel' } },
+        { id: 'dp-fuel', kind: 'progressBar', label: 'Main Fuel Tank', accent: 'amber', colSpan: 1, source: { type: 'worldBlock', blockId: 'fuel', field: 'fluidLevel' } },
+        { id: 'dp-steam', kind: 'progressBar', label: 'Main Steam Tank', accent: 'blue', colSpan: 2, source: { type: 'worldBlock', blockId: 'steam', field: 'fluidLevel' } },
+        { id: 'dp-grinder', kind: 'statusBadge', label: 'Steam Grinder', accent: 'emerald', colSpan: 1, source: { type: 'worldBlock', blockId: 'grinder', field: 'machineStatus' } },
+        { id: 'dp-tps', kind: 'metricText', label: 'Server Tick', accent: 'blue', colSpan: 1, source: { type: 'systemMetric', metric: 'serverTps' } }
+      ]
+    };
+    const idx = state.dashboards.findIndex(d => d.id === dash.id);
+    if (idx >= 0) state.dashboards[idx] = dash; else state.dashboards.unshift(dash);
+    state.activeDashboardId = dash.id;
+    state.editingDashboard = false;
+    const dw = getWin('dashboards');
+    if (dw) { dw.isOpen = true; dw.isMinimized = false; dw.z = ++state.nextZ; }
+    saveDashboards();
+    toast('Loaded Multi-Block Power GUI (LSC + Oil + Fuel + Steam + Grinder + TPS)');
+    renderAll();
+  };
+
+  // ==================== 1 Hz Live Simulation Tick (Feeds Graphs, Fill Bars & TPS) ====================
+  let simStep = 0;
+  function simTick() {
+    simStep++;
+    state.tps = Math.max(18.6, Math.min(20.0, 19.8 + Math.sin(simStep * 0.25) * 0.35));
+    state.mspt = 10.5 + Math.abs(Math.sin(simStep * 0.3)) * 5.2;
+
+    const lsc = MOCK_BLOCKS[0];
+    lsc.euRateNum = 28000 + Math.sin(simStep * 0.35) * 14000 + (Math.random() - 0.5) * 3500;
+    lsc.euStoredNum = Math.max(0.1e11, Math.min(lsc.euCapNum, lsc.euStoredNum + lsc.euRateNum * 20000));
+
+    const oil = MOCK_BLOCKS[1];
+    oil.fluidStored = Math.max(200000, Math.min(oil.fluidCap, oil.fluidStored + Math.sin(simStep * 0.2) * 18000));
+    const fuel = MOCK_BLOCKS[2];
+    fuel.fluidStored = Math.max(4000, Math.min(fuel.fluidCap, fuel.fluidStored + Math.cos(simStep * 0.28) * 900));
+    const steam = MOCK_BLOCKS[3];
+    steam.fluidStored = Math.max(100000, Math.min(steam.fluidCap, steam.fluidStored + Math.sin(simStep * 0.4) * 32000));
+    const gr = MOCK_BLOCKS[4];
+    gr.progress = (gr.progress + 0.07) % 1.0;
+    gr.progressText = `${(gr.progress * 32).toFixed(1)}s / 32.0s`;
+
+    // Record sparkline history for every graph widget
+    for (const d of state.dashboards) {
+      for (const w of d.widgets) {
+        if (w.kind !== 'graph') continue;
+        let val = null;
+        if (w.source.type === 'systemMetric') {
+          val = w.source.metric === 'serverTps' ? state.tps : (w.source.metric === 'serverMspt' ? state.mspt : state.alerts.length);
+        } else if (w.source.type === 'worldBlock') {
+          const b = MOCK_BLOCKS.find(mb => mb.id === w.source.blockId);
+          if (b) {
+            if (w.source.field === 'energyRate') val = b.euRateNum;
+            else if (w.source.field === 'energyCharge') val = b.euCapNum > 0 ? (b.euStoredNum / b.euCapNum) * 100 : 0;
+            else if (w.source.field === 'fluidLevel') val = b.fluidCap > 0 ? (b.fluidStored / b.fluidCap) * 100 : 0;
+            else if (w.source.field === 'machineProgress') val = b.progress * 100;
+            else if (w.source.field === 'storageCount') val = b.itemCount;
+          }
+        }
+        if (val !== null && Number.isFinite(val)) {
+          const arr = state.histories[w.id] || (state.histories[w.id] = []);
+          arr.push(val);
+          if (arr.length > 60) arr.shift();
+        }
+      }
+    }
+
+    if (!state.draggingWinId && !state.resizingWinId && !state.renamingWinId) {
+      renderWindows();
+      renderHudStatusBar();
+    }
+  }
+
+  // Seed 18 initial sparkline samples so demo graphs look rich right away
+  for (let i = 0; i < 18; i++) simTick();
+  setInterval(simTick, 900);
+
+  function raf() {
+    renderTabletop();
+    requestAnimationFrame(raf);
+  }
+  renderAll();
+  raf();
+  window.addEventListener('resize', renderAll);
+})();
+</script>
+</body>
+</html>

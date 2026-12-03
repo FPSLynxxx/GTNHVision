@@ -6,6 +6,7 @@ struct DioramaView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var windowManager: SpatialWindowManager
+    @EnvironmentObject private var dashboardStore: CustomDashboardStore
 
     @State private var windowRig = SpatialWindowRig()
     @State private var activeWindowDragId: String? = nil
@@ -128,6 +129,7 @@ struct DioramaView: View {
                         .environmentObject(sceneManager)
                         .environmentObject(bridge.profiler)
                         .environmentObject(windowManager)
+                        .environmentObject(dashboardStore)
                 }
             }
         }

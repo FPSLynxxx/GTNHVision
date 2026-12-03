@@ -103,6 +103,8 @@ struct MeshUnloadPacket {
 struct TelemetryTick: Codable, Equatable {
     let world: String
     let mode: String
+    let dim: Int32?
+    let dimName: String?
     let tps: Float
     let mspt: Float
     let nearSubchunks: Int
@@ -111,6 +113,36 @@ struct TelemetryTick: Codable, Equatable {
     let originX: Int
     let originY: Int
     let originZ: Int
+}
+
+/// Live structured metrics returned ONLY for blocks explicitly assigned by the user in Custom Spatial GUIs.
+struct AssignedBlockMetric: Codable, Equatable {
+    let x: Int
+    let y: Int
+    let z: Int
+    let name: String
+    let status: String
+    let progress: Float?
+    let progressText: String?
+    let euStored: String?
+    let euCapacity: String?
+    let euPercent: Double?
+    let euRate: String?
+    let euRateNum: Double?
+    let fluidName: String?
+    let fluidStored: Int64?
+    let fluidCapacity: Int64?
+    let fluidPercent: Double?
+    let itemName: String?
+    let itemCount: Int64?
+    let itemCapacity: Int64?
+
+    var coordKey: String { "\(x),\(y),\(z)" }
+}
+
+struct WidgetPollBatch: Codable {
+    let widgetPoll: Bool?
+    let blocks: [AssignedBlockMetric]
 }
 
 struct AlertBeacon: Codable, Equatable, Identifiable {

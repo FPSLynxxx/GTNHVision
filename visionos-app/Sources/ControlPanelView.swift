@@ -40,7 +40,7 @@ struct ControlPanelView: View {
                 Circle()
                     .fill(bridge.isConnected ? Color.green : Color.orange)
                     .frame(width: 10, height: 10)
-                Text(bridge.worldName)
+                Text(bridge.dimensionName)
                     .font(.subheadline.bold())
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
@@ -360,7 +360,8 @@ struct ControlPanelView: View {
         HStack {
             Text("\(sceneManager.activeEntitiesCount) meshes · \(sceneManager.activeTriangles / 1000)k tris")
             Spacer()
-            Text(String(format: "%.1f TPS", bridge.tpsDisplay))
+            Text(String(format: "%.1f TPS · %.0f ms", bridge.tpsDisplay, bridge.msptDisplay))
+                .foregroundStyle(bridge.tpsDisplay < 16.0 ? Color.orange : Color.green)
         }
         .font(.caption.monospacedDigit())
         .foregroundStyle(Color.secondary)

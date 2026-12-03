@@ -70,8 +70,10 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                ? Color.red.opacity(0.85)
                : (window.isLockedCopy
                   ? Color.cyan.opacity(0.65)
-                  : (window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.20))))
-        let strokeWidth: CGFloat = isTabMergeTarget ? 3.0 : (window.validationError != nil || window.isLockedCopy || window.dockedTo != nil ? 1.8 : 1.0)
+                  : (window.isPoppedDashboard
+                     ? Color.indigo.opacity(0.70)
+                     : (window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.20)))))
+        let strokeWidth: CGFloat = isTabMergeTarget ? 3.0 : (window.validationError != nil || window.isLockedCopy || window.isPoppedDashboard || window.dockedTo != nil ? 1.8 : 1.0)
 
         return VStack(spacing: 0) {
             titleBar
@@ -213,6 +215,14 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                         .padding(.vertical, 3)
                         .background(Color.cyan, in: Capsule())
                         .fixedSize()
+                } else if window.isPoppedDashboard {
+                    Text("Custom")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.indigo.opacity(0.85), in: Capsule())
+                        .fixedSize()
                 }
 
                 if window.dockedTo != nil {
@@ -243,7 +253,7 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                         HStack(spacing: 5) {
                             Image(systemName: member.kind.systemImage)
                                 .font(.caption.bold())
-                            Text(member.customTitle ?? member.kind.shortTitle)
+                            Text(member.customTitle ?? (member.isPoppedDashboard ? member.title : member.kind.shortTitle))
                                 .font(.subheadline.bold())
                                 .lineLimit(1)
                         }

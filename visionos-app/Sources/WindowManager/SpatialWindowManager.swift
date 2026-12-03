@@ -34,6 +34,7 @@ final class SpatialWindowManager: ObservableObject {
     private var savedModeLayouts: [SpatialViewMode: [String: SpatialWindowPlacement]] = [:]
     private static let persistenceKey = "gtnhvision.spatialLayouts.v3"
     private static let lockedPersistenceKey = "gtnhvision.lockedElements.v1"
+    private static let poppedDashboardsPersistenceKey = "gtnhvision.poppedDashboards.v1"
     private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
 
     /// Horizontal gap between left/right docked windows (~2.4 cm: crisp breathing room, zero corner overlap).
@@ -84,6 +85,7 @@ final class SpatialWindowManager: ObservableObject {
         loadPersistedGlobalScale()
         applySavedLayoutIfPresent(for: .tabletop)
         loadPersistedLockedElements()
+        loadPersistedPoppedDashboards()
     }
 
     // MARK: - Global UI Scale & Custom Renaming
@@ -180,7 +182,7 @@ final class SpatialWindowManager: ObservableObject {
         activeMode = mode
 
         if !applySavedLayoutIfPresent(for: mode) {
-            for i in windows.indices where !windows[i].isLockedCopy {
+            for i in windows.indices where !windows[i].isDynamicInstance {
                 windows[i].position = windows[i].kind.defaultPosition
                 windows[i].userScale = 1.0
                 windows[i].dockedTo = nil
@@ -231,6 +233,7 @@ final class SpatialWindowManager: ObservableObject {
             return
         }
         let kind = win.kind
+        let isPoppedDash = win.isPoppedDashboard
         let childTabs = windows.filter { $0.tabParentId == id && $0.isOpen }
         if let promoted = childTabs.first, let pIdx = index(of: promoted.id) {
             windows[pIdx].tabParentId = nil
@@ -255,6 +258,17 @@ final class SpatialWindowManager: ObservableObject {
             }
         } else {
             detachChildren(of: id)
+        }
+
+        if isPoppedDash {
+            windows.remove(at: idx)
+            if activeSnapPreview?.sourceId == id || activeSnapPreview?.targetId == id {
+                activeSnapPreview = nil
+            }
+            recomputeDockedLayout()
+            markLayoutDirty()
+            persistLayouts()
+            return
         }
 
         windows[idx].isOpen = false
@@ -565,6 +579,78 @@ final class SpatialWindowManager: ObservableObject {
         persistLayouts()
     }
 
+    // MARK: - Pop-Out Custom Built GUIs
+
+    func poppedDashboardWindowId(for dashboardId: String) -> String {
+        "popped-gui-\(dashboardId)"
+    }
+
+    func isDashboardPoppedOut(_ dashboardId: String) -> Bool {
+        let winId = poppedDashboardWindowId(for: dashboardId)
+        return windows.contains { $0.id == winId && $0.isOpen }
+    }
+
+    /// Pops out any Custom Built GUI into its own independent Spatial Window so multiple custom GUIs
+    /// can float side-by-side, snap/dock edge-to-edge, merge into tabs, minimize, or pin to HUD / 3D world space!
+    func popOutDashboard(_ spec: CustomDashboardSpec) {
+        if areAllElementsHidden { areAllElementsHidden = false }
+        let winId = poppedDashboardWindowId(for: spec.id)
+
+        if let idx = index(of: winId) {
+            windows[idx].title = spec.title
+            windows[idx].isOpen = true
+            windows[idx].isMinimized = false
+            windows[idx].zOrder = bumpZ()
+            if let hostId = windows[idx].tabParentId, let hostIdx = index(of: hostId) {
+                windows[hostIdx].isOpen = true
+                windows[hostIdx].isMinimized = false
+                windows[hostIdx].activeTabId = winId
+                windows[hostIdx].zOrder = bumpZ()
+            }
+            recomputeDockedLayout()
+            markLayoutDirty()
+            persistLayouts()
+            return
+        }
+
+        let studioPos = window(kind: .dashboards)?.position ?? SpatialWindowKind.dashboards.defaultPosition
+        let poppedCount = windows.filter { $0.isPoppedDashboard }.count
+        let stagger = Float(poppedCount % 4)
+        let baseHalfW = Float(SpatialWindowKind.dashboards.baseSize.width * 0.94) / SpatialWindow.pointsPerMeter * 0.5
+        let baseHalfH = Float((SpatialWindowKind.dashboards.baseSize.height + SpatialWindow.titleBarHeightPt) * 0.94) / SpatialWindow.pointsPerMeter * 0.5
+        let spawnPos = clampPositionIfTabletop(
+            SIMD3<Float>(
+                studioPos.x + baseHalfW * 2.0 + dockGapX + 0.03 * stagger,
+                studioPos.y - 0.03 * stagger,
+                studioPos.z + 0.02
+            ),
+            halfW: baseHalfW,
+            halfH: baseHalfH
+        )
+
+        let card = SpatialWindow(
+            id: winId,
+            kind: .dashboards,
+            title: spec.title,
+            baseSize: SpatialWindowKind.dashboards.baseSize,
+            userScale: 0.94,
+            position: spawnPos,
+            isOpen: true,
+            isMinimized: false,
+            pinMode: .floating,
+            dockedTo: nil,
+            tabParentId: nil,
+            activeTabId: nil,
+            pinnedInspectSnapshot: nil,
+            poppedDashboardId: spec.id,
+            zOrder: bumpZ()
+        )
+        windows.append(card)
+        resolveNonDockedOverlaps(movingId: winId)
+        markLayoutDirty()
+        persistLayouts()
+    }
+
     func focus(id: String) {
         guard let idx = index(of: id) else { return }
         windows[idx].zOrder = bumpZ()
@@ -574,7 +660,7 @@ final class SpatialWindowManager: ObservableObject {
     // MARK: - Presets & Reset
 
     func applyPreset(_ preset: SpatialLayoutPreset) {
-        for i in windows.indices where !windows[i].isLockedCopy {
+        for i in windows.indices where !windows[i].isDynamicInstance {
             windows[i].dockedTo = nil
             windows[i].tabParentId = nil
             windows[i].activeTabId = nil
@@ -1133,7 +1219,7 @@ final class SpatialWindowManager: ObservableObject {
 
     private func snapshotCurrentModeLayout() {
         var snapshot: [String: SpatialWindowPlacement] = [:]
-        for win in windows where !win.isLockedCopy {
+        for win in windows where !win.isDynamicInstance {
             snapshot[win.id] = SpatialWindowPlacement(
                 position: win.position,
                 userScale: win.userScale,
@@ -1151,7 +1237,7 @@ final class SpatialWindowManager: ObservableObject {
     @discardableResult
     private func applySavedLayoutIfPresent(for mode: SpatialViewMode) -> Bool {
         guard let restored = savedModeLayouts[mode], !restored.isEmpty else { return false }
-        for i in windows.indices where !windows[i].isLockedCopy {
+        for i in windows.indices where !windows[i].isDynamicInstance {
             if let p = restored[windows[i].id] {
                 windows[i].position = clampPositionIfTabletop(
                     p.position,
@@ -1196,6 +1282,25 @@ final class SpatialWindowManager: ObservableObject {
         }
         if let data = try? JSONEncoder().encode(lockedToSave) {
             UserDefaults.standard.set(data, forKey: Self.lockedPersistenceKey)
+        }
+        let poppedToSave: [PersistedPoppedDashboard] = windows.compactMap { win in
+            guard let dashId = win.poppedDashboardId else { return nil }
+            return PersistedPoppedDashboard(
+                id: win.id,
+                dashboardId: dashId,
+                title: win.title,
+                customTitle: win.customTitle,
+                posX: win.position.x,
+                posY: win.position.y,
+                posZ: win.position.z,
+                userScale: Double(win.userScale),
+                pinMode: win.pinMode,
+                dockedTo: win.dockedTo,
+                isMinimized: win.isMinimized
+            )
+        }
+        if let data = try? JSONEncoder().encode(poppedToSave) {
+            UserDefaults.standard.set(data, forKey: Self.poppedDashboardsPersistenceKey)
         }
     }
 
@@ -1246,6 +1351,36 @@ final class SpatialWindowManager: ObservableObject {
             windows.append(card)
         }
         duplicateCounter = max(duplicateCounter, decoded.count)
+    }
+
+    private func loadPersistedPoppedDashboards() {
+        guard let data = UserDefaults.standard.data(forKey: Self.poppedDashboardsPersistenceKey),
+              let decoded = try? JSONDecoder().decode([PersistedPoppedDashboard].self, from: data) else {
+            return
+        }
+        for item in decoded {
+            guard index(of: item.id) == nil else { continue }
+            let card = SpatialWindow(
+                id: item.id,
+                kind: .dashboards,
+                title: item.title,
+                customTitle: item.customTitle,
+                baseSize: SpatialWindowKind.dashboards.baseSize,
+                userScale: min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale),
+                position: item.position,
+                isOpen: true,
+                isMinimized: item.isMinimized,
+                pinMode: item.pinMode,
+                dockedTo: item.dockedTo,
+                tabParentId: nil,
+                activeTabId: nil,
+                pinnedInspectSnapshot: nil,
+                poppedDashboardId: item.dashboardId,
+                validationError: nil,
+                zOrder: bumpZ()
+            )
+            windows.append(card)
+        }
     }
 
     // MARK: - Helpers

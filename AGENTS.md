@@ -152,19 +152,29 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
 
 ## 7. Phased Implementation Roadmap
 
-### Phase 1 — Near-Field Tabletop Diorama (MVP)
-- [ ] Define `protocol/` binary schema (`HELLO_ATLAS`, `NEAR_SUBCHUNK_MESH`, `CAMERA_FOCUS`).
-- [ ] Build `bridge/` offline save reader for GTNH 2.9.0 (`EndlessIDs` `.mca` + `level.dat`) + greedy `16×16×16` subchunk mesher + `mods/*.jar` nearest-neighbor texture atlas baker.
-- [ ] Build `visionos-app/` Volumetric Tabletop Diorama viewer with pinch rotate/zoom/pan, Y-level cutaway slider, and Perf Overlay.
-- [ ] **Done when:** A 10×10 chunk slice of the GTNH 2.9.0 base renders on Vision Pro at locked **90 fps** with crisp modded textures.
+### Phase 1 — Near-Field Tabletop Diorama (MVP) — **DONE**
+- [x] Define `protocol/` binary schema (`HELLO_ATLAS`, `NEAR_SUBCHUNK_MESH`, `CAMERA_FOCUS`, `ATLAS_TILE_PATCH`).
+- [x] Build compact `2048×2048` Active Atlas + Stock Minecraft 1.7.10 nearest-neighbor & 4-corner smooth AO MaterialX shader (`LowLevelMesh`).
+- [x] Build `visionos-app/` Unbounded Mixed-Reality Tabletop (`.mixed` Passthrough + Option 1 Auto-Facing Front Pill + `1:1` scale continuum) with pinch rotate/zoom/pan, Y-level cutaway slicer, Perf Overlay, and 1:1 `preview.html` parity.
+- [x] **Verified:** GTNH 2.9.0 base renders on Apple Vision Pro at locked **90 fps** with razor-sharp stock textures.
 
-### Phase 2 — GTNH 2.9.0 Live Server Mod & Infrastructure X-Ray
-- [ ] Build `server-mod/` (Forge 1.7.10) streaming live block deltas, `IGregTechTileEntity` metadata, player beacons, and TPS/LSC telemetry over WebSocket without blocking the server tick thread.
-- [ ] Add procedural GT pipe/wire & AE2 cable geometry + Liquid Glass **X-Ray filter pills** (EU Power, Pipes, AE2) and tap-to-inspect GregTech machine cards.
-- [ ] **Done when:** Placing/breaking blocks or running machines on the local GTNH 2.9.0 server updates the Vision Pro hologram in `< 100 ms`.
+### Phase 2 — GTNH 2.9.0 Live Telemetry, Diagnostics, Fidelity & Multi-Dimension
+> **Scope Note (Revised):** Live entities, dropped items, and mobs are explicitly **excluded** from Phase 2.
+- [x] Live subchunk deltas (`~50–70 ms` interactive fast-path + per-layer diff hash), player beacon, and `X-Ray` infrastructure filters (`EU Power`, `GT Pipes`, `AE2`).
+- [x] 1:1 WAILA Tap-to-Inspect (`0x08`→`0x09`), Duplicate & Lock persisted cards with live validation, 3D Tether Pins, `Teleport To`, and GregTech Maintenance/Powerfail Alert Beacons (`0x0B`).
+- [x] Modded block/TESR fidelity: Chests, Compartments, CropsNH (zero Z-flicker), Draconic PlacedItems, Storage Drawers, JABBA (+ Stickers), AE2 Monitors, Tinkers', Thaumcraft Pedestals, generic read-only `TesrModelExtractor`, and 90 fps `LowLevelTexture` live block/TE animations.
+- [x] Real server TPS / MSPT telemetry (`0x06 TELEMETRY_TICK`) — power/tank/machine monitors are **always manually assigned** via Custom Spatial GUIs (zero automatic LSC scanning).
+- [x] Clean multi-dimension switching (automatic old-dimension mesh eviction, origin re-lock, and dimension sky palette across Overworld / Nether / End / Space / Personal Dim).
+- [x] Apple visionOS HIG Custom Spatial GUI Builder scaffold (`DashboardBuilder/`) with explicit opt-in multi-block metric polling (`pollBlocks`) for graphs, fill bars, metrics, status pills, and custom labels.
+- [ ] **Done when:** All Phase 2 diagnostics, real TPS/LSC telemetry, multi-dimension switching, and desktop preview parity are verified live without needing live entities/mobs/dropped items.
 
 ### Phase 3 — Distant Horizons (DH) Multi-Ring LOD Engine & 1:1 `ImmersiveSpace`
 - [ ] Integrate safe read-only `DistantHorizons.sqlite` (or in-process DH API) reader into `bridge/` / `server-mod/`.
 - [ ] Implement coarse regional DH LOD greedy mesher (`Tier 1–3`, untextured vertex-colored) with **Near-Chunk Occupancy Bitmask** seam culling.
-- [ ] Add 1:1 `ImmersiveSpace` fly-through mode with progressive concentric LOD streaming, horizon fog, and LRU memory eviction (`≤ 1.2 GB` RSS, `≤ 2.0M` tris, **90 fps locked**).
+- [x] Add 1:1 `ImmersiveSpace` fly-through mode with Passthrough / Sky Dome toggle and gaze-relative locomotion.
+- [ ] Add progressive concentric DH LOD streaming (`0x03`), horizon fog, and LRU memory eviction (`≤ 1.2 GB` RSS, `≤ 2.0M` tris, **90 fps locked**).
 - [ ] **Done when:** Standing inside the base at 1:1 scale renders crisp near-field GTNH machines seamlessly transitioning into 64–128+ chunks of Distant Horizons terrain at 90 fps with zero Z-fighting.
+
+### Phase 4 — Pure Server-Side Mode (End-Goal Directive)
+- [ ] Retire temporary `CLIENT` capture bridge so GTNH Vision runs **100% headless on the server + Apple Vision Pro** (zero Minecraft client required).
+- [ ] Implement zero-tick-block `WorldServer` snapshots + off-tick async mesher + offline `.jar` texture atlas baker + native SwiftUI Liquid Glass WAILA cards on Vision Pro.

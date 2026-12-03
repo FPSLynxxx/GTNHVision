@@ -15,6 +15,7 @@ struct ImmersiveWorldView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var windowManager: SpatialWindowManager
+    @EnvironmentObject private var dashboardStore: CustomDashboardStore
 
     private static let frontPillAttachmentId = "TabletopFrontPill"
     private static let frontPillGrabName = "TabletopFrontPillGrab"
@@ -43,6 +44,7 @@ struct ImmersiveWorldView: View {
     @State private var lastAppliedSky: TimeOfDay? = nil
     @State private var lastAppliedShadows: Bool? = nil
     @State private var lastAppliedPassthrough: Bool? = nil
+    @State private var lastAppliedDim: Int32? = nil
     @State private var hasInitializedTablePose: Bool = false
     @State private var latestHeadWorldPos: SIMD3<Float> = SIMD3<Float>(0, 1.45, 0)
     @State private var latestHeadForwardXZ: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
@@ -245,6 +247,7 @@ struct ImmersiveWorldView: View {
                         .environmentObject(sceneManager)
                         .environmentObject(bridge.profiler)
                         .environmentObject(windowManager)
+                        .environmentObject(dashboardStore)
                 }
             }
         }
@@ -267,6 +270,17 @@ struct ImmersiveWorldView: View {
             }
             bridge.onInspectResult = { result in
                 windowManager.updatePinnedCopiesIfMatching(result)
+                dashboardStore.recordBlockInspect(result)
+            }
+            bridge.onTelemetryTick = { tick in
+                dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
+                let assigned = dashboardStore.allAssignedBlockCoords
+                if !assigned.isEmpty {
+                    bridge.sendWidgetPoll(coords: assigned)
+                }
+            }
+            bridge.onWidgetPollResult = { metrics in
+                dashboardStore.recordPolledBlockMetrics(metrics)
             }
             bridge.onValidateResult = { result in
                 windowManager.applyValidationResult(result)
@@ -611,12 +625,14 @@ struct ImmersiveWorldView: View {
         let tod = sceneManager.timeOfDay
         let shadows = sceneManager.immersiveShadowsEnabled
         let passthrough = sceneManager.usePassthrough
-        if !force && lastAppliedSky == tod && lastAppliedShadows == shadows && lastAppliedPassthrough == passthrough {
+        let dim = sceneManager.currentDimension
+        if !force && lastAppliedSky == tod && lastAppliedShadows == shadows
+            && lastAppliedPassthrough == passthrough && lastAppliedDim == dim {
             return
         }
         skyDome?.isEnabled = !passthrough
-        if force || lastAppliedSky != tod {
-            if let dome = skyDome, let tex = SkyDomeBuilder.makeSkyTexture(for: tod) {
+        if force || lastAppliedSky != tod || lastAppliedDim != dim {
+            if let dome = skyDome, let tex = SkyDomeBuilder.makeSkyTexture(for: tod, dimension: dim) {
                 var mat = UnlitMaterial(color: .white)
                 mat.faceCulling = .none
                 mat.color = .init(texture: .init(tex))
@@ -626,6 +642,7 @@ struct ImmersiveWorldView: View {
         lastAppliedSky = tod
         lastAppliedShadows = shadows
         lastAppliedPassthrough = passthrough
+        lastAppliedDim = dim
         if let sun = sunLight {
             switch tod {
             case .day:

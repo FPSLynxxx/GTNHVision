@@ -7,10 +7,15 @@ import simd
 /// using premultipliedLast RGBA CGContext per visionOS/CoreGraphics requirements.
 @MainActor
 enum SkyDomeBuilder {
-    private static var cachedTextures: [TimeOfDay: TextureResource] = [:]
+    private static var cachedTextures: [String: TextureResource] = [:]
 
-    static func makeSkyTexture(for time: TimeOfDay) -> TextureResource? {
-        if let cached = cachedTextures[time] {
+    static func makeSkyTexture(for time: TimeOfDay, dimension: Int32 = 0) -> TextureResource? {
+        let dimTheme: String
+        if dimension == -1 { dimTheme = "nether" }
+        else if dimension == 1 || dimension < -1 { dimTheme = "space" }
+        else { dimTheme = "overworld_\(time.rawValue)" }
+
+        if let cached = cachedTextures[dimTheme] {
             return cached
         }
         let w = 512
@@ -24,7 +29,30 @@ enum SkyDomeBuilder {
 
             for x in 0..<w {
                 let u = Float(x) / Float(w - 1)
-                let (r, g, b) = skyColor(u: u, elev: elev, time: time, x: x, y: y)
+                let (r, g, b): (Float, Float, Float)
+                if dimension == -1 {
+                    // Deep Nether crimson ember fog
+                    let t = abs(elev)
+                    r = mix(0.28, 0.11, t)
+                    g = mix(0.06, 0.02, t)
+                    b = mix(0.05, 0.02, t)
+                } else if dimension == 1 || dimension < -1 {
+                    // End / Galacticraft Moon & Space deep starfield
+                    let t = abs(elev)
+                    var sr = mix(0.05, 0.015, t)
+                    var sg = mix(0.05, 0.02, t)
+                    var sb = mix(0.10, 0.04, t)
+                    let hash = (x &* 374761393 &+ y &* 668265263) & 0xFFFF
+                    if hash < 42 {
+                        let tw = Float(42 - hash) / 42.0
+                        sr = min(1.0, sr + tw * 0.85)
+                        sg = min(1.0, sg + tw * 0.88)
+                        sb = min(1.0, sb + tw * 0.96)
+                    }
+                    r = sr; g = sg; b = sb
+                } else {
+                    (r, g, b) = skyColor(u: u, elev: elev, time: time, x: x, y: y)
+                }
                 let idx = (y * w + x) * 4
                 pixels[idx] = UInt8(clamping: Int(r * 255.0))
                 pixels[idx + 1] = UInt8(clamping: Int(g * 255.0))
@@ -53,7 +81,7 @@ enum SkyDomeBuilder {
         }
 
         let tex = try? TextureResource(image: cgImage, options: .init(semantic: .color))
-        if let tex { cachedTextures[time] = tex }
+        if let tex { cachedTextures[dimTheme] = tex }
         return tex
     }
 

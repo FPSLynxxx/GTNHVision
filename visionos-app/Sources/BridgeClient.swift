@@ -11,6 +11,12 @@ final class BridgeClient: ObservableObject {
     /// Non-published live telemetry snapshot so 1 Hz ticks never force full RealityView body re-evaluations!
     var telemetry: TelemetryTick?
     @Published var tpsDisplay: Float = 20.0
+    @Published var msptDisplay: Float = 12.0
+    @Published var dimensionName: String = "Overworld"
+    /// Callback fired on every 1 Hz telemetry tick so Custom GUI Builder graphs/widgets sample live metrics & poll assigned blocks.
+    var onTelemetryTick: ((TelemetryTick) -> Void)?
+    /// Callback fired when live metrics arrive for explicitly user-assigned Custom GUI blocks.
+    var onWidgetPollResult: (([AssignedBlockMetric]) -> Void)?
 
     let sceneManager = SceneManager()
     let profiler = PerfProfiler()
@@ -99,6 +105,19 @@ final class BridgeClient: ObservableObject {
         wsTask.send(.data(frame)) { _ in }
     }
 
+    /// Polls live metrics ONLY for the exact `(x, y, z)` coordinates explicitly assigned by the user in Custom GUIs.
+    func sendWidgetPoll(coords: [(x: Int, y: Int, z: Int)]) {
+        guard let wsTask, isConnected, !coords.isEmpty else { return }
+        let arrays = coords.prefix(32).map { [$0.x, $0.y, $0.z] }
+        guard let json = try? JSONSerialization.data(withJSONObject: ["pollBlocks": arrays]) else { return }
+        var frame = Data(capacity: 5 + json.count)
+        frame.append(WireMsgType.inspectRequest.rawValue)
+        var len = UInt32(json.count).littleEndian
+        withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
+        frame.append(json)
+        wsTask.send(.data(frame)) { _ in }
+    }
+
     /// Stops the live tooltip stream and clears the inspected block. Replacing the target uses `sendInspectRequest` instead.
     func dismissInspector() {
         if isInspectStreamActive {
@@ -175,18 +194,39 @@ final class BridgeClient: ObservableObject {
         case .telemetryTick:
             if let tick = try? JSONDecoder().decode(TelemetryTick.self, from: payload) {
                 telemetry = tick
-                if abs(tpsDisplay - tick.tps) >= 0.2 {
+                if abs(tpsDisplay - tick.tps) >= 0.1 {
                     tpsDisplay = tick.tps
                 }
-                sceneManager.setWorldOrigin(
-                    SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
-                )
+                if abs(msptDisplay - tick.mspt) >= 0.2 {
+                    msptDisplay = tick.mspt
+                }
+                if let dn = tick.dimName, !dn.isEmpty, dimensionName != dn {
+                    dimensionName = dn
+                }
+
+                if let dim = tick.dim {
+                    sceneManager.handleDimensionUpdate(
+                        dim: dim,
+                        name: tick.dimName ?? "Dimension \(dim)",
+                        origin: SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
+                    )
+                } else {
+                    sceneManager.setWorldOrigin(
+                        SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
+                    )
+                }
+                onTelemetryTick?(tick)
             }
         case .alertBeacons:
             if let batch = try? JSONDecoder().decode(AlertBeaconBatch.self, from: payload) {
                 sceneManager.updateAlertBeacons(batch.alerts)
             }
         case .inspectResponse:
+            if let pollBatch = try? JSONDecoder().decode(WidgetPollBatch.self, from: payload),
+               pollBatch.widgetPoll == true {
+                onWidgetPollResult?(pollBatch.blocks)
+                break
+            }
             guard let result = try? JSONDecoder().decode(InspectResult.self, from: payload) else { break }
             if result.validateId != nil {
                 onValidateResult?(result)

@@ -8,6 +8,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
     case controls = "controls"
     case inspector = "inspector"
     case alerts = "alerts"
+    case dashboards = "dashboards"
 
     var id: String { rawValue }
 
@@ -16,6 +17,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .controls: return "GTNH Controls"
         case .inspector: return "WAILA Inspector"
         case .alerts: return "Machine Alerts"
+        case .dashboards: return "Custom GUIs"
         }
     }
 
@@ -24,6 +26,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .controls: return "Controls"
         case .inspector: return "WAILA"
         case .alerts: return "Alerts"
+        case .dashboards: return "GUIs"
         }
     }
 
@@ -32,6 +35,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .controls: return "slider.horizontal.3"
         case .inspector: return "cube.transparent"
         case .alerts: return "exclamationmark.triangle.fill"
+        case .dashboards: return "rectangle.3.group.fill"
         }
     }
 
@@ -42,6 +46,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .controls: return CGSize(width: 404, height: 676)
         case .inspector: return CGSize(width: 492, height: 334)
         case .alerts: return CGSize(width: 392, height: 344)
+        case .dashboards: return CGSize(width: 468, height: 520)
         }
     }
 
@@ -51,6 +56,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .controls: return 480
         case .inspector: return 380
         case .alerts: return 310
+        case .dashboards: return 400
         }
     }
 
@@ -60,6 +66,7 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         case .controls: return SIMD3<Float>(-0.58, 0.02, 0.0)
         case .inspector: return SIMD3<Float>(0.54, 0.10, 0.0)
         case .alerts: return SIMD3<Float>(0.54, -0.24, 0.0)
+        case .dashboards: return SIMD3<Float>(0.0, 0.14, 0.0)
         }
     }
 }
@@ -207,6 +214,25 @@ struct PersistedLockedElement: Equatable, Codable {
     }
 }
 
+/// Persisted snapshot of a popped-out Custom GUI window so it survives restarts & updates.
+struct PersistedPoppedDashboard: Equatable, Codable {
+    let id: String
+    let dashboardId: String
+    var title: String
+    var customTitle: String?
+    var posX: Float
+    var posY: Float
+    var posZ: Float
+    var userScale: Double
+    var pinMode: SpatialPinMode
+    var dockedTo: DockLink?
+    var isMinimized: Bool
+
+    var position: SIMD3<Float> {
+        SIMD3<Float>(posX, posY, posZ)
+    }
+}
+
 /// How a spatial window is anchored in 3D space.
 enum SpatialPinMode: Equatable, Codable {
     /// Free-floating in the 3D workspace (can be grabbed, resized, tabbed, and snapped/docked edge-to-edge).
@@ -296,6 +322,8 @@ struct SpatialWindow: Identifiable, Equatable {
     var activeTabId: String? = nil
     /// Non-nil for duplicated & locked WAILA instances (independent of the primary live WAILA Inspector).
     var pinnedInspectSnapshot: InspectResult? = nil
+    /// Non-nil for popped-out Custom GUI windows bound directly to a specific `CustomDashboardSpec.id`.
+    var poppedDashboardId: String? = nil
     /// Non-nil when a persisted locked element failed live validation (e.g. target block was broken/changed).
     var validationError: String? = nil
     var zOrder: Int
@@ -313,6 +341,14 @@ struct SpatialWindow: Identifiable, Equatable {
 
     var isPinnedCopy: Bool {
         pinnedInspectSnapshot != nil
+    }
+
+    var isPoppedDashboard: Bool {
+        poppedDashboardId != nil
+    }
+
+    var isDynamicInstance: Bool {
+        isLockedCopy || isPoppedDashboard
     }
 
     var totalBaseHeightPt: CGFloat {

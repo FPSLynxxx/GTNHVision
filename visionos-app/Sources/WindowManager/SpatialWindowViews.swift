@@ -8,6 +8,7 @@ struct SpatialManagedWindowView: View {
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var profiler: PerfProfiler
     @EnvironmentObject private var windowManager: SpatialWindowManager
+    @EnvironmentObject private var dashboardStore: CustomDashboardStore
 
     private var members: [SpatialWindow] {
         windowManager.tabMembers(for: window.id)
@@ -33,6 +34,15 @@ struct SpatialManagedWindowView: View {
     private var worldPinBlockTarget: (x: Int, y: Int, z: Int)? {
         if let snap = activeTab.pinnedInspectSnapshot {
             return (snap.x, snap.y, snap.z)
+        }
+        // If this is a popped-out Custom GUI, auto-target its first manually assigned world block for 3D pinning!
+        if let dashId = activeTab.poppedDashboardId,
+           let dash = dashboardStore.dashboards.first(where: { $0.id == dashId }) {
+            for widget in dash.widgets {
+                if case .worldBlock(let x, let y, let z, _, _) = widget.source {
+                    return (x, y, z)
+                }
+            }
         }
         if let r = sceneManager.inspectedBlock {
             return (r.x, r.y, r.z)
@@ -78,6 +88,25 @@ struct SpatialManagedWindowView: View {
             )
         case .alerts:
             AlertsCompactHudStrip()
+        case .dashboards:
+            let resolvedDash: CustomDashboardSpec? = {
+                if let pid = target.poppedDashboardId {
+                    return dashboardStore.dashboards.first { $0.id == pid }
+                }
+                return dashboardStore.activeDashboard
+            }()
+            HStack(spacing: 10) {
+                Image(systemName: resolvedDash?.icon ?? "rectangle.3.group.fill")
+                    .foregroundStyle(Color.cyan)
+                Text(target.customTitle?.isEmpty == false ? target.customTitle! : (resolvedDash?.title ?? target.title))
+                    .font(.subheadline.bold())
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Text("\(resolvedDash?.widgets.count ?? 0) widgets")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+            }
         }
     }
 
@@ -122,6 +151,11 @@ struct SpatialManagedWindowView: View {
             }
         case .alerts:
             AlertsWindowView()
+        case .dashboards:
+            CustomDashboardCanvasView(
+                store: dashboardStore,
+                lockedDashboardId: target.poppedDashboardId
+            )
         }
     }
 }

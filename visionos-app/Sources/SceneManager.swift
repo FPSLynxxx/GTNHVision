@@ -50,6 +50,10 @@ final class SceneManager: ObservableObject {
     @Published var isMixedTabletopMode: Bool = true
     /// `true` = real room Passthrough (`.mixed`); `false` = full Minecraft Sky Dome (`.progressive`).
     @Published var usePassthrough: Bool = true
+    /// Active Minecraft dimension ID (`0` Overworld, `-1` Nether, `1` End, modded space dims).
+    @Published var currentDimension: Int32 = 0
+    @Published var dimensionName: String = "Overworld"
+    private var hasSeenDimension: Bool = false
     /// Continuous unbounded world scale (`0.005` miniature tabletop <-> `1.0` full 1:1 walk-inside).
     var mixedSpaceScale: Float = 0.022
     var mixedSpaceTargetScale: Float = 0.022
@@ -477,6 +481,26 @@ final class SceneManager: ObservableObject {
 
     func resetWorldOriginLock() {
         hasLockedWorldOrigin = false
+        hasSeenDimension = false
+    }
+
+    /// Cleanly handles multi-dimension switching (Overworld <-> Nether / End / Moon / Personal Dim):
+    /// evicts all old-dimension meshes, resets selection/alerts, and re-locks `worldOrigin` to the new dimension!
+    func handleDimensionUpdate(dim: Int32, name: String, origin: SIMD3<Float>) {
+        if hasSeenDimension && currentDimension != dim {
+            clearWorld()
+            updateAlertBeacons([])
+            setInspectedBlock(nil)
+            hasLockedWorldOrigin = false
+            currentDimension = dim
+            dimensionName = name
+            setWorldOrigin(origin, force: true)
+            return
+        }
+        hasSeenDimension = true
+        if currentDimension != dim { currentDimension = dim }
+        if dimensionName != name { dimensionName = name }
+        setWorldOrigin(origin)
     }
 
     func setWorldOrigin(_ origin: SIMD3<Float>, force: Bool = false) {

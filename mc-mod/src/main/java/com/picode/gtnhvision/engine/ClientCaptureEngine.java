@@ -16,6 +16,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -125,6 +128,30 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private int totalTriangles = 0;
     private boolean hadClients = false;
 
+    // Rolling real-time server TPS/MSPT tracker (5-second window on multiplayer; exact tickTimeArray in integrated server)
+    private static final int TPS_WINDOW = 20;
+    private final long[] tpsWorldTicks = new long[TPS_WINDOW];
+    private final long[] tpsWallNanos = new long[TPS_WINDOW];
+    private int tpsSampleCount = 0;
+    private int tpsSampleCursor = 0;
+    private long lastObservedWorldTime = Long.MIN_VALUE;
+    private float measuredTps = 20.0f;
+    private float measuredMspt = 12.0f;
+
+    // Cached reflection handles used ONLY for explicitly user-assigned Custom GUI block polls (`pollBlocks`)
+    private static final Map<Class<?>, Method> GT_STORED_EU_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_CAP_EU_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_AVG_IN_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_AVG_OUT_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_PROG_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_MAX_PROG_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_ACTIVE_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> LSC_GET_STORED_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> LSC_GET_CAP_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Field> LSC_IN_LAST_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Field> LSC_OUT_LAST_CACHE = new HashMap<>();
+    private final ConcurrentLinkedQueue<int[][]> pendingWidgetPollRequests = new ConcurrentLinkedQueue<>();
+
     private final Deque<long[]> captureQueue = new ArrayDeque<>();
     private final Set<Long> queuedKeys = new HashSet<>();
     private final Set<Long> loadedSubchunks = new HashSet<>();
@@ -191,9 +218,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         tickCounter++;
 
         int dim = mc.theWorld.provider.dimensionId;
+        boolean dimChanged = false;
         if (dim != lastDim || mc.theWorld != hookedWorld) {
             detachWorldAccess();
             waila.cancel();
+            dimChanged = (lastDim != Integer.MIN_VALUE && dim != lastDim);
             lastDim = dim;
             wsServer.clearCache();
             captureQueue.clear();
@@ -208,8 +237,16 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             recentBlockStates.clear();
             subchunkBurstTracker.clear();
             lastLayerFrameHash.clear();
+            tpsSampleCount = 0;
+            tpsSampleCursor = 0;
+            lastObservedWorldTime = Long.MIN_VALUE;
             totalTriangles = 0;
             attachWorldAccess(mc.theWorld);
+        }
+
+        // Sample live server tick rate every 5 ticks (~250ms) so TPS/MSPT tracks real server load smoothly
+        if (tickCounter % 5 == 0) {
+            updateLiveServerTps(mc.theWorld);
         }
 
         if (!wsServer.hasClients()) {
@@ -225,7 +262,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int pz = (int) mc.thePlayer.posZ;
 
         // 1. Live Player Beacon at 10 Hz (every 2 ticks) — encoded locally inside engine package for 100% hot-reload safety
-        if (justConnected || tickCounter % 2 == 0) {
+        if (justConnected || dimChanged || tickCounter % 2 == 0) {
             wsServer.broadcast(encodePlayerBeaconLocal(
                     dim,
                     (float) mc.thePlayer.posX,
@@ -234,8 +271,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     mc.thePlayer.rotationYaw));
         }
 
-        // 2. Discover newly entered chunks & evict far chunks immediately on connect, then every 20 ticks (1s)
-        if (justConnected || tickCounter % 20 == 0) {
+        // 2. Discover newly entered chunks & evict far chunks immediately on connect/dim-change, then every 20 ticks (1s)
+        if (justConnected || dimChanged || tickCounter % 20 == 0) {
             // ONLY broadcast a fresh 0x01 HELLO_ATLAS on `justConnected` (when a new client arrives after tiles grew);
             // NEVER re-broadcast 0x01 mid-session because 0x0C already patches connected clients without stalling GPU!
             if (justConnected && atlasExported && atlasPacker.isAtlasDirtyForNewClients()) {
@@ -249,9 +286,14 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             scanFluidChanges(mc.theWorld, px >> 4, pz >> 4);
             scanDisplayTileChanges(mc.theWorld, px >> 4, pz >> 4);
 
+            String dimName = resolveDimensionName(mc.theWorld, dim);
             String json = String.format(
                     Locale.US,
-                    "{\"world\":\"GTNH 2.9.0 (Live Client)\",\"mode\":\"client-v3-active-atlas\",\"tps\":20.0,\"mspt\":11.1,\"nearSubchunks\":%d,\"dhTiles\":0,\"totalTriangles\":%d,\"originX\":%d,\"originY\":%d,\"originZ\":%d}",
+                    "{\"world\":\"GTNH 2.9.0 (Live Client)\",\"mode\":\"client-v3-active-atlas\",\"dim\":%d,\"dimName\":\"%s\",\"tps\":%.1f,\"mspt\":%.1f,\"nearSubchunks\":%d,\"dhTiles\":0,\"totalTriangles\":%d,\"originX\":%d,\"originY\":%d,\"originZ\":%d}",
+                    dim,
+                    escapeJson(dimName),
+                    measuredTps,
+                    measuredMspt,
                     loadedSubchunks.size(),
                     totalTriangles,
                     px,
@@ -313,6 +355,12 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         String[] vReq;
         while ((vReq = pendingValidateRequests.poll()) != null) {
             handleValidateRequest(mc.theWorld, vReq);
+        }
+
+        // 4c. Process explicit user-assigned Custom GUI block metric polls (pure read-only TE reads, zero WAILA disturb)
+        int[][] pollBatch;
+        while ((pollBatch = pendingWidgetPollRequests.poll()) != null) {
+            handleWidgetPollBatch(mc.theWorld, pollBatch);
         }
     }
 
@@ -2541,6 +2589,281 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         return (int) (k & 0xFL);
     }
 
+    // ==================== Live Server TPS / MSPT, LSC Power & Dimension Telemetry ====================
+
+    /**
+     * Measures real server TPS & MSPT:
+     *  - Integrated/local server: reads exact `MinecraftServer.getServer().tickTimeArray` average.
+     *  - Dedicated multiplayer server: computes rolling TPS over a 5-second sliding window from
+     *    `World.getTotalWorldTime()` vs. monotonic wall-clock `System.nanoTime()` (zero extra packets!).
+     */
+    private void updateLiveServerTps(World world) {
+        if (world == null) return;
+        try {
+            net.minecraft.server.MinecraftServer srv = net.minecraft.server.MinecraftServer.getServer();
+            if (srv != null && srv.tickTimeArray != null && srv.tickTimeArray.length > 0) {
+                long sumNs = 0L;
+                int count = 0;
+                for (long t : srv.tickTimeArray) {
+                    if (t > 0L) {
+                        sumNs += t;
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    float ms = (float) ((sumNs / (double) count) * 1.0e-6);
+                    measuredMspt = Math.max(0.1f, ms);
+                    measuredTps = Math.min(20.0f, Math.max(0.1f, 1000.0f / Math.max(50.0f, ms)));
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        long wt = world.getTotalWorldTime();
+        long now = System.nanoTime();
+        if (wt == lastObservedWorldTime) return;
+        lastObservedWorldTime = wt;
+
+        tpsWorldTicks[tpsSampleCursor] = wt;
+        tpsWallNanos[tpsSampleCursor] = now;
+        tpsSampleCursor = (tpsSampleCursor + 1) % TPS_WINDOW;
+        if (tpsSampleCount < TPS_WINDOW) tpsSampleCount++;
+
+        if (tpsSampleCount >= 4) {
+            int oldestIdx = (tpsSampleCount < TPS_WINDOW) ? 0 : tpsSampleCursor;
+            int newestIdx = (tpsSampleCursor - 1 + TPS_WINDOW) % TPS_WINDOW;
+            long dtTicks = tpsWorldTicks[newestIdx] - tpsWorldTicks[oldestIdx];
+            long dtNanos = tpsWallNanos[newestIdx] - tpsWallNanos[oldestIdx];
+            if (dtTicks > 0 && dtNanos > 250_000_000L) {
+                double secs = dtNanos * 1.0e-9;
+                float rawTps = (float) Math.min(20.0, Math.max(0.5, dtTicks / secs));
+                // Smooth exponential filter so minor network jitter never causes flicker
+                measuredTps = measuredTps * 0.65f + rawTps * 0.35f;
+                measuredMspt = (measuredTps >= 19.9f) ? 50.0f * (20.0f / measuredTps) : (1000.0f / Math.max(0.5f, measuredTps));
+            }
+        }
+    }
+
+    private static String resolveDimensionName(World world, int dim) {
+        try {
+            if (world != null && world.provider != null) {
+                String n = world.provider.getDimensionName();
+                if (n != null && !n.trim().isEmpty()) return n.trim();
+            }
+        } catch (Throwable ignored) {}
+        if (dim == 0) return "Overworld";
+        if (dim == -1) return "Nether";
+        if (dim == 1) return "The End";
+        return "Dimension " + dim;
+    }
+
+    /**
+     * Reads live structured metrics ONLY for the exact `(x, y, z)` blocks explicitly assigned by the user
+     * inside their Custom Spatial GUIs (EU storage/rate on manually assigned LSC/buffers/machines,
+     * Fluid tank fill/capacity on Super Tanks/Iron Tanks, machine progress/status, or Drawer/JABBA counts).
+     * Never scans or guesses unassigned blocks automatically!
+     */
+    private void handleWidgetPollBatch(World world, int[][] coords) {
+        if (world == null || coords == null || coords.length == 0 || wsServer == null) return;
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("{\"widgetPoll\":true,\"blocks\":[");
+        int emitted = 0;
+        int limit = Math.min(coords.length, 32);
+        for (int i = 0; i < limit; i++) {
+            int[] c = coords[i];
+            if (c == null || c.length < 3) continue;
+            int bx = c[0], by = c[1], bz = c[2];
+            if (emitted > 0) sb.append(',');
+            sb.append(readAssignedBlockMetricsJson(world, bx, by, bz));
+            emitted++;
+        }
+        sb.append("]}");
+        byte[] payload = sb.toString().getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buf = ByteBuffer.allocate(5 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        buf.put((byte) 0x09);
+        buf.putInt(payload.length);
+        buf.put(payload);
+        wsServer.broadcast(buf.array());
+    }
+
+    private String readAssignedBlockMetricsJson(World world, int x, int y, int z) {
+        String name = "Unknown";
+        String status = "Idle";
+        float progress = 0f;
+        String progressText = "";
+        String euStored = "";
+        String euCapacity = "";
+        double euPercent = -1.0;
+        String euRate = "";
+        double euRateNum = 0.0;
+        String fluidName = "";
+        long fluidStored = 0L;
+        long fluidCap = 0L;
+        double fluidPercent = -1.0;
+        long itemCount = -1L;
+        long itemCap = -1L;
+        String itemName = "";
+
+        try {
+            if (!world.blockExists(x, y, z)) {
+                return String.format(Locale.US, "{\"x\":%d,\"y\":%d,\"z\":%d,\"name\":\"Unloaded\",\"status\":\"Unloaded\"}", x, y, z);
+            }
+            Block blk = world.getBlock(x, y, z);
+            if (blk != null && blk.getMaterial() != Material.air) {
+                name = blk.getLocalizedName();
+            }
+            TileEntity te = world.getTileEntity(x, y, z);
+            if (te != null) {
+                String teCls = te.getClass().getName();
+                // 1. GregTech BaseMetaTileEntity (including explicitly assigned LSCs, Battery Buffers, Machines & Super Tanks)
+                if (teCls.contains("BaseMetaTileEntity")) {
+                    Method mteM = findNoArgMethodCached(MTE_GETTER_CACHE, te.getClass(), "getMetaTileEntity");
+                    Object mte = mteM != null ? mteM.invoke(te) : null;
+                    if (mte != null) {
+                        name = resolveMachineName(mte);
+                        if (mte.getClass().getName().contains("LapotronicSuperCapacitor")) {
+                            Method gsM = findNoArgMethodCached(LSC_GET_STORED_CACHE, mte.getClass(), "getStored");
+                            Method gcM = findNoArgMethodCached(LSC_GET_CAP_CACHE, mte.getClass(), "getEnergyCapacity");
+                            Object sObj = gsM != null ? gsM.invoke(mte) : null;
+                            Object cObj = gcM != null ? gcM.invoke(mte) : null;
+                            if (sObj instanceof BigInteger && cObj instanceof BigInteger && ((BigInteger) cObj).signum() > 0) {
+                                BigInteger st = (BigInteger) sObj, cap = (BigInteger) cObj;
+                                euStored = formatBigEu(st);
+                                euCapacity = formatBigEu(cap);
+                                euPercent = Math.max(0.0, Math.min(100.0,
+                                        new BigDecimal(st).multiply(BigDecimal.valueOf(100.0))
+                                                .divide(new BigDecimal(cap), 2, RoundingMode.HALF_UP).doubleValue()));
+                                Field inF = LSC_IN_LAST_CACHE.computeIfAbsent(mte.getClass(), cls -> findFieldOnClass(cls, "inputLastTick"));
+                                Field outF = LSC_OUT_LAST_CACHE.computeIfAbsent(mte.getClass(), cls -> findFieldOnClass(cls, "outputLastTick"));
+                                long net = (inF != null ? inF.getLong(mte) : 0L) - (outF != null ? outF.getLong(mte) : 0L);
+                                euRateNum = (double) net;
+                                euRate = formatSignedEuRate(net);
+                            }
+                        }
+                    }
+                    if (euPercent < 0.0) {
+                        Method capM = findNoArgMethodCached(GT_CAP_EU_CACHE, te.getClass(), "getEUCapacity");
+                        Method stM = findNoArgMethodCached(GT_STORED_EU_CACHE, te.getClass(), "getStoredEU");
+                        if (capM != null && stM != null) {
+                            long cap = ((Number) capM.invoke(te)).longValue();
+                            if (cap > 0L) {
+                                long st = Math.max(0L, ((Number) stM.invoke(te)).longValue());
+                                euStored = formatBigEu(BigInteger.valueOf(st));
+                                euCapacity = formatBigEu(BigInteger.valueOf(cap));
+                                euPercent = Math.max(0.0, Math.min(100.0, (st * 100.0) / (double) cap));
+                                Method inM = findNoArgMethodCached(GT_AVG_IN_CACHE, te.getClass(), "getAverageElectricInput");
+                                Method outM = findNoArgMethodCached(GT_AVG_OUT_CACHE, te.getClass(), "getAverageElectricOutput");
+                                if (inM != null && outM != null) {
+                                    long net = ((Number) inM.invoke(te)).longValue() - ((Number) outM.invoke(te)).longValue();
+                                    euRateNum = (double) net;
+                                    euRate = formatSignedEuRate(net);
+                                }
+                            }
+                        }
+                    }
+                    Method actM = findNoArgMethodCached(GT_ACTIVE_CACHE, te.getClass(), "isActive");
+                    boolean active = actM != null && Boolean.TRUE.equals(actM.invoke(te));
+                    Method errM = findNoArgMethodCached(ERROR_ID_GETTER_CACHE, te.getClass(), "getErrorDisplayID");
+                    int errId = (errM != null && errM.invoke(te) instanceof Number) ? ((Number) errM.invoke(te)).intValue() : 0;
+                    if (errId != 0) status = (errId & 64) != 0 ? "Incomplete" : ((errId & 128) != 0 ? "Muffler Blocked" : "Maintenance");
+                    else status = active ? "Running" : "Idle";
+
+                    Method prM = findNoArgMethodCached(GT_PROG_CACHE, te.getClass(), "getProgress");
+                    Method mpM = findNoArgMethodCached(GT_MAX_PROG_CACHE, te.getClass(), "getMaxProgress");
+                    if (prM != null && mpM != null) {
+                        int pr = ((Number) prM.invoke(te)).intValue();
+                        int mp = ((Number) mpM.invoke(te)).intValue();
+                        if (mp > 0) {
+                            progress = Math.max(0f, Math.min(1f, (float) pr / (float) mp));
+                            progressText = String.format(Locale.US, "%.1fs / %.1fs", pr / 20.0f, mp / 20.0f);
+                        }
+                    }
+                }
+
+                // 2. Fluid Tanks (Super Tanks, Railcraft Iron Tanks, GT Fluid Tanks, OpenBlocks/EnderIO/BuildCraft)
+                if (te instanceof IFluidHandler) {
+                    FluidTankInfo[] tanks = ((IFluidHandler) te).getTankInfo(ForgeDirection.UNKNOWN);
+                    if (tanks != null) {
+                        for (FluidTankInfo t : tanks) {
+                            if (t != null && t.capacity > 0) {
+                                fluidCap = t.capacity;
+                                if (t.fluid != null && t.fluid.amount > 0) {
+                                    fluidStored = t.fluid.amount;
+                                    fluidName = t.fluid.getLocalizedName();
+                                    fluidPercent = Math.max(0.0, Math.min(100.0, (fluidStored * 100.0) / (double) fluidCap));
+                                    break;
+                                } else if (fluidPercent < 0.0) {
+                                    fluidPercent = 0.0;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. JABBA Barrels & Storage Drawers item counts
+                if (teCls.equals("mcp.mobius.betterbarrels.common.blocks.TileEntityBarrel")) {
+                    Method sm = findNoArgMethodCached(JABBA_GET_STORED_CACHE, te.getClass(), "getStoredItemType");
+                    ItemStack st = sm != null ? (ItemStack) sm.invoke(te) : null;
+                    itemCap = invokeInt(te, "getMaxStoredCount", 0);
+                    if (st != null) {
+                        itemName = st.getDisplayName();
+                        itemCount = st.stackSize;
+                        status = itemCap > 0 ? String.format(Locale.US, "%d / %d", itemCount, itemCap) : String.valueOf(itemCount);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        StringBuilder jb = new StringBuilder(192);
+        jb.append("{\"x\":").append(x).append(",\"y\":").append(y).append(",\"z\":").append(z)
+          .append(",\"name\":\"").append(escapeJson(name)).append("\"")
+          .append(",\"status\":\"").append(escapeJson(status)).append("\"")
+          .append(",\"progress\":").append(String.format(Locale.US, "%.4f", progress))
+          .append(",\"progressText\":\"").append(escapeJson(progressText)).append("\"");
+        if (euPercent >= 0.0) {
+            jb.append(",\"euStored\":\"").append(escapeJson(euStored)).append("\"")
+              .append(",\"euCapacity\":\"").append(escapeJson(euCapacity)).append("\"")
+              .append(",\"euPercent\":").append(String.format(Locale.US, "%.1f", euPercent))
+              .append(",\"euRate\":\"").append(escapeJson(euRate)).append("\"")
+              .append(",\"euRateNum\":").append(String.format(Locale.US, "%.1f", euRateNum));
+        }
+        if (fluidPercent >= 0.0) {
+            jb.append(",\"fluidName\":\"").append(escapeJson(fluidName)).append("\"")
+              .append(",\"fluidStored\":").append(fluidStored)
+              .append(",\"fluidCapacity\":").append(fluidCap)
+              .append(",\"fluidPercent\":").append(String.format(Locale.US, "%.1f", fluidPercent));
+        }
+        if (itemCount >= 0L) {
+            jb.append(",\"itemName\":\"").append(escapeJson(itemName)).append("\"")
+              .append(",\"itemCount\":").append(itemCount)
+              .append(",\"itemCapacity\":").append(itemCap);
+        }
+        jb.append('}');
+        return jb.toString();
+    }
+
+    private static String formatBigEu(BigInteger val) {
+        if (val == null) return "0 EU";
+        double d = val.doubleValue();
+        double abs = Math.abs(d);
+        if (abs >= 1e18) return String.format(Locale.US, "%.2fE EU", d / 1e18);
+        if (abs >= 1e15) return String.format(Locale.US, "%.2fP EU", d / 1e15);
+        if (abs >= 1e12) return String.format(Locale.US, "%.2fT EU", d / 1e12);
+        if (abs >= 1e9) return String.format(Locale.US, "%.2fG EU", d / 1e9);
+        if (abs >= 1e6) return String.format(Locale.US, "%.2fM EU", d / 1e6);
+        if (abs >= 1e3) return String.format(Locale.US, "%.1fk EU", d / 1e3);
+        return String.format(Locale.US, "%.0f EU", d);
+    }
+
+    private static String formatSignedEuRate(long rate) {
+        String sign = rate > 0 ? "+" : (rate < 0 ? "-" : "");
+        double abs = Math.abs((double) rate);
+        if (abs >= 1e9) return String.format(Locale.US, "%s%.2fG EU/t", sign, abs / 1e9);
+        if (abs >= 1e6) return String.format(Locale.US, "%s%.2fM EU/t", sign, abs / 1e6);
+        if (abs >= 1e3) return String.format(Locale.US, "%s%.1fk EU/t", sign, abs / 1e3);
+        return String.format(Locale.US, "%s%d EU/t", sign, Math.abs(rate));
+    }
+
     // ==================== GregTech Maintenance & Fault Beacons (0x0B) ====================
 
     private static final Map<Class<?>, Method> MTE_GETTER_CACHE = new HashMap<>();
@@ -2806,7 +3129,18 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             if (len > 0 && len <= data.length - 5) {
                 try {
                     JsonObject json = new JsonParser().parse(new String(data, 5, len, StandardCharsets.UTF_8)).getAsJsonObject();
-                    if (json.has("validateId")) {
+                    if (json.has("pollBlocks") && json.get("pollBlocks").isJsonArray()) {
+                        com.google.gson.JsonArray arr = json.getAsJsonArray("pollBlocks");
+                        int n = Math.min(arr.size(), 32);
+                        int[][] coords = new int[n][3];
+                        for (int i = 0; i < n; i++) {
+                            com.google.gson.JsonArray pt = arr.get(i).getAsJsonArray();
+                            coords[i][0] = pt.get(0).getAsInt();
+                            coords[i][1] = pt.get(1).getAsInt();
+                            coords[i][2] = pt.get(2).getAsInt();
+                        }
+                        pendingWidgetPollRequests.offer(coords);
+                    } else if (json.has("validateId")) {
                         String vid = json.get("validateId").getAsString();
                         int bx = json.get("x").getAsInt();
                         int by = json.get("y").getAsInt();

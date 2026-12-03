@@ -4,6 +4,7 @@ import SwiftUI
 struct GTNHVisionApp: App {
     @StateObject private var bridge = BridgeClient()
     @StateObject private var windowManager = SpatialWindowManager()
+    @StateObject private var dashboardStore = CustomDashboardStore()
     @State private var immersionStyle: ImmersionStyle = .mixed
 
     var body: some Scene {
@@ -15,6 +16,7 @@ struct GTNHVisionApp: App {
                 .environmentObject(bridge.sceneManager)
                 .environmentObject(bridge.profiler)
                 .environmentObject(windowManager)
+                .environmentObject(dashboardStore)
         }
         .windowStyle(.plain)
         .defaultSize(width: 440, height: 280)
@@ -28,6 +30,7 @@ struct GTNHVisionApp: App {
                 .environmentObject(bridge.sceneManager)
                 .environmentObject(bridge.profiler)
                 .environmentObject(windowManager)
+                .environmentObject(dashboardStore)
         }
         .immersionStyle(selection: $immersionStyle, in: .mixed, .progressive(0.0...1.0, initialAmount: 1.0))
 
