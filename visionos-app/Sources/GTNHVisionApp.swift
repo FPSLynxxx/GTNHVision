@@ -4,32 +4,32 @@ import SwiftUI
 struct GTNHVisionApp: App {
     @StateObject private var bridge = BridgeClient()
     @StateObject private var windowManager = SpatialWindowManager()
-    @State private var immersionStyle: ImmersionStyle = .progressive(0.0...1.0, initialAmount: 1.0)
+    @State private var immersionStyle: ImmersionStyle = .mixed
 
     var body: some Scene {
-        // 1. 3D Tabletop Hologram Volume hosting our detached SpatialWindowManager
+        // 1. Lightweight Apple HIG Liquid Glass launcher window that immediately opens our
+        //    Unbounded Mixed-Reality Space (zero volume bounding-box culling & no under-feet grab bar!).
         WindowGroup(id: "TabletopVolume") {
-            DioramaView()
+            SpaceLauncherView()
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
                 .environmentObject(bridge.profiler)
                 .environmentObject(windowManager)
-                .volumeBaseplateVisibility(.visible)
         }
-        .windowStyle(.volumetric)
-        // Roomier Tabletop volume (2.00m x 1.35m x 1.85m) so you can pull the base close and pan freely without edge clipping
-        .defaultSize(width: 2.00, height: 1.35, depth: 1.85, in: .meters)
-        .volumeWorldAlignment(.gravityAligned)
+        .windowStyle(.plain)
+        .defaultSize(width: 440, height: 280)
 
-        // 2. 1:1 Scale ImmersiveSpace Fly-Through hosting the exact same SpatialWindowManager (360° unbounded!)
+        // 2. Unified Unbounded Mixed-Reality Tabletop + 1:1 Walk-Inside Space (360° zero-culling!)
+        //    Defaults to `.mixed` Passthrough so your real room & 2D apps stay open beside you;
+        //    switches live to `.progressive` when the user enables the Minecraft Sky Dome!
         ImmersiveSpace(id: "FullScaleSpace") {
-            ImmersiveWorldView()
+            ImmersiveWorldView(immersionStyle: $immersionStyle)
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
                 .environmentObject(bridge.profiler)
                 .environmentObject(windowManager)
         }
-        .immersionStyle(selection: $immersionStyle, in: .progressive(0.0...1.0, initialAmount: 1.0))
+        .immersionStyle(selection: $immersionStyle, in: .mixed, .progressive(0.0...1.0, initialAmount: 1.0))
 
         // 3. Legacy 2D scene-restoration shims: prevents visionOS AppSceneDelegate.findSceneListItem crash
         //    when upgrading in-place over an older build that had persisted ControlPanel / InspectorWindow scenes.
@@ -46,6 +46,87 @@ struct GTNHVisionApp: App {
         }
         .windowStyle(.plain)
         .defaultSize(width: 10, height: 10)
+    }
+}
+
+/// Clean Apple HIG entry card: auto-opens the Unbounded Mixed-Reality Space on first launch,
+/// and provides a 1-tap re-entry card if the user exits the space via Digital Crown or Controls.
+private struct SpaceLauncherView: View {
+    @EnvironmentObject private var bridge: BridgeClient
+    @EnvironmentObject private var sceneManager: SceneManager
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissWindow) private var dismissWindow
+    @State private var hasAutoLaunched = false
+    @State private var isOpening = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "cube.transparent.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color.cyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GTNH Vision")
+                        .font(.title3.bold())
+                        .foregroundStyle(Color.white)
+                    Text("Unbounded Mixed-Reality Tabletop & 1:1 Space")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+                Spacer()
+            }
+
+            TextField("Bridge Host:Port", text: $bridge.hostAddress)
+                .textFieldStyle(.roundedBorder)
+
+            Button {
+                enterMixedSpace()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "visionpro")
+                    Text(isOpening ? "Opening Mixed Reality…" : "Enter GTNH Space")
+                        .font(.headline)
+                }
+                .foregroundStyle(Color.white)
+                .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .tint(Color.cyan)
+            .disabled(isOpening)
+            .hoverEffect(.highlight)
+        }
+        .padding(24)
+        .frame(width: 420, height: 240)
+        .background(Color.black.opacity(0.26))
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .onAppear {
+            sceneManager.isTabletopOpen = true
+            if !hasAutoLaunched && !sceneManager.isImmersiveOpen {
+                hasAutoLaunched = true
+                Task {
+                    try? await Task.sleep(for: .milliseconds(180))
+                    enterMixedSpace()
+                }
+            }
+        }
+        .onDisappear {
+            sceneManager.isTabletopOpen = false
+        }
+    }
+
+    private func enterMixedSpace() {
+        guard !isOpening, !sceneManager.isImmersiveOpen else { return }
+        isOpening = true
+        Task {
+            let res = await openImmersiveSpace(id: "FullScaleSpace")
+            isOpening = false
+            if case .opened = res {
+                sceneManager.isImmersiveOpen = true
+                dismissWindow(id: "TabletopVolume")
+            }
+        }
     }
 }
 

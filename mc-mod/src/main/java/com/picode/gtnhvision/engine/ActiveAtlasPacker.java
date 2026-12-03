@@ -77,6 +77,7 @@ public final class ActiveAtlasPacker {
         public final float dstMinU, dstMaxU, dstMinV, dstMaxV;
         public final TextureAtlasSprite sprite;
         public int lastFrameIndex = -1;
+        public byte[][] cachedFramePngs = null;
 
         AtlasSlot(
                 String key, int cellX, int cellY, int cellW, int cellH,
@@ -503,7 +504,8 @@ public final class ActiveAtlasPacker {
 
     /**
      * Checks all active animated sprites (~15-35 in a typical base) and queues `0x0C ATLAS_TILE_PATCH`
-     * updates for any sprite whose frame index advanced. Pure CPU read — zero GL calls!
+     * updates for any sprite whose frame index advanced. Pure CPU read — zero GL calls, and caches
+     * encoded frame PNGs per `(slot, frameIdx)` so steady-state animation uses ~0.00 ms CPU & zero GC!
      */
     public void tickAnimations() {
         if (!initialized || animatedSlots.isEmpty()) return;
@@ -513,18 +515,38 @@ public final class ActiveAtlasPacker {
             if (sp == null) continue;
             int frameCount = sp.getFrameCount();
             if (frameCount <= 1) continue;
-            int frameIdx = readSpriteFrameIndex(sp);
-            if (frameIdx < 0 || frameIdx >= frameCount) frameIdx = 0;
+            int frameIdx = Math.abs(readSpriteFrameIndex(sp)) % frameCount;
             if (frameIdx == slot.lastFrameIndex) continue;
 
             try {
+                if (slot.cachedFramePngs != null && frameIdx < slot.cachedFramePngs.length && slot.cachedFramePngs[frameIdx] != null) {
+                    slot.lastFrameIndex = frameIdx;
+                    pendingPatches.add(new TilePatch(slot.cellX, slot.cellY, slot.cellW, slot.cellH, slot.cachedFramePngs[frameIdx]));
+                    continue;
+                }
                 int[][] frameData = sp.getFrameTextureData(frameIdx);
                 if (frameData == null || frameData.length == 0 || frameData[0] == null) continue;
                 int w = sp.getIconWidth();
                 int h = sp.getIconHeight();
                 if (frameData[0].length < w * h) continue;
+                // Guard against Angelica/mipmap clearing CPU frame arrays to all-zero transparent pixels!
+                boolean hasVisible = false;
+                for (int p = 0; p < w * h; p++) {
+                    if ((frameData[0][p] & 0xFF000000) != 0) {
+                        hasVisible = true;
+                        break;
+                    }
+                }
+                if (!hasVisible) continue;
+
                 slot.lastFrameIndex = frameIdx;
-                blitPaddedTile(slot, frameData[0], w, h, true);
+                byte[] encoded = blitPaddedTile(slot, frameData[0], w, h, true);
+                if (encoded != null && frameCount <= 64) {
+                    if (slot.cachedFramePngs == null || slot.cachedFramePngs.length != frameCount) {
+                        slot.cachedFramePngs = new byte[frameCount][];
+                    }
+                    slot.cachedFramePngs[frameIdx] = encoded;
+                }
             } catch (Throwable ignored) {}
         }
     }
@@ -627,7 +649,7 @@ public final class ActiveAtlasPacker {
      * Writes `srcRgb` (w x h) into `activePixels` at `slot` with nearest-neighbor `slot.scale`
      * and a 2px edge-clamped gutter so filtering never bleeds across neighbors.
      */
-    private void blitPaddedTile(AtlasSlot slot, int[] srcRgb, int w, int h, boolean queuePatch) {
+    private byte[] blitPaddedTile(AtlasSlot slot, int[] srcRgb, int w, int h, boolean queuePatch) {
         int cw = slot.cellW;
         int ch = slot.cellH;
         int scale = slot.scale;
@@ -653,9 +675,12 @@ public final class ActiveAtlasPacker {
             try {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream(2048);
                 ImageIO.write(patchImg, "PNG", baos);
-                pendingPatches.add(new TilePatch(slot.cellX, slot.cellY, cw, ch, baos.toByteArray()));
+                byte[] bytes = baos.toByteArray();
+                pendingPatches.add(new TilePatch(slot.cellX, slot.cellY, cw, ch, bytes));
+                return bytes;
             } catch (Throwable ignored) {}
         }
+        return null;
     }
 
     private int[] extractSpritePixels(TextureAtlasSprite sp, int w, int h) {

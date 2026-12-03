@@ -36,16 +36,18 @@ final class SpatialWindowManager: ObservableObject {
     private static let lockedPersistenceKey = "gtnhvision.lockedElements.v1"
     private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
 
-    /// Physical gap between docked window borders in workspace-local meters (~1.6 cm).
-    private let dockGapMeters: Float = 0.016
-    /// Calm magnetic edge-snap radius (~6.5 cm) so nearby windows don't snap unexpectedly.
-    private let snapThresholdMeters: Float = 0.065
-    /// Intentional center-drop Tab Merge radius (~8.2 cm).
-    private let tabMergeRadiusMeters: Float = 0.082
+    /// Horizontal gap between left/right docked windows (~2.4 cm: crisp breathing room, zero corner overlap).
+    private let dockGapX: Float = 0.024
+    /// Vertical gap between top/bottom docked windows (~4.4 cm: cleanly clears the slim bottom window bar!).
+    private let dockGapY: Float = 0.044
+    /// Calm magnetic edge-snap radius (~6.2 cm) so nearby windows don't snap unexpectedly.
+    private let snapThresholdMeters: Float = 0.062
+    /// Intentional center-drop Tab Merge radius (~7.8 cm).
+    private let tabMergeRadiusMeters: Float = 0.078
     /// Max Z difference allowed for magnetic edge snapping (~24 cm).
     private let snapMaxZDiffMeters: Float = 0.24
-    /// Pull distance required to break a docked child free from its parent (~6.5 cm).
-    private let undockBreakawayMeters: Float = 0.065
+    /// Pull distance required to break a docked child free from its parent (~6.0 cm).
+    private let undockBreakawayMeters: Float = 0.060
 
     private var nextZOrder: Int = 10
     private var duplicateCounter: Int = 0
@@ -459,6 +461,7 @@ final class SpatialWindowManager: ObservableObject {
             zOrder: bumpZ()
         )
         windows.append(card)
+        resolveNonDockedOverlaps(movingId: copyId)
         markLayoutDirty()
         persistLayouts()
     }
@@ -495,6 +498,7 @@ final class SpatialWindowManager: ObservableObject {
             zOrder: bumpZ()
         )
         windows.append(card)
+        resolveNonDockedOverlaps(movingId: copyId)
         markLayoutDirty()
         persistLayouts()
     }
@@ -784,6 +788,9 @@ final class SpatialWindowManager: ObservableObject {
                 }
                 recomputeDockedLayout()
             }
+        } else {
+            // Dropped free without docking: gently push clear if overlapping another window
+            resolveNonDockedOverlaps(movingId: id)
         }
         livePositions.removeAll()
         liveSnapPreview = nil
@@ -860,6 +867,7 @@ final class SpatialWindowManager: ObservableObject {
         liveScales.removeAll()
         resizingWindowId = nil
         recomputeDockedLayout()
+        resolveNonDockedOverlaps(movingId: id)
         markLayoutDirty()
         persistLayouts()
     }
@@ -931,76 +939,151 @@ final class SpatialWindowManager: ObservableObject {
             let tgtH = effectiveHeightMeters(for: target)
             let tgtHalfW = tgtW * 0.5
             let tgtHalfH = tgtH * 0.5
-            let sumHalfW = srcHalfW + tgtHalfW + dockGapMeters
-            let sumHalfH = srcHalfH + tgtHalfH + dockGapMeters
+            let sumHalfW = srcHalfW + tgtHalfW + dockGapX
+            let sumHalfH = srcHalfH + tgtHalfH + dockGapY
 
             let rightX = target.position.x + sumHalfW
             let rightDist = abs(proposedPos.x - rightX)
-            let yOverlap = abs(proposedPos.y - target.position.y) <= (srcHalfH + tgtHalfH + 0.05)
+            let yOverlap = abs(proposedPos.y - target.position.y) <= (srcHalfH + tgtHalfH + 0.04)
             if yOverlap && rightDist < bestDist {
-                bestDist = rightDist
                 let alignedY = alignCrossAxis(srcPos: proposedPos.y, srcHalf: srcHalfH, dstPos: target.position.y, dstHalf: tgtHalfH)
-                let seamX = target.position.x + tgtHalfW + dockGapMeters * 0.5
-                let seamH = min(srcH, tgtH) * 0.88
-                best = SnapCandidate(
-                    sourceId: sourceId, targetId: target.id, kind: .edge(.right),
-                    alignOffset: alignedY - target.position.y,
-                    snappedPosition: SIMD3<Float>(rightX, alignedY, target.position.z),
-                    highlightCenter: SIMD3<Float>(seamX, (alignedY + target.position.y) * 0.5, target.position.z),
-                    highlightSize: SIMD3<Float>(0.008, max(0.08, seamH), 0.008)
-                )
+                let candPos = SIMD3<Float>(rightX, alignedY, target.position.z)
+                if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
+                    bestDist = rightDist
+                    let seamX = target.position.x + tgtHalfW + dockGapX * 0.5
+                    let seamH = min(srcH, tgtH) * 0.86
+                    best = SnapCandidate(
+                        sourceId: sourceId, targetId: target.id, kind: .edge(.right),
+                        alignOffset: alignedY - target.position.y,
+                        snappedPosition: candPos,
+                        highlightCenter: SIMD3<Float>(seamX, (alignedY + target.position.y) * 0.5, target.position.z),
+                        highlightSize: SIMD3<Float>(0.007, max(0.08, seamH), 0.007)
+                    )
+                }
             }
 
             let leftX = target.position.x - sumHalfW
             let leftDist = abs(proposedPos.x - leftX)
             if yOverlap && leftDist < bestDist {
-                bestDist = leftDist
                 let alignedY = alignCrossAxis(srcPos: proposedPos.y, srcHalf: srcHalfH, dstPos: target.position.y, dstHalf: tgtHalfH)
-                let seamX = target.position.x - tgtHalfW - dockGapMeters * 0.5
-                let seamH = min(srcH, tgtH) * 0.88
-                best = SnapCandidate(
-                    sourceId: sourceId, targetId: target.id, kind: .edge(.left),
-                    alignOffset: alignedY - target.position.y,
-                    snappedPosition: SIMD3<Float>(leftX, alignedY, target.position.z),
-                    highlightCenter: SIMD3<Float>(seamX, (alignedY + target.position.y) * 0.5, target.position.z),
-                    highlightSize: SIMD3<Float>(0.008, max(0.08, seamH), 0.008)
-                )
+                let candPos = SIMD3<Float>(leftX, alignedY, target.position.z)
+                if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
+                    bestDist = leftDist
+                    let seamX = target.position.x - tgtHalfW - dockGapX * 0.5
+                    let seamH = min(srcH, tgtH) * 0.86
+                    best = SnapCandidate(
+                        sourceId: sourceId, targetId: target.id, kind: .edge(.left),
+                        alignOffset: alignedY - target.position.y,
+                        snappedPosition: candPos,
+                        highlightCenter: SIMD3<Float>(seamX, (alignedY + target.position.y) * 0.5, target.position.z),
+                        highlightSize: SIMD3<Float>(0.007, max(0.08, seamH), 0.007)
+                    )
+                }
             }
 
             let topY = target.position.y + sumHalfH
             let topDist = abs(proposedPos.y - topY)
-            let xOverlap = abs(proposedPos.x - target.position.x) <= (srcHalfW + tgtHalfW + 0.05)
+            let xOverlap = abs(proposedPos.x - target.position.x) <= (srcHalfW + tgtHalfW + 0.04)
             if xOverlap && topDist < bestDist {
-                bestDist = topDist
                 let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: srcHalfW, dstPos: target.position.x, dstHalf: tgtHalfW)
-                let seamY = target.position.y + tgtHalfH + dockGapMeters * 0.5
-                let seamW = min(srcW, tgtW) * 0.88
-                best = SnapCandidate(
-                    sourceId: sourceId, targetId: target.id, kind: .edge(.top),
-                    alignOffset: alignedX - target.position.x,
-                    snappedPosition: SIMD3<Float>(alignedX, topY, target.position.z),
-                    highlightCenter: SIMD3<Float>((alignedX + target.position.x) * 0.5, seamY, target.position.z),
-                    highlightSize: SIMD3<Float>(max(0.08, seamW), 0.008, 0.008)
-                )
+                let candPos = SIMD3<Float>(alignedX, topY, target.position.z)
+                if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
+                    bestDist = topDist
+                    let seamY = target.position.y + tgtHalfH + dockGapY * 0.5
+                    let seamW = min(srcW, tgtW) * 0.86
+                    best = SnapCandidate(
+                        sourceId: sourceId, targetId: target.id, kind: .edge(.top),
+                        alignOffset: alignedX - target.position.x,
+                        snappedPosition: candPos,
+                        highlightCenter: SIMD3<Float>((alignedX + target.position.x) * 0.5, seamY, target.position.z),
+                        highlightSize: SIMD3<Float>(max(0.08, seamW), 0.007, 0.007)
+                    )
+                }
             }
 
             let bottomY = target.position.y - sumHalfH
             let bottomDist = abs(proposedPos.y - bottomY)
             if xOverlap && bottomDist < bestDist {
-                bestDist = bottomDist
                 let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: srcHalfW, dstPos: target.position.x, dstHalf: tgtHalfW)
-                let seamY = target.position.y - tgtHalfH - dockGapMeters * 0.5
-                let seamW = min(srcW, tgtW) * 0.88
-                best = SnapCandidate(
-                    sourceId: sourceId, targetId: target.id, kind: .edge(.bottom),
-                    alignOffset: alignedX - target.position.x,
-                    snappedPosition: SIMD3<Float>(alignedX, bottomY, target.position.z),
-                    highlightCenter: SIMD3<Float>((alignedX + target.position.x) * 0.5, seamY, target.position.z),
-                    highlightSize: SIMD3<Float>(max(0.08, seamW), 0.008, 0.008)
-                )
+                let candPos = SIMD3<Float>(alignedX, bottomY, target.position.z)
+                if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
+                    bestDist = bottomDist
+                    let seamY = target.position.y - tgtHalfH - dockGapY * 0.5
+                    let seamW = min(srcW, tgtW) * 0.86
+                    best = SnapCandidate(
+                        sourceId: sourceId, targetId: target.id, kind: .edge(.bottom),
+                        alignOffset: alignedX - target.position.x,
+                        snappedPosition: candPos,
+                        highlightCenter: SIMD3<Float>((alignedX + target.position.x) * 0.5, seamY, target.position.z),
+                        highlightSize: SIMD3<Float>(max(0.08, seamW), 0.007, 0.007)
+                    )
+                }
             }
         }
         return best
+    }
+
+    /// Returns `true` if placing a window rectangle at `center` would overlap any other visible floating window.
+    private func wouldOverlapAnyWindow(
+        center: SIMD3<Float>,
+        halfW: Float,
+        halfH: Float,
+        excluding: Set<String>
+    ) -> Bool {
+        let padX: Float = dockGapX * 0.45
+        let padY: Float = dockGapY * 0.45
+        for other in windows where other.isVisibleInSpace && other.pinMode == .floating && !excluding.contains(other.id) {
+            if abs(center.z - other.position.z) > 0.22 { continue }
+            let oHalfW = effectiveHalfWidthMeters(for: other)
+            let oHalfH = effectiveHalfHeightMeters(for: other)
+            let overlapX = (halfW + oHalfW + padX) - abs(center.x - other.position.x)
+            let overlapY = (halfH + oHalfH + padY) - abs(center.y - other.position.y)
+            if overlapX > 0.005 && overlapY > 0.005 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Gently resolves overlaps for an undocked window (or newly spawned locked copy) by pushing along
+    /// the axis of minimum penetration so floating cards never stack unreadably on top of each other.
+    private func resolveNonDockedOverlaps(movingId: String) {
+        guard let idx = index(of: movingId),
+              windows[idx].isVisibleInSpace,
+              windows[idx].pinMode == .floating,
+              windows[idx].dockedTo == nil else { return }
+
+        let cluster = collectSubtree(rootId: movingId)
+        for _ in 0..<4 {
+            let win = windows[idx]
+            let hw = effectiveHalfWidthMeters(for: win)
+            let hh = effectiveHalfHeightMeters(for: win)
+            var totalPush = SIMD3<Float>.zero
+
+            for other in windows where other.isVisibleInSpace && other.pinMode == .floating && !cluster.contains(other.id) {
+                if abs(win.position.z - other.position.z) > 0.22 { continue }
+                let ohw = effectiveHalfWidthMeters(for: other)
+                let ohh = effectiveHalfHeightMeters(for: other)
+                let dx = win.position.x - other.position.x
+                let dy = win.position.y - other.position.y
+                let penX = (hw + ohw + dockGapX) - abs(dx)
+                let penY = (hh + ohh + dockGapY) - abs(dy)
+                if penX > 0.004 && penY > 0.004 {
+                    if penX <= penY {
+                        totalPush.x += (dx >= 0 ? penX : -penX)
+                    } else {
+                        totalPush.y += (dy >= 0 ? penY : -penY)
+                    }
+                }
+            }
+            if simd_length(totalPush) < 0.002 { break }
+            for cid in cluster {
+                if let cIdx = index(of: cid) {
+                    windows[cIdx].position += totalPush
+                }
+            }
+        }
+        recomputeDockedLayout()
     }
 
     private func alignCrossAxis(srcPos: Float, srcHalf: Float, dstPos: Float, dstHalf: Float) -> Float {
@@ -1024,8 +1107,8 @@ final class SpatialWindowManager: ObservableObject {
                     continue
                 }
                 let src = windows[i]
-                let sumW = effectiveHalfWidthMeters(for: src) + effectiveHalfWidthMeters(for: parent) + dockGapMeters
-                let sumH = effectiveHalfHeightMeters(for: src) + effectiveHalfHeightMeters(for: parent) + dockGapMeters
+                let sumW = effectiveHalfWidthMeters(for: src) + effectiveHalfWidthMeters(for: parent) + dockGapX
+                let sumH = effectiveHalfHeightMeters(for: src) + effectiveHalfHeightMeters(for: parent) + dockGapY
                 let expected: SIMD3<Float>
                 switch link.edge {
                 case .right:

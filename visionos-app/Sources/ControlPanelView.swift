@@ -19,7 +19,7 @@ struct ControlPanelView: View {
                 bridgeSection
                 Divider().overlay(Color.white.opacity(0.14))
                 spaceAndAlertsSection
-                if sceneManager.isImmersiveOpen {
+                if sceneManager.isImmersiveOpen && !sceneManager.isMixedTabletopMode {
                     flyNavigationSection
                 }
                 Divider().overlay(Color.white.opacity(0.14))
@@ -86,42 +86,68 @@ struct ControlPanelView: View {
     }
 
     private var spaceAndAlertsSection: some View {
-        HStack(spacing: 10) {
-            Button {
-                toggleSpace()
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: sceneManager.isImmersiveOpen ? "arrow.down.right.and.arrow.up.left" : "visionpro")
-                    Text(sceneManager.isImmersiveOpen ? "Exit 1:1" : "1:1 Space")
-                        .font(.subheadline.bold())
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-                .foregroundStyle(Color.white)
-                .frame(maxWidth: .infinity, minHeight: 46)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(sceneManager.isImmersiveOpen ? Color.orange : Color.indigo)
-            .hoverEffect(.highlight)
-
-            Button {
-                windowManager.toggle(.alerts)
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: sceneManager.alertBeacons.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                    if !sceneManager.alertBeacons.isEmpty {
-                        Text("\(sceneManager.alertBeacons.count)")
-                            .font(.subheadline.bold())
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    if let toggle = sceneManager.onToggleTabletopFullScale {
+                        toggle()
+                    } else {
+                        toggleSpace()
                     }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: sceneManager.isMixedTabletopMode ? "visionpro" : "arrow.down.right.and.arrow.up.left")
+                        Text(sceneManager.isMixedTabletopMode ? "1:1 Inside" : "Tabletop")
+                            .font(.subheadline.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .frame(maxWidth: .infinity, minHeight: 46)
                 }
-                .foregroundStyle(sceneManager.alertBeacons.isEmpty ? Color.green : Color.orange)
-                .padding(.horizontal, 12)
-                .frame(minWidth: 56, minHeight: 46)
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(sceneManager.isMixedTabletopMode ? Color.indigo : Color.orange)
+                .hoverEffect(.highlight)
+
+                Button {
+                    sceneManager.usePassthrough.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: sceneManager.usePassthrough ? "camera.viewfinder" : "sun.horizon.fill")
+                        Text(sceneManager.usePassthrough ? "Passthrough" : "Sky Dome")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(sceneManager.usePassthrough ? Color.teal : Color.blue)
+                .hoverEffect(.highlight)
+                .help("Toggle real-world Mixed Reality Passthrough vs. Minecraft Sky Dome")
+
+                Button {
+                    windowManager.toggle(.alerts)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: sceneManager.alertBeacons.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                        if !sceneManager.alertBeacons.isEmpty {
+                            Text("\(sceneManager.alertBeacons.count)")
+                                .font(.subheadline.bold())
+                        }
+                    }
+                    .foregroundStyle(sceneManager.alertBeacons.isEmpty ? Color.green : Color.orange)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 50, minHeight: 46)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .hoverEffect(.highlight)
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .hoverEffect(.highlight)
         }
     }
 
@@ -310,11 +336,15 @@ struct ControlPanelView: View {
                 }
             }
 
-            if !sceneManager.isImmersiveOpen {
+            if sceneManager.isMixedTabletopMode {
                 Button {
-                    sceneManager.resetDioramaView()
+                    if let reset = sceneManager.onResetMixedTabletop {
+                        reset()
+                    } else {
+                        sceneManager.resetDioramaView()
+                    }
                 } label: {
-                    Text("Reset Tabletop View")
+                    Text("Reset Tabletop Position")
                         .font(.subheadline.bold())
                         .foregroundStyle(Color.white)
                         .frame(maxWidth: .infinity, minHeight: 44)

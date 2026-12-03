@@ -35,12 +35,13 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         }
     }
 
-    /// Design-space point dimensions (at scale 1.0) honoring Apple visionOS HIG target sizes & spacing.
+    /// Design-space point dimensions (at scale 1.0) honoring Apple visionOS HIG target sizes & spacing
+    /// with generous breathing room so titles and action buttons NEVER clip or truncate.
     var baseSize: CGSize {
         switch self {
-        case .controls: return CGSize(width: 368, height: 640)
-        case .inspector: return CGSize(width: 468, height: 316)
-        case .alerts: return CGSize(width: 356, height: 320)
+        case .controls: return CGSize(width: 404, height: 676)
+        case .inspector: return CGSize(width: 492, height: 334)
+        case .alerts: return CGSize(width: 392, height: 344)
         }
     }
 

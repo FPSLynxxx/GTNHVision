@@ -84,13 +84,7 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                 .clipped()
         }
         .frame(width: window.baseSize.width, height: window.totalBaseHeightPt, alignment: .topLeading)
-        .background(Color.black.opacity(0.26))
-        .overlay(alignment: .bottomLeading) {
-            resizeCornerCue(isRight: false)
-        }
-        .overlay(alignment: .bottomTrailing) {
-            resizeCornerCue(isRight: true)
-        }
+        .background(Color.black.opacity(0.24))
         .overlay {
             if let edge = snapHighlightEdge {
                 snapEdgeBorder(edge: edge)
@@ -185,6 +179,8 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                     .font(.headline)
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
+                    .layoutPriority(1)
 
                 Button {
                     draftTitle = window.customTitle ?? window.title
@@ -192,9 +188,9 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                 } label: {
                     Image(systemName: "pencil")
                         .font(.caption.bold())
-                        .foregroundStyle(Color.white.opacity(0.85))
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.12), in: Circle())
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .frame(width: 34, height: 34)
+                        .background(Color.white.opacity(0.11), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .contentShape(Circle())
@@ -205,25 +201,27 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                     Text("Invalid")
                         .font(.caption2.bold())
                         .foregroundStyle(Color.white)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Color.red, in: Capsule())
+                        .fixedSize()
                 } else if window.isLockedCopy {
                     Text("Locked")
                         .font(.caption2.bold())
                         .foregroundStyle(Color.black)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Color.cyan, in: Capsule())
+                        .fixedSize()
                 }
 
                 if window.dockedTo != nil {
                     Button(action: onUndock) {
                         Image(systemName: "link")
-                            .font(.callout.bold())
+                            .font(.caption.bold())
                             .foregroundStyle(Color.cyan)
-                            .frame(width: 40, height: 40)
-                            .background(Color.cyan.opacity(0.20), in: Circle())
+                            .frame(width: 34, height: 34)
+                            .background(Color.cyan.opacity(0.18), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .contentShape(Circle())

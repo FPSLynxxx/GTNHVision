@@ -542,13 +542,22 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
                 int cx = pcx + dx;
                 int cz = pcz + dz;
-                if (!world.blockExists(cx << 4, 64, cz << 4)) continue;
+                // Wait until this chunk AND its 4 cardinal neighbors exist so newly streamed multiplayer chunks
+                // never capture with pitch-black unlit borders, missing face culling, or half-synced TileEntities!
+                if (!world.blockExists(cx << 4, 64, cz << 4)
+                        || !world.blockExists((cx + 1) << 4, 64, cz << 4)
+                        || !world.blockExists((cx - 1) << 4, 64, cz << 4)
+                        || !world.blockExists(cx << 4, 64, (cz + 1) << 4)
+                        || !world.blockExists(cx << 4, 64, (cz - 1) << 4)) {
+                    continue;
+                }
                 Chunk chunk = world.getChunkFromChunkCoords(cx, cz);
+                if (chunk == null || chunk.isEmpty()) continue;
                 ExtendedBlockStorage[] storage = chunk.getBlockStorageArray();
                 if (storage == null) continue;
-                // Capture an ergonomic 5-subchunk vertical band (80 blocks tall: pcy-1 .. pcy+3) around the player
-                // so deep invisible caves/bedrock at Y=0..31 don't bloat stereo VR triangle count by 400k+ tris!
-                int minCy = Math.max(0, pcy - 1);
+                // Capture at least 2 full subchunks (32 blocks) below the player so floors/farmland/foundations
+                // NEVER disappear under upper-floor farms or crops when walking/flying up a level!
+                int minCy = Math.max(0, pcy - 2);
                 int maxCy = Math.min(storage.length - 1, pcy + 3);
                 for (int cy = minCy; cy <= maxCy; cy++) {
                     if (storage[cy] != null && !storage[cy].isEmpty()) {
