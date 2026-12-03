@@ -521,7 +521,7 @@ final class SpatialWindowRig {
             let bar = Entity()
             bar.name = Self.titleGrabPrefix + win.id
             bar.components.set(InputTargetComponent())
-            bar.collision = Self.titleGrabCollision
+            bar.components.set(Self.titleGrabCollision)
             node.addChild(bar)
             titleGrabBars[win.id] = bar
         }
