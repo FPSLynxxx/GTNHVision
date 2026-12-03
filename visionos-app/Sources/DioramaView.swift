@@ -42,21 +42,21 @@ struct DioramaView: View {
             content.add(sceneManager.dioramaContainer)
             sceneManager.applyDioramaTransform()
 
-            // Mount detached SpatialWindowManager workspace & Dock Grab Handle at Tabletop's saved anchor
-            // (defaults to BEHIND and ABOVE the enlarged 2.80m sphere, independent of 1:1 Immersive!)
+            // Mount detached SpatialWindowManager workspace & Dock cleanly IN FRONT (+Z) of the viewer
+            // while the Tabletop 3D world renderer & its movement controls sit BEHIND (-Z)!
             windowRig.workspaceRoot.removeFromParent()
             windowRig.workspaceRoot.position = windowManager.workspaceAnchor(for: .tabletop)
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.80)
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.80, -0.46)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.46, 0.42)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, 0.56, -0.26),
+                dockPosition: SIMD3<Float>(0, -0.38, 0.14),
                 sceneManager: sceneManager,
                 isImmersive: false,
                 force: true
@@ -76,7 +76,7 @@ struct DioramaView: View {
             content.add(fill)
             rs.tabletopFillLight = fill
             rs.tabletopWeatherRoot.name = "TabletopWeatherFX"
-            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.56, 0.08)
+            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.56, -0.36)
             rs.tabletopWeatherRoot.removeFromParent()
             content.add(rs.tabletopWeatherRoot)
             updateTabletopSun(sun)
@@ -123,7 +123,7 @@ struct DioramaView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, 0.56, -0.26),
+                dockPosition: SIMD3<Float>(0, -0.38, 0.14),
                 sceneManager: sceneManager,
                 isImmersive: false
             )

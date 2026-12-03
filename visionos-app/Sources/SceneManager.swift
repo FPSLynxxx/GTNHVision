@@ -49,8 +49,10 @@ final class SceneManager: ObservableObject {
     /// Non-published counters & high-frequency transforms so 90 Hz streaming/gestures NEVER churn SwiftUI bodies!
     private(set) var activeEntitiesCount: Int = 0
     private(set) var activeTriangles: Int = 0
+    /// Default Tabletop world center pushed BEHIND (`z = -0.36`) so all menus, GUIs, pins & Dock spawn cleanly IN FRONT (`+Z`)!
+    static let defaultTabletopWorldOffset = SIMD3<Float>(0, -0.06, -0.36)
     var dioramaScale: Float = 0.0085 { didSet { applyDioramaTransform() } }
-    var dioramaOffset: SIMD3<Float> = SIMD3<Float>(0, -0.08, 0.0) { didSet { applyDioramaTransform() } }
+    var dioramaOffset: SIMD3<Float> = SceneManager.defaultTabletopWorldOffset { didSet { applyDioramaTransform() } }
     var yawRadians: Float = 0.0 { didSet { applyDioramaTransform() } }
     /// Ergonomic downward-facing desk-radar tilt around +X (`0.35 rad` ≈ 20° lifts the far rim toward the viewer below a Virtual Monitor).
     var dioramaPitchRadians: Float = 0.35 { didSet { applyDioramaTransform() } }
@@ -671,17 +673,19 @@ final class SceneManager: ObservableObject {
         }
     }
 
-    /// Computes the exact Tabletop translation that places the live Minecraft player dead-center for any scale, yaw, and desk tilt.
+    /// Computes the exact Tabletop translation that places the live Minecraft player centered in the REAR world sphere (`z = -0.36`)
+    /// so all menus, GUIs, pins & Dock stay cleanly unobstructed in FRONT (`+Z`).
     private func targetDioramaOffsetForPlayer() -> SIMD3<Float> {
+        let base = Self.defaultTabletopWorldOffset
         guard hasReceivedPlayerBeacon else {
-            return SIMD3<Float>(0, -0.08, 0.0)
+            return base
         }
         let local = lastPlayerWorldPos - worldOrigin
         let rotated = dioramaRotation.act(local * dioramaScale)
         return SIMD3<Float>(
-            min(max(-rotated.x, -1.25), 1.25),
-            min(max(-rotated.y - 0.08, -0.78), 0.78),
-            min(max(-rotated.z, -1.20), 1.20)
+            min(max(-rotated.x + base.x, -1.25), 1.25),
+            min(max(-rotated.y + base.y, -0.78), 0.78),
+            min(max(-rotated.z + base.z, -1.20), 1.20)
         )
     }
 
@@ -819,17 +823,18 @@ final class SceneManager: ObservableObject {
         }
     }
 
-    /// Centers the Tabletop hologram cleanly on `(x, y, z)` and zooms in comfortably so Teleport works in Tabletop too!
+    /// Centers the Tabletop hologram cleanly on `(x, y, z)` in the rear world sphere so Teleport works in Tabletop without hitting front UI!
     func focusTabletopOn(x: Int, y: Int, z: Int) {
         companionFollowPlayer = false
+        let base = Self.defaultTabletopWorldOffset
         let targetScale = max(dioramaScale, 0.024)
         dioramaScale = min(targetScale, 0.16)
         let local = localPositionInWorldRoot(x: x, y: y, z: z)
         let rotated = dioramaRotation.act(local * dioramaScale)
         dioramaOffset = SIMD3<Float>(
-            min(max(-rotated.x, -1.25), 1.25),
-            min(max(-rotated.y - 0.08, -0.78), 0.78),
-            min(max(-rotated.z, -1.20), 1.20)
+            min(max(-rotated.x + base.x, -1.25), 1.25),
+            min(max(-rotated.y + base.y, -0.78), 0.78),
+            min(max(-rotated.z + base.z, -1.20), 1.20)
         )
     }
 

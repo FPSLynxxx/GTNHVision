@@ -44,10 +44,11 @@ final class SpatialWindowManager: ObservableObject {
     private static let namedLayoutsPersistenceKey = "gtnhvision.namedLayouts.v1"
     private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
     private static let modeGlobalScaleKey = "gtnhvision.modeGlobalUIScale.v1"
-    private static let modeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v1"
+    private static let modeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v2"
+    private static let legacyModeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v1"
 
-    /// Default Tabletop workspace root position in volume-local meters (behind & above the enlarged 2.80m sphere).
-    static let defaultTabletopWorkspaceAnchor = SIMD3<Float>(0, 0.24, -0.34)
+    /// Default Tabletop workspace root position in volume-local meters — cleanly IN FRONT (`+Z`) of the rear world renderer!
+    static let defaultTabletopWorkspaceAnchor = SIMD3<Float>(0, -0.02, 0.44)
     /// Default Immersive workspace root offset relative to head gaze `(right, up, forwardMeters)`.
     static let defaultImmersiveWorkspaceAnchor = SIMD3<Float>(0, -0.05, 1.48)
 
@@ -1332,7 +1333,7 @@ final class SpatialWindowManager: ObservableObject {
         return SIMD3<Float>(
             min(max(pos.x, -maxX), maxX),
             min(max(pos.y, minY), maxY),
-            min(max(pos.z, -0.88), 0.68)
+            min(max(pos.z, -0.68), 0.72)
         )
     }
 
@@ -1779,14 +1780,20 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     private func loadPersistedWorkspaceAnchors() {
-        guard let data = UserDefaults.standard.data(forKey: Self.modeWorkspaceAnchorKey),
-              let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) else {
+        if let data = UserDefaults.standard.data(forKey: Self.modeWorkspaceAnchorKey),
+           let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) {
+            for (k, arr) in decoded where arr.count == 3 {
+                if let mode = SpatialViewMode(rawValue: k) {
+                    savedWorkspaceAnchors[mode] = SIMD3<Float>(arr[0], arr[1], arr[2])
+                }
+            }
             return
         }
-        for (k, arr) in decoded where arr.count == 3 {
-            if let mode = SpatialViewMode(rawValue: k) {
-                savedWorkspaceAnchors[mode] = SIMD3<Float>(arr[0], arr[1], arr[2])
-            }
+        // Migrate only `.immersive` from v1 so `.tabletop` cleanly adopts the reversed front-UI default `(0, -0.02, +0.44)`
+        if let legacyData = UserDefaults.standard.data(forKey: Self.legacyModeWorkspaceAnchorKey),
+           let decoded = try? JSONDecoder().decode([String: [Float]].self, from: legacyData),
+           let imm = decoded[SpatialViewMode.immersive.rawValue], imm.count == 3 {
+            savedWorkspaceAnchors[.immersive] = SIMD3<Float>(imm[0], imm[1], imm[2])
         }
     }
 

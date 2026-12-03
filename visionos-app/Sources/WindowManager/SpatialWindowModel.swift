@@ -71,11 +71,11 @@ enum SpatialWindowKind: String, CaseIterable, Identifiable, Hashable, Codable {
         switch mode {
         case .tabletop:
             switch self {
-            case .controls: return SIMD3<Float>(-0.72, 0.08, 0.0)
-            case .inspector: return SIMD3<Float>(0.70, 0.14, 0.0)
-            case .alerts: return SIMD3<Float>(0.70, -0.22, 0.0)
-            case .dashboards: return SIMD3<Float>(0.0, 0.34, -0.04)
-            case .environment: return SIMD3<Float>(-0.24, 0.34, -0.04)
+            case .controls: return SIMD3<Float>(-0.62, 0.04, 0.0)
+            case .inspector: return SIMD3<Float>(0.60, 0.10, 0.0)
+            case .alerts: return SIMD3<Float>(0.60, -0.24, 0.0)
+            case .dashboards: return SIMD3<Float>(0.0, 0.12, 0.02)
+            case .environment: return SIMD3<Float>(-0.18, 0.14, 0.02)
             }
         case .immersive:
             switch self {
