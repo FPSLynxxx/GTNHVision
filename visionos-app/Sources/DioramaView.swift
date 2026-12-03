@@ -41,20 +41,21 @@ struct DioramaView: View {
             content.add(sceneManager.dioramaContainer)
             sceneManager.applyDioramaTransform()
 
-            // Mount detached SpatialWindowManager workspace comfortably inside the expanded 2.20m Shared-Space volume
+            // Mount detached SpatialWindowManager workspace & Dock Grab Handle BEHIND and ABOVE
+            // the enlarged 2.80m Tabletop render sphere so the centered world stays 100% unobstructed!
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.04, 0.62)
-            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.78)
+            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.24, -0.34)
+            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.80)
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.58, 0.62)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.80, -0.46)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.46, 0.04),
+                dockPosition: SIMD3<Float>(0, 0.56, -0.26),
                 sceneManager: sceneManager,
                 isImmersive: false,
                 force: true
@@ -119,7 +120,7 @@ struct DioramaView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.46, 0.04),
+                dockPosition: SIMD3<Float>(0, 0.56, -0.26),
                 sceneManager: sceneManager,
                 isImmersive: false
             )
@@ -184,9 +185,24 @@ struct DioramaView: View {
             }
             bridge.onConnected = {
                 windowManager.validatePersistedLockedElements(using: bridge)
+                bridge.sendCameraFocus(
+                    dim: sceneManager.currentDimension,
+                    x: 0, y: 8, z: 0,
+                    immersive: false,
+                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                    dhEnabled: false
+                )
             }
             if bridge.isConnected {
                 windowManager.validatePersistedLockedElements(using: bridge)
+                bridge.sendCameraFocus(
+                    dim: sceneManager.currentDimension,
+                    x: 0, y: 8, z: 0,
+                    immersive: false,
+                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                    dhEnabled: false
+                )
+                sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
             } else {
                 bridge.connect()
             }
@@ -260,9 +276,9 @@ struct DioramaView: View {
                         rs.lastPanTranslation = cur
                         let next = sceneManager.dioramaOffset + step
                         sceneManager.dioramaOffset = SIMD3<Float>(
-                            min(max(next.x, -0.92), 0.92),
-                            min(max(next.y, -0.58), 0.58),
-                            min(max(next.z, -0.88), 0.88)
+                            min(max(next.x, -1.25), 1.25),
+                            min(max(next.y, -0.78), 0.78),
+                            min(max(next.z, -1.20), 1.20)
                         )
                     } else {
                         // Keep pan baseline synced while 2-hand rotate/magnify is active so releasing 1 hand never teleports!
@@ -314,16 +330,16 @@ struct DioramaView: View {
                     let prevMag = rs.lastMagnification ?? curMag
                     rs.lastMagnification = curMag
                     let stepRatio = curMag / max(prevMag, 0.05)
-                    sceneManager.dioramaScale = min(max(sceneManager.dioramaScale * stepRatio, 0.003), 0.18)
+                    sceneManager.dioramaScale = min(max(sceneManager.dioramaScale * stepRatio, 0.003), 0.24)
                 }
                 .onEnded { _ in
                     rs.isMagnifying = false
                     rs.lastMagnification = nil
                 }
         )
-        // Native Apple visionOS HIG Bottom-Front Ornament: guaranteed OUTSIDE the 3D volume,
-        // NEVER buried inside your Minecraft base, and ALWAYS 100% gaze-pinch clickable!
-        .ornament(attachmentAnchor: .scene(.bottomFront), contentAlignment: .center) {
+        // Native Apple visionOS HIG Top-Back Ornament: mounted BEHIND and ABOVE the enlarged 2.80m
+        // Tabletop render sphere so it NEVER collides with the model and stays effortlessly clickable!
+        .ornament(attachmentAnchor: .scene(.topBack), contentAlignment: .center) {
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
                     Circle()
@@ -336,11 +352,11 @@ struct DioramaView: View {
                 .padding(.leading, 6)
 
                 Button {
-                    sceneManager.resetDioramaView()
+                    sceneManager.centerDioramaOnPlayer()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "scope")
-                        Text("Center")
+                        Text("Center Player")
                             .font(.caption.bold())
                     }
                     .foregroundStyle(Color.white)
@@ -359,7 +375,13 @@ struct DioramaView: View {
                         let res = await openImmersiveSpace(id: "FullScaleSpace")
                         if case .opened = res {
                             sceneManager.isImmersiveOpen = true
-                            bridge.sendCameraFocus(dim: sceneManager.currentDimension, x: 0, y: 8, z: 0, immersive: true, nearRadius: 8, dhEnabled: true)
+                            bridge.sendCameraFocus(
+                                dim: sceneManager.currentDimension,
+                                x: 0, y: 8, z: 0,
+                                immersive: true,
+                                nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                                dhEnabled: true
+                            )
                             dismissWindow(id: "TabletopVolume")
                             sceneManager.isTabletopOpen = false
                         }

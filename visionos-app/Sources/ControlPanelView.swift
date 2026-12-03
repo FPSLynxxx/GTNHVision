@@ -30,6 +30,8 @@ struct ControlPanelView: View {
                 Divider().overlay(Color.white.opacity(0.14))
                 savedLayoutsSection
                 Divider().overlay(Color.white.opacity(0.14))
+                renderRadiusSection
+                Divider().overlay(Color.white.opacity(0.14))
                 ySliceSection
                 footerRow
             }
@@ -380,6 +382,47 @@ struct ControlPanelView: View {
         }
     }
 
+    private var renderRadiusSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Render Sphere Radius")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Text("\(sceneManager.nearChunkRadius * 2 + 1)×\(sceneManager.nearChunkRadius * 2 + 1) chunks")
+                    .font(.caption.monospacedDigit().bold())
+                    .foregroundStyle(Color.cyan)
+            }
+
+            HStack(spacing: 8) {
+                ForEach([(2, "5×5"), (3, "7×7"), (4, "9×9")], id: \.0) { preset in
+                    let active = sceneManager.nearChunkRadius == preset.0
+                    Button {
+                        sceneManager.nearChunkRadius = preset.0
+                        bridge.sendCameraFocus(
+                            dim: sceneManager.currentDimension,
+                            x: 0, y: 8, z: 0,
+                            immersive: sceneManager.isImmersiveOpen,
+                            nearRadius: UInt8(clamping: preset.0),
+                            dhEnabled: sceneManager.isImmersiveOpen
+                        )
+                    } label: {
+                        Text(preset.1)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(active ? Color.cyan : Color.gray.opacity(0.35))
+                    .hoverEffect(.highlight)
+                }
+            }
+        }
+    }
+
     private var ySliceSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -483,13 +526,17 @@ struct ControlPanelView: View {
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
                 sceneManager.attachToDiorama()
+                bridge.sendCameraFocus(
+                    dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
+                    immersive: false, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: false
+                )
             } else {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {
                     sceneManager.isImmersiveOpen = true
                     bridge.sendCameraFocus(
                         dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
-                        immersive: true, nearRadius: 8, dhEnabled: true
+                        immersive: true, nearRadius: UInt8(clamping: max(sceneManager.nearChunkRadius, 4)), dhEnabled: true
                     )
                     dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false

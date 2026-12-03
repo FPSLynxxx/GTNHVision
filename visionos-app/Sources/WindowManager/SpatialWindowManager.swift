@@ -1234,17 +1234,17 @@ final class SpatialWindowManager: ObservableObject {
         persistLayouts()
     }
 
-    // MARK: - Tabletop Bounds Soft-Clamp (Expanded 2.00m x 1.35m x 1.85m Volume)
+    // MARK: - Tabletop Bounds Soft-Clamp (Expanded 2.80m x 1.90m x 2.80m Volume)
 
     private func clampPositionIfTabletop(_ pos: SIMD3<Float>, halfW: Float, halfH: Float) -> SIMD3<Float> {
         guard activeMode == .tabletop else { return pos }
-        let maxX = max(0.42, 1.06 - halfW)
-        let maxY = max(0.30, 0.64 - halfH)
-        let minY = min(-0.26, -0.56 + halfH)
+        let maxX = max(0.55, 1.32 - halfW)
+        let maxY = max(0.42, 0.86 - halfH)
+        let minY = min(-0.36, -0.78 + halfH)
         return SIMD3<Float>(
             min(max(pos.x, -maxX), maxX),
             min(max(pos.y, minY), maxY),
-            min(max(pos.z, -0.46), 0.36)
+            min(max(pos.z, -0.88), 0.68)
         )
     }
 

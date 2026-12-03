@@ -178,15 +178,15 @@ final class SpatialWindowRig {
         animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
     }
 
-    /// Gently orbits the Tabletop workspace around the front viewer position as you drag the taskbar left/right,
-    /// keeping the taskbar and all attached windows pleasantly angled toward your eyes inside the volume.
+    /// Gently orbits the Tabletop workspace anywhere inside the enlarged 2.80m volume (including behind & above!)
+    /// while keeping the taskbar and all attached windows pleasantly angled toward your eyes.
     func orbitWorkspaceInTabletop(to proposedPos: SIMD3<Float>) {
-        let clampedX = min(max(proposedPos.x, -0.62), 0.62)
-        let clampedY = min(max(proposedPos.y, -0.38), 0.42)
-        let clampedZ = min(max(proposedPos.z,  0.08), 0.76)
-        let yaw = min(max(-atan2(clampedX, 1.65), -0.36), 0.36)
-        let arcZCurve = 1.65 * (1.0 - cos(yaw)) * 0.45
-        let finalPos = SIMD3<Float>(clampedX, clampedY, min(clampedZ + arcZCurve, 0.80))
+        let clampedX = min(max(proposedPos.x, -0.96), 0.96)
+        let clampedY = min(max(proposedPos.y, -0.52), 0.78)
+        let clampedZ = min(max(proposedPos.z, -0.92), 0.96)
+        let yaw = min(max(-atan2(clampedX, 1.85), -0.40), 0.40)
+        let arcZCurve = 1.85 * (1.0 - cos(yaw)) * 0.35
+        let finalPos = SIMD3<Float>(clampedX, clampedY, min(clampedZ + arcZCurve, 1.02))
         let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
         animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
     }
@@ -230,13 +230,14 @@ final class SpatialWindowRig {
         isImmersive: Bool,
         force: Bool = false
     ) {
-        // 1. Always ensure Dock Pill + its native bottom grab bar are mounted cleanly with orbital comfort tilt
+        // 1. Always ensure Dock Pill + its grab bar are mounted cleanly (downward tilt when placed above & behind!)
+        let dockTilt = dockPosition.y > 0.1 ? Self.statusBarComfortTilt : Self.dockComfortTilt
         if let dock = attachments.entity(for: Self.dockAttachmentId) {
             if dock.parent !== workspaceRoot {
                 workspaceRoot.addChild(dock)
             }
             dock.position = dockPosition
-            dock.orientation = Self.dockComfortTilt
+            dock.orientation = dockTilt
             dock.isEnabled = true
         }
         let dockGrab: ModelEntity
@@ -255,8 +256,9 @@ final class SpatialWindowRig {
             workspaceRoot.addChild(dockGrab)
         }
         dockGrab.scale = SIMD3<Float>(0.22, 0.009, 0.009)
-        dockGrab.orientation = Self.dockComfortTilt
-        dockGrab.position = dockPosition + Self.dockComfortTilt.act(SIMD3<Float>(0, -0.040, 0.005))
+        dockGrab.orientation = dockTilt
+        let grabVerticalOffset: Float = dockPosition.y > 0.1 ? 0.040 : -0.040
+        dockGrab.position = dockPosition + dockTilt.act(SIMD3<Float>(0, grabVerticalOffset, 0.005))
         dockGrab.isEnabled = true
 
         // Skip full window sync if nothing changed in SpatialWindowManager AND no tabletop world-pinned cards exist

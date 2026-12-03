@@ -42,9 +42,13 @@ final class SceneManager: ObservableObject {
     /// Non-published counters & high-frequency transforms so 90 Hz streaming/gestures NEVER churn SwiftUI bodies!
     private(set) var activeEntitiesCount: Int = 0
     private(set) var activeTriangles: Int = 0
-    var dioramaScale: Float = 0.0075 { didSet { applyDioramaTransform() } }
-    var dioramaOffset: SIMD3<Float> = SIMD3<Float>(0, -0.06, 0.08) { didSet { applyDioramaTransform() } }
+    var dioramaScale: Float = 0.0095 { didSet { applyDioramaTransform() } }
+    var dioramaOffset: SIMD3<Float> = SIMD3<Float>(0, -0.08, 0.0) { didSet { applyDioramaTransform() } }
     var yawRadians: Float = 0.0 { didSet { applyDioramaTransform() } }
+    /// Requested near-field chunk radius streamed from the GTNH bridge (`2` = 5x5, `3` = 7x7, `4` = 9x9 chunks).
+    @Published var nearChunkRadius: Int = 3
+    private var hasReceivedPlayerBeacon: Bool = false
+    private var hasCenteredTabletopOnPlayer: Bool = false
     @Published var isTabletopOpen: Bool = false
     @Published var isControlPanelOpen: Bool = false
     @Published var isInspectorWindowOpen: Bool = false
@@ -527,9 +531,30 @@ final class SceneManager: ObservableObject {
     }
 
     func resetDioramaView() {
-        dioramaScale = 0.0075
-        dioramaOffset = SIMD3<Float>(0, -0.06, 0.08)
+        dioramaScale = 0.0095
         yawRadians = 0.0
+        centerDioramaOnPlayer(preserveScaleAndYaw: true)
+    }
+
+    /// Centers the Tabletop render sphere cleanly on the live Minecraft player (`lastPlayerWorldPos`).
+    func centerDioramaOnPlayer(preserveScaleAndYaw: Bool = false) {
+        if !preserveScaleAndYaw {
+            dioramaScale = 0.0095
+            yawRadians = 0.0
+        }
+        guard hasReceivedPlayerBeacon else {
+            dioramaOffset = SIMD3<Float>(0, -0.08, 0.0)
+            return
+        }
+        let local = lastPlayerWorldPos - worldOrigin
+        let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
+        let rotated = rotY.act(local * dioramaScale)
+        dioramaOffset = SIMD3<Float>(
+            min(max(-rotated.x, -1.25), 1.25),
+            min(max(-rotated.y - 0.08, -0.78), 0.78),
+            min(max(-rotated.z, -1.20), 1.20)
+        )
+        hasCenteredTabletopOnPlayer = true
     }
 
     /// Moves smoothly along the user's actual gaze heading in 1:1 Space (Apple HIG comfort locomotion).
@@ -607,14 +632,14 @@ final class SceneManager: ObservableObject {
     /// Centers the Tabletop hologram cleanly on `(x, y, z)` and zooms in comfortably so Teleport works in Tabletop too!
     func focusTabletopOn(x: Int, y: Int, z: Int) {
         let targetScale = max(dioramaScale, 0.024)
-        dioramaScale = min(targetScale, 0.14)
+        dioramaScale = min(targetScale, 0.16)
         let local = localPositionInWorldRoot(x: x, y: y, z: z)
         let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
         let rotated = rotY.act(local * dioramaScale)
         dioramaOffset = SIMD3<Float>(
-            min(max(-rotated.x, -0.92), 0.92),
-            min(max(-rotated.y - 0.04, -0.58), 0.58),
-            min(max(-rotated.z + 0.14, -0.88), 0.88)
+            min(max(-rotated.x, -1.25), 1.25),
+            min(max(-rotated.y - 0.08, -0.78), 0.78),
+            min(max(-rotated.z, -1.20), 1.20)
         )
     }
 
@@ -625,6 +650,10 @@ final class SceneManager: ObservableObject {
         } else {
             focusTabletopOn(x: x, y: y, z: z)
         }
+    }
+
+    var playerLocalOffsetInWorldRoot: SIMD3<Float> {
+        hasReceivedPlayerBeacon ? (lastPlayerWorldPos - worldOrigin) : .zero
     }
 
     func worldCoordinates(forWorldRootLocalPoint localPoint: SIMD3<Float>) -> SIMD3<Float> {
@@ -692,10 +721,14 @@ final class SceneManager: ObservableObject {
 
     func updatePlayerBeacon(x: Float, y: Float, z: Float, yawDeg: Float) {
         lastPlayerWorldPos = SIMD3<Float>(x, y, z)
+        hasReceivedPlayerBeacon = true
         guard let beacon = playerBeaconEntity else { return }
         beacon.position = SIMD3<Float>(x - worldOrigin.x, y - worldOrigin.y + 0.9, z - worldOrigin.z)
         beacon.orientation = simd_quatf(angle: -yawDeg * .pi / 180.0, axis: SIMD3<Float>(0, 1, 0))
         beacon.isEnabled = true
+        if !hasCenteredTabletopOnPlayer && !isImmersiveOpen {
+            centerDioramaOnPlayer(preserveScaleAndYaw: true)
+        }
     }
 
     func unloadSubchunk(dim: Int32, cx: Int32, cy: Int32, cz: Int32) {
@@ -739,6 +772,8 @@ final class SceneManager: ObservableObject {
     func resetWorldOriginLock() {
         hasLockedWorldOrigin = false
         hasSeenDimension = false
+        hasReceivedPlayerBeacon = false
+        hasCenteredTabletopOnPlayer = false
     }
 
     /// Cleanly handles multi-dimension switching (Overworld <-> Nether / End / Moon / Personal Dim):
@@ -746,6 +781,8 @@ final class SceneManager: ObservableObject {
     func handleDimensionUpdate(dim: Int32, name: String, origin: SIMD3<Float>) {
         if hasSeenDimension && currentDimension != dim {
             playerBeaconEntity?.isEnabled = false
+            hasReceivedPlayerBeacon = false
+            hasCenteredTabletopOnPlayer = false
             clearWorld()
             updateAlertBeacons([])
             setInspectedBlock(nil)

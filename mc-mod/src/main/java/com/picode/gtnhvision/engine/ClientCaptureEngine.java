@@ -81,7 +81,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
     private LanWebSocketServer wsServer;
     private Supplier<byte[]> atlasFrameSupplier;
-    private volatile int chunkRadius = 2;
+    private volatile int chunkRadius = 3;
+    private volatile boolean pendingRadiusChange = false;
+    private volatile boolean pendingRadiusShrinkEvict = false;
     private int subchunksPerFrame = 2;
 
     private boolean atlasExported = false;
@@ -174,8 +176,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             int subchunksPerFrame,
             int rescanIntervalTicks,
             Supplier<byte[]> atlasFrameSupplier) {
-        // Default to radius 2 (5x5 chunks = ~200k tris) for silky 60-90 fps stereo VR; can expand via 0x07 CAMERA_FOCUS
-        this.chunkRadius = Math.max(1, Math.min(2, chunkRadius));
+        // Default to radius 3 (7x7 circular render sphere = 37 chunks) honoring gtnhvision.cfg up to 4; expandable up to 5 via 0x07 CAMERA_FOCUS
+        this.chunkRadius = Math.max(1, Math.min(4, chunkRadius));
         this.subchunksPerFrame = subchunksPerFrame;
         this.atlasFrameSupplier = atlasFrameSupplier;
         this.wsServer = new LanWebSocketServer(port);
@@ -187,7 +189,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         GTNHVisionMod.LOG.info(
                 "ClientCaptureEngine v2 started (port={}, radius={}, vertexColors+IWorldAccess+Unload+Beacon+Inspect)",
                 port,
-                chunkRadius);
+                this.chunkRadius);
     }
 
     @Override
@@ -281,8 +283,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     mc.thePlayer.rotationYaw));
         }
 
-        // 2. Discover newly entered chunks & evict far chunks immediately on connect/dim-change, then every 20 ticks (1s)
-        if (justConnected || dimChanged || tickCounter % 20 == 0) {
+        // 2. Discover newly entered chunks & evict far chunks immediately on connect/dim-change/radius-change, then every 20 ticks (1s)
+        boolean radiusChangedNow = pendingRadiusChange;
+        if (radiusChangedNow) pendingRadiusChange = false;
+        if (justConnected || dimChanged || radiusChangedNow || tickCounter % 20 == 0) {
             // ONLY broadcast a fresh 0x01 HELLO_ATLAS on `justConnected` (when a new client arrives after tiles grew);
             // NEVER re-broadcast 0x01 mid-session because 0x0C already patches connected clients without stalling GPU!
             if (justConnected && atlasExported && atlasPacker.isAtlasDirtyForNewClients()) {
@@ -561,7 +565,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (mc == null || mc.thePlayer == null) return;
         int pcx = ((int) mc.thePlayer.posX) >> 4;
         int pcz = ((int) mc.thePlayer.posZ) >> 4;
-        if (Math.abs(cx - pcx) > chunkRadius || Math.abs(cz - pcz) > chunkRadius) {
+        int r = chunkRadius;
+        int ddx = cx - pcx;
+        int ddz = cz - pcz;
+        if (ddx * ddx + ddz * ddz > r * r + 1) {
             return;
         }
         long k = packKey(cx, cy, cz);
@@ -604,9 +611,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int pcy = Math.max(0, Math.min(15, py >> 4));
         int pcz = pz >> 4;
         int dim = world.provider.dimensionId;
+        int r = chunkRadius;
+        int maxRadiusSq = r * r + 1;
         List<long[]> candidates = new ArrayList<>();
-        for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
-            for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
+        for (int dz = -r; dz <= r; dz++) {
+            for (int dx = -r; dx <= r; dx++) {
+                // Smooth circular/spherical chunk silhouette around the player (cuts jagged square corners ~25% for locked 90 fps)
+                if (dx * dx + dz * dz > maxRadiusSq) continue;
                 int cx = pcx + dx;
                 int cz = pcz + dz;
                 // Wait until this chunk AND its 4 cardinal neighbors exist so newly streamed multiplayer chunks
@@ -646,14 +657,20 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     }
 
     private void evictFarSubchunks(int dim, int pcx, int pcz) {
-        int maxDist = chunkRadius + 2;
+        int r = chunkRadius;
+        boolean tightEvict = pendingRadiusShrinkEvict;
+        if (tightEvict) pendingRadiusShrinkEvict = false;
+        // Exact circular boundary when the user shrinks render radius; +1 chunk hysteresis buffer while walking
+        int maxDistSq = tightEvict ? (r * r + 1) : ((r + 1) * (r + 1) + 2);
         Iterator<Long> it = loadedSubchunks.iterator();
         while (it.hasNext()) {
             long k = it.next();
             int cx = unpackCx(k);
             int cy = unpackCy(k);
             int cz = unpackCz(k);
-            if (Math.abs(cx - pcx) > maxDist || Math.abs(cz - pcz) > maxDist) {
+            int dx = cx - pcx;
+            int dz = cz - pcz;
+            if (dx * dx + dz * dz > maxDistSq) {
                 it.remove();
                 Set<Byte> layers = emittedLayers.remove(k);
                 byte[] unloadFrame = encodeMeshUnloadLocal((byte) 0, dim, cx, cy, cz);
@@ -3289,10 +3306,17 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private void onIncomingClientBinary(byte[] data) {
         if (data == null || data.length < 5) return;
         byte msgType = data[0];
-        if (msgType == 0x07 && data.length >= 24) { // CAMERA_FOCUS: honor live nearRadius (2 or 3)
+        if (msgType == 0x07 && data.length >= 24) { // CAMERA_FOCUS: honor live nearRadius (1..5 chunks)
             int requestedRadius = data[22] & 0xFF;
-            if (requestedRadius >= 1 && requestedRadius <= 4 && requestedRadius != chunkRadius) {
-                chunkRadius = Math.min(3, requestedRadius);
+            if (requestedRadius >= 1 && requestedRadius <= 5) {
+                int clamped = Math.min(5, requestedRadius);
+                if (clamped != chunkRadius) {
+                    if (clamped < chunkRadius) {
+                        pendingRadiusShrinkEvict = true;
+                    }
+                    chunkRadius = clamped;
+                    pendingRadiusChange = true;
+                }
             }
         } else if (msgType == 0x08) { // INSPECT_REQUEST or persisted locked-element VALIDATE request
             int len = (data[1] & 0xFF)

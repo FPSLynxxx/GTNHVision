@@ -563,7 +563,7 @@ struct ImmersiveWorldView: View {
             pillAtt.isEnabled = true
         }
         if rs.frontPillGrabEntity == nil {
-            // Subtle slim Apple HIG grab capsule positioned cleanly directly below the Front Edge Pill
+            // Subtle slim Apple HIG grab capsule positioned cleanly directly ABOVE the Behind+Above Bar
             var mat = UnlitMaterial(color: UIColor(red: 0.65, green: 0.90, blue: 1.0, alpha: 1.0))
             mat.blending = .transparent(opacity: .init(scale: 0.48))
             let grab = ModelEntity(
@@ -571,7 +571,7 @@ struct ImmersiveWorldView: View {
                 materials: [mat]
             )
             grab.name = Self.frontPillGrabName
-            grab.position = SIMD3<Float>(0, -0.044, 0.004)
+            grab.position = SIMD3<Float>(0, 0.044, 0.004)
             grab.components.set(InputTargetComponent())
             grab.components.set(HoverEffectComponent())
             grab.collision = CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.24, 0.055, 0.04))])
@@ -593,19 +593,19 @@ struct ImmersiveWorldView: View {
         let baseCenterWorld: SIMD3<Float>
         let halfLocalX: Float
         let halfLocalZ: Float
-        let minWorldY: Float
+        let maxWorldY: Float
         if let localBox = sceneManager.cachedWorldChunkBounds {
             let localCenter = localBox.center
             let worldCenter = sceneManager.immersiveFlyOffset + rotY.act(localCenter * scale)
             baseCenterWorld = worldCenter
             halfLocalX = max(localBox.extents.x * 0.5 * scale, 0.25)
             halfLocalZ = max(localBox.extents.z * 0.5 * scale, 0.25)
-            minWorldY = sceneManager.immersiveFlyOffset.y + localBox.min.y * scale
+            maxWorldY = sceneManager.immersiveFlyOffset.y + localBox.max.y * scale
         } else {
             baseCenterWorld = sceneManager.immersiveFlyOffset
             halfLocalX = 0.28
             halfLocalZ = 0.28
-            minWorldY = sceneManager.immersiveFlyOffset.y - 0.12
+            maxWorldY = sceneManager.immersiveFlyOffset.y + 0.24
         }
 
         let toHeadXZ = SIMD2<Float>(headPos.x - baseCenterWorld.x, headPos.z - baseCenterWorld.z)
@@ -617,20 +617,23 @@ struct ImmersiveWorldView: View {
         let localDir = invRot.act(SIMD3<Float>(dirXZ.x, 0, dirXZ.y))
         let projectedBoxExtent = abs(localDir.x) * halfLocalX + abs(localDir.z) * halfLocalZ
 
-        let shouldShow = distFromBoundsCenter > (projectedBoxExtent + 0.22)
+        let shouldShow = distFromBoundsCenter > (projectedBoxExtent + 0.14)
         rs.frontPillRoot.isEnabled = shouldShow
         guard shouldShow, distFromBoundsCenter > 0.05 else { return }
 
-        let rimDist = min(projectedBoxExtent + 0.16, max(projectedBoxExtent + 0.08, distFromBoundsCenter - 0.42))
-        let pillX = baseCenterWorld.x + dirXZ.x * rimDist
-        let pillZ = baseCenterWorld.z + dirXZ.y * rimDist
-        let preferredY = minWorldY - 0.05
-        let pillY = min(max(preferredY, headPos.y - 0.52), headPos.y - 0.14)
+        // Place BEHIND (opposite side from head) and ABOVE the enlarged Tabletop sphere so it stays
+        // completely clear of the model and comfortably gaze-pinch clickable!
+        let backDist = min(projectedBoxExtent + 0.18, 1.35)
+        let pillX = baseCenterWorld.x - dirXZ.x * backDist
+        let pillZ = baseCenterWorld.z - dirXZ.y * backDist
+        let preferredY = maxWorldY + 0.14
+        let pillY = min(max(preferredY, headPos.y + 0.12), headPos.y + 0.72)
 
         rs.frontPillRoot.position = SIMD3<Float>(pillX, pillY, pillZ)
         let yaw = atan2(dirXZ.x, dirXZ.y)
-        let tiltUp = simd_quatf(angle: -0.22, axis: SIMD3<Float>(1, 0, 0))
-        rs.frontPillRoot.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)) * tiltUp
+        // Gentle downward comfort tilt (~11°) since the bar hovers above eye level
+        let tiltDown = simd_quatf(angle: 0.19, axis: SIMD3<Float>(1, 0, 0))
+        rs.frontPillRoot.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)) * tiltDown
     }
 
     private func toggleTabletopAndFullScale() {
@@ -644,11 +647,16 @@ struct ImmersiveWorldView: View {
     }
 
     private func resetTabletopInFrontOfUser(immediate: Bool) {
-        let targetScale: Float = 0.022
-        let tablePos = rs.latestHeadWorldPos + rs.latestHeadForwardXZ * 1.18 + SIMD3<Float>(0, -0.32, 0)
+        let targetScale: Float = 0.026
+        let targetYaw = atan2(-rs.latestHeadForwardXZ.x, -rs.latestHeadForwardXZ.z)
+        let rotY = simd_quatf(angle: targetYaw, axis: SIMD3<Float>(0, 1, 0))
+        let playerLocal = sceneManager.playerLocalOffsetInWorldRoot
+        let desiredCenter = rs.latestHeadWorldPos + rs.latestHeadForwardXZ * 1.18 + SIMD3<Float>(0, -0.26, 0)
+        // Offset container so the live Minecraft player sits dead-center in the tabletop sphere!
+        let tablePos = desiredCenter - rotY.act(playerLocal * targetScale)
         sceneManager.mixedSpaceTargetScale = targetScale
         sceneManager.immersiveTargetFlyOffset = tablePos
-        sceneManager.immersiveTargetYawRadians = atan2(-rs.latestHeadForwardXZ.x, -rs.latestHeadForwardXZ.z)
+        sceneManager.immersiveTargetYawRadians = targetYaw
         sceneManager.isMixedTabletopMode = true
         if immediate {
             sceneManager.mixedSpaceScale = targetScale
