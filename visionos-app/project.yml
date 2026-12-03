@@ -20,8 +20,6 @@ targets:
     platform: visionOS
     sources:
       - path: Sources
-      - path: Resources/VoxelMaterials.usda
-        buildPhase: resources
     info:
       path: Resources/Info.plist
       properties:
