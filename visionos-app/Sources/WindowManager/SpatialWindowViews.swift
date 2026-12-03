@@ -56,7 +56,8 @@ struct SpatialManagedWindowView: View {
             onMinimize: { windowManager.minimize(id: window.id) },
             onClose: { windowManager.close(id: window.id) },
             onUndock: { windowManager.undock(id: window.id) },
-            onCyclePin: { windowManager.cyclePinMode(id: window.id, worldBlock: worldPinBlockTarget) }
+            onCyclePin: { windowManager.cyclePinMode(id: window.id, worldBlock: worldPinBlockTarget) },
+            onRename: { newTitle in windowManager.renameWindow(id: window.id, customTitle: newTitle) }
         ) {
             compactStrip(for: activeTab)
         } content: {
@@ -70,7 +71,11 @@ struct SpatialManagedWindowView: View {
         case .controls:
             ControlsCompactHudStrip()
         case .inspector:
-            InspectorCompactHudStrip(snapshot: target.pinnedInspectSnapshot)
+            InspectorCompactHudStrip(
+                snapshot: target.pinnedInspectSnapshot,
+                customTitle: target.customTitle,
+                validationError: target.validationError
+            )
         case .alerts:
             AlertsCompactHudStrip()
         }
@@ -87,6 +92,7 @@ struct SpatialManagedWindowView: View {
                     result: result,
                     isImmersive: sceneManager.isImmersiveOpen,
                     isLockedCopy: target.isLockedCopy,
+                    validationError: target.validationError,
                     onFlyHere: {
                         sceneManager.flyImmersiveTo(x: result.x, y: result.y, z: result.z)
                     },
@@ -95,6 +101,9 @@ struct SpatialManagedWindowView: View {
                     },
                     onPinCopyIn3D: {
                         windowManager.pinInspectorCopyIn3D(result: result)
+                    },
+                    onRetryValidation: {
+                        windowManager.validateLockedElement(id: target.id, using: bridge)
                     },
                     onDismiss: {
                         windowManager.close(id: target.id)
@@ -215,22 +224,24 @@ private struct ControlsCompactHudStrip: View {
 
 private struct InspectorCompactHudStrip: View {
     let snapshot: InspectResult?
+    var customTitle: String? = nil
+    var validationError: String? = nil
     @EnvironmentObject private var sceneManager: SceneManager
 
     var body: some View {
         let res = snapshot ?? sceneManager.inspectedBlock
         HStack(spacing: 10) {
-            Image(systemName: snapshot != nil ? "lock.fill" : "cube.transparent")
+            Image(systemName: validationError != nil ? "exclamationmark.triangle.fill" : (snapshot != nil ? "lock.fill" : "cube.transparent"))
                 .font(.callout.bold())
-                .foregroundStyle(Color.cyan)
+                .foregroundStyle(validationError != nil ? Color.red : Color.cyan)
             if let res {
-                Text(res.name)
+                Text(customTitle?.isEmpty == false ? customTitle! : res.name)
                     .font(.subheadline.bold())
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(validationError != nil ? Color.orange : Color.white)
                     .lineLimit(1)
-                Text("(\(res.x), \(res.y), \(res.z))")
+                Text(validationError != nil ? "Invalid" : "(\(res.x), \(res.y), \(res.z))")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(Color.secondary)
+                    .foregroundStyle(validationError != nil ? Color.red : Color.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if sceneManager.isImmersiveOpen {

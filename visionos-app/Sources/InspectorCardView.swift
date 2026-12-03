@@ -7,9 +7,11 @@ struct InspectorCardView: View {
     let result: InspectResult
     let isImmersive: Bool
     var isLockedCopy: Bool = false
+    var validationError: String? = nil
     let onFlyHere: () -> Void
     var onDuplicateAndLock: (() -> Void)? = nil
     var onPinCopyIn3D: (() -> Void)? = nil
+    var onRetryValidation: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     @State private var decoded: DecodedTooltip?
@@ -112,7 +114,9 @@ struct InspectorCardView: View {
 
     @ViewBuilder
     private var tooltip: some View {
-        if let error = result.wailaError {
+        if let validationError {
+            invalidElementBanner(reason: validationError)
+        } else if let error = result.wailaError {
             unavailable(systemImage: "exclamationmark.triangle", text: "WAILA capture failed: \(error)")
         } else if result.wailaImage == nil {
             unavailable(systemImage: nil, text: "Waiting for 1:1 WAILA tooltip…")
@@ -125,6 +129,65 @@ struct InspectorCardView: View {
         } else {
             unavailable(systemImage: nil, text: "Loading WAILA tooltip…")
         }
+    }
+
+    private func invalidElementBanner(reason: String) -> some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color.red)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Pinned Block Invalid")
+                        .font(.headline)
+                        .foregroundStyle(Color.white)
+                    Text(reason)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 12) {
+                if let onRetryValidation {
+                    Button(action: onRetryValidation) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise")
+                            Text("Retry")
+                                .font(.subheadline.bold())
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(Color.cyan.opacity(0.85))
+                    .hoverEffect(.highlight)
+                }
+
+                Button(role: .destructive, action: onDismiss) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash")
+                        Text("Remove")
+                            .font(.subheadline.bold())
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.red.opacity(0.80))
+                .hoverEffect(.highlight)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: Self.maxTooltipWidth)
+        .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.55), lineWidth: 1.5)
+        )
     }
 
     private func pixelImage(_ image: CGImage) -> some View {

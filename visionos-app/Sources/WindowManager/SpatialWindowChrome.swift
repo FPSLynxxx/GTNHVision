@@ -18,8 +18,12 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     let onClose: () -> Void
     let onUndock: () -> Void
     let onCyclePin: () -> Void
+    let onRename: (String) -> Void
     @ViewBuilder let compactContent: () -> CompactContent
     @ViewBuilder let content: () -> Content
+
+    @State private var isEditingTitle: Bool = false
+    @State private var draftTitle: String = ""
 
     var body: some View {
         if window.pinMode == .statusBar {
@@ -62,10 +66,12 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
         let corner = RoundedRectangle(cornerRadius: 28, style: .continuous)
         let strokeColor: Color = isTabMergeTarget
             ? Color.cyan
-            : (window.isLockedCopy
-               ? Color.cyan.opacity(0.65)
-               : (window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.20)))
-        let strokeWidth: CGFloat = isTabMergeTarget ? 3.0 : (window.isLockedCopy || window.dockedTo != nil ? 1.8 : 1.0)
+            : (window.validationError != nil
+               ? Color.red.opacity(0.85)
+               : (window.isLockedCopy
+                  ? Color.cyan.opacity(0.65)
+                  : (window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.20))))
+        let strokeWidth: CGFloat = isTabMergeTarget ? 3.0 : (window.validationError != nil || window.isLockedCopy || window.dockedTo != nil ? 1.8 : 1.0)
 
         return VStack(spacing: 0) {
             titleBar
@@ -132,36 +138,98 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
 
     private var singleTitleHeader: some View {
         HStack(spacing: 8) {
-            Image(systemName: window.isLockedCopy ? "lock.fill" : window.kind.systemImage)
+            Image(systemName: window.validationError != nil ? "exclamationmark.triangle.fill" : (window.isLockedCopy ? "lock.fill" : window.kind.systemImage))
                 .font(.callout.bold())
-                .foregroundStyle(Color.cyan)
+                .foregroundStyle(window.validationError != nil ? Color.red : Color.cyan)
 
-            Text(window.title)
-                .font(.headline)
-                .foregroundStyle(Color.white)
-                .lineLimit(1)
+            if isEditingTitle {
+                TextField("Custom Name", text: $draftTitle)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.subheadline)
+                    .frame(minWidth: 110, maxWidth: 190)
+                    .onSubmit {
+                        onRename(draftTitle)
+                        isEditingTitle = false
+                    }
 
-            if window.isLockedCopy {
-                Text("Locked")
-                    .font(.caption2.bold())
-                    .foregroundStyle(Color.black)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.cyan, in: Capsule())
-            }
-
-            if window.dockedTo != nil {
-                Button(action: onUndock) {
-                    Image(systemName: "link")
+                Button {
+                    onRename(draftTitle)
+                    isEditingTitle = false
+                } label: {
+                    Image(systemName: "checkmark")
                         .font(.callout.bold())
-                        .foregroundStyle(Color.cyan)
+                        .foregroundStyle(Color.black)
                         .frame(width: 40, height: 40)
-                        .background(Color.cyan.opacity(0.20), in: Circle())
+                        .background(Color.cyan, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .contentShape(Circle())
                 .hoverEffect(.highlight)
-                .help("Undock window")
+                .help("Save custom name")
+
+                Button {
+                    isEditingTitle = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.callout.bold())
+                        .foregroundStyle(Color.white)
+                        .frame(width: 40, height: 40)
+                        .background(Color.white.opacity(0.16), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .contentShape(Circle())
+                .hoverEffect(.highlight)
+                .help("Cancel rename")
+            } else {
+                Text(window.displayTitle)
+                    .font(.headline)
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+
+                Button {
+                    draftTitle = window.customTitle ?? window.title
+                    isEditingTitle = true
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.white.opacity(0.85))
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .contentShape(Circle())
+                .hoverEffect(.highlight)
+                .help("Rename element")
+
+                if window.validationError != nil {
+                    Text("Invalid")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.red, in: Capsule())
+                } else if window.isLockedCopy {
+                    Text("Locked")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.cyan, in: Capsule())
+                }
+
+                if window.dockedTo != nil {
+                    Button(action: onUndock) {
+                        Image(systemName: "link")
+                            .font(.callout.bold())
+                            .foregroundStyle(Color.cyan)
+                            .frame(width: 40, height: 40)
+                            .background(Color.cyan.opacity(0.20), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .contentShape(Circle())
+                    .hoverEffect(.highlight)
+                    .help("Undock window")
+                }
             }
         }
     }
@@ -177,7 +245,7 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                         HStack(spacing: 5) {
                             Image(systemName: member.kind.systemImage)
                                 .font(.caption.bold())
-                            Text(member.kind.shortTitle)
+                            Text(member.customTitle ?? member.kind.shortTitle)
                                 .font(.subheadline.bold())
                                 .lineLimit(1)
                         }
@@ -335,6 +403,12 @@ struct SpatialDockPillView: View {
 
             windowToggleButtons
 
+            Divider()
+                .frame(height: 24)
+                .overlay(Color.white.opacity(0.24))
+
+            globalScaleControl
+
             if !windowManager.pinnedCopies.isEmpty {
                 pinnedCountMenu
             }
@@ -402,13 +476,61 @@ struct SpatialDockPillView: View {
         }
     }
 
+    private var globalScaleControl: some View {
+        HStack(spacing: 4) {
+            Button {
+                windowManager.adjustGlobalScale(delta: -0.10)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.callout.bold())
+                    .foregroundStyle(Color.white)
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.circle)
+            .disabled(windowManager.globalUIScale <= 0.76)
+            .hoverEffect(.highlight)
+            .help("Decrease global UI & text scale")
+
+            Button {
+                windowManager.resetGlobalScale()
+            } label: {
+                Text("\(Int(round(windowManager.globalUIScale * 100)))%")
+                    .font(.subheadline.monospacedDigit().bold())
+                    .foregroundStyle(abs(windowManager.globalUIScale - 1.0) > 0.01 ? Color.cyan : Color.white.opacity(0.92))
+                    .frame(minWidth: 52, minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
+            .help("Reset global UI scale to 100%")
+
+            Button {
+                windowManager.adjustGlobalScale(delta: 0.10)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.callout.bold())
+                    .foregroundStyle(Color.white)
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.circle)
+            .disabled(windowManager.globalUIScale >= 1.59)
+            .hoverEffect(.highlight)
+            .help("Increase global UI & text scale for readability")
+        }
+    }
+
     private var pinnedCountMenu: some View {
         Menu {
             ForEach(windowManager.pinnedCopies) { copy in
                 Button(role: .destructive) {
                     windowManager.close(id: copy.id)
                 } label: {
-                    Label("Close \(copy.title)", systemImage: "xmark.circle")
+                    Label(
+                        copy.validationError != nil ? "Remove Invalid: \(copy.displayTitle)" : "Close \(copy.displayTitle)",
+                        systemImage: copy.validationError != nil ? "exclamationmark.triangle.fill" : "xmark.circle"
+                    )
                 }
             }
             Divider()
@@ -418,20 +540,21 @@ struct SpatialDockPillView: View {
                 Label("Close All Locked WAILA Cards", systemImage: "trash")
             }
         } label: {
+            let hasInvalid = windowManager.pinnedCopies.contains { $0.validationError != nil }
             HStack(spacing: 6) {
-                Image(systemName: "lock.fill")
+                Image(systemName: hasInvalid ? "exclamationmark.triangle.fill" : "lock.fill")
                     .font(.callout.bold())
                 Text("\(windowManager.pinnedCopies.count)")
                     .font(.subheadline.monospacedDigit().bold())
             }
-            .foregroundStyle(Color.cyan)
+            .foregroundStyle(hasInvalid ? Color.orange : Color.cyan)
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
         }
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
         .hoverEffect(.highlight)
-        .help("Manage locked WAILA cards")
+        .help("Manage persisted locked WAILA cards")
     }
 
     private var recenterButton: some View {

@@ -204,9 +204,9 @@ final class SpatialWindowRig {
             removeWindowEntities(id: staleId)
         }
 
-        // Precompute horizontal side-by-side offsets for compact Status Bar HUD strips
+        // Precompute horizontal side-by-side offsets for compact Status Bar HUD strips (honoring globalUIScale)
         let statusWindows = manager.windows.filter { $0.isVisibleInSpace && $0.pinMode == .statusBar }
-        let hudScale: Float = isImmersive ? 0.90 : 0.76
+        let hudScale: Float = (isImmersive ? 0.90 : 0.76) * Float(manager.globalUIScale)
         let hudGap: Float = 0.020
         let totalHudWidth = statusWindows.reduce(Float(0)) { $0 + $1.widthMeters * hudScale }
             + Float(max(0, statusWindows.count - 1)) * hudGap
@@ -376,13 +376,14 @@ final class SpatialWindowRig {
             targetPositions[win.id] = finalPos
             targetOrientations[win.id] = arcRot
 
-            if let liveScale = manager.liveScales[win.id] {
-                let s = Float(liveScale)
+            if manager.liveScales[win.id] != nil {
+                let effScale = manager.currentScale(for: win)
+                let s = Float(effScale)
                 if let att = windowAttachments[win.id] {
                     att.scale = SIMD3<Float>(s, s, 1.0)
                 }
-                let curW = Float(win.baseSize.width * liveScale) / SpatialWindow.pointsPerMeter
-                let curH = Float(win.totalBaseHeightPt * liveScale) / SpatialWindow.pointsPerMeter
+                let curW = Float(win.baseSize.width * effScale) / SpatialWindow.pointsPerMeter
+                let curH = Float(win.totalBaseHeightPt * effScale) / SpatialWindow.pointsPerMeter
                 positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, isCompactHud: false)
             }
         }

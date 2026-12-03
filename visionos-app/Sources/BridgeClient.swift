@@ -15,6 +15,8 @@ final class BridgeClient: ObservableObject {
     let sceneManager = SceneManager()
     let profiler = PerfProfiler()
     var onInspectResult: ((InspectResult) -> Void)?
+    var onValidateResult: ((InspectResult) -> Void)?
+    var onConnected: (() -> Void)?
 
     init() {
         profiler.configure { [weak self] snap in
@@ -89,6 +91,14 @@ final class BridgeClient: ObservableObject {
         isInspectStreamActive = true
     }
 
+    func sendValidateRequest(validateId: String, x: Int, y: Int, z: Int, expectedName: String) {
+        guard let wsTask, isConnected,
+              let frame = WireDecoder.encodeValidateRequest(
+                validateId: validateId, x: x, y: y, z: z, expectedName: expectedName
+              ) else { return }
+        wsTask.send(.data(frame)) { _ in }
+    }
+
     /// Stops the live tooltip stream and clears the inspected block. Replacing the target uses `sendInspectRequest` instead.
     func dismissInspector() {
         if isInspectStreamActive {
@@ -109,6 +119,7 @@ final class BridgeClient: ObservableObject {
                 if !isConnected {
                     isConnected = true
                     statusText = "Connected"
+                    onConnected?()
                 }
                 if case .data(let data) = message {
                     handleBinaryFrame(data)
@@ -176,9 +187,13 @@ final class BridgeClient: ObservableObject {
                 sceneManager.updateAlertBeacons(batch.alerts)
             }
         case .inspectResponse:
-            // Updates that arrive after cancellation belong to a dismissed inspector.
-            guard isInspectStreamActive,
-                  let result = try? JSONDecoder().decode(InspectResult.self, from: payload) else { break }
+            guard let result = try? JSONDecoder().decode(InspectResult.self, from: payload) else { break }
+            if result.validateId != nil {
+                onValidateResult?(result)
+                break
+            }
+            // Updates that arrive after cancellation belong to a dismissed primary inspector.
+            guard isInspectStreamActive else { break }
             if sceneManager.inspectedBlock != result {
                 sceneManager.setInspectedBlock(result)
                 onInspectResult?(result)

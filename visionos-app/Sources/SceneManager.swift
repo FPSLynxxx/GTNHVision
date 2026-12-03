@@ -67,6 +67,7 @@ final class SceneManager: ObservableObject {
     private var pendingByKey: [SubchunkKey: NearSubchunkPacket] = [:]
     private var pendingOrder: [SubchunkKey] = []
     private var collisionTasks: [SubchunkKey: Task<Void, Never>] = [:]
+    private var lastCollisionBuildTime: [SubchunkKey: TimeInterval] = [:]
     private var drainTimer: Timer?
     private var atlasTexture: TextureResource?
     private var atlasContext: CGContext?
@@ -175,7 +176,8 @@ final class SceneManager: ObservableObject {
         translucentMaterial.roughness = .init(floatLiteral: 0.22)
         translucentMaterial.metallic = .init(floatLiteral: 0.0)
         translucentMaterial.blending = .transparent(opacity: .init(scale: 0.62))
-        translucentMaterial.faceCulling = .none
+        // Front-face culling matches Minecraft glass/water & prevents internal glass-on-glass Z-clipping!
+        translucentMaterial.faceCulling = .back
 
         xrayDimmedMaterial.roughness = .init(floatLiteral: 0.95)
         xrayDimmedMaterial.metallic = .init(floatLiteral: 0.0)
@@ -463,6 +465,7 @@ final class SceneManager: ObservableObject {
     func clearWorld() {
         for (_, task) in collisionTasks { task.cancel() }
         collisionTasks.removeAll()
+        lastCollisionBuildTime.removeAll()
         pendingByKey.removeAll()
         pendingOrder.removeAll()
         for (_, entity) in entities {
@@ -669,15 +672,23 @@ final class SceneManager: ObservableObject {
             entities[key] = entity
             targetEntity = entity
         }
-        // Generate exact static mesh collision at background priority; cancelled automatically if superseded or unloaded
-        let meshForCollision = mesh
-        collisionTasks[key] = Task { @MainActor [weak targetEntity] in
-            let shape = await Task.detached(priority: .background) { () -> ShapeResource? in
-                guard !Task.isCancelled else { return nil }
-                return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
-            }.value
-            guard !Task.isCancelled, let shape else { return }
-            targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
+        // Skip expensive static-mesh collision BVH generation on translucent/emissive layers (solid geometry
+        // underneath already captures Tap-to-Inspect) and throttle collision rebuilds to <=1 per 3s per subchunk!
+        let needsCollision = (key.layer != .translucent && key.layer != .emissive)
+        let nowCol = CFAbsoluteTimeGetCurrent()
+        let prevColTime = lastCollisionBuildTime[key] ?? 0
+        if needsCollision && (targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0) {
+            lastCollisionBuildTime[key] = nowCol
+            let meshForCollision = mesh
+            collisionTasks[key] = Task { @MainActor [weak self, weak targetEntity] in
+                let shape = await Task.detached(priority: .background) { () -> ShapeResource? in
+                    guard !Task.isCancelled else { return nil }
+                    return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
+                }.value
+                guard !Task.isCancelled, let shape else { return }
+                self?.collisionTasks.removeValue(forKey: key)
+                targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
+            }
         }
         let newTris = packet.indices.count / 3
         let oldTris = triangleCounts[key] ?? 0
@@ -721,7 +732,9 @@ final class SceneManager: ObservableObject {
         switch xrayFilter {
         case .off:
             switch layer {
-            case .cutout, .gtPipe, .ae2Network:
+            case .cutout, .euPower, .gtPipe, .ae2Network:
+                // GregTech cables/wires/machines (.euPower), pipes (.gtPipe), AE2 cables & plants all require
+                // double-sided alpha cutout so transparent overlays & thin cable faces never render opaque black!
                 return cutoutMaterial
             case .translucent:
                 return translucentMaterial

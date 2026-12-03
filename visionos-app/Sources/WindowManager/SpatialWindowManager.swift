@@ -10,6 +10,8 @@ final class SpatialWindowManager: ObservableObject {
     @Published var activeSnapPreview: SnapCandidate? = nil
     @Published var draggingWindowId: String? = nil
     @Published var resizingWindowId: String? = nil
+    /// Global readability multiplier controlled by the `− / +` buttons on the Spatial Dock toolbar (`0.75x`–`1.60x`).
+    @Published var globalUIScale: CGFloat = 1.0
 
     /// Monotonically incremented only when window structure/placement actually changes,
     /// allowing `SpatialWindowRig.sync(...)` to run in 0.00 ms when the user simply pans/rotates the world.
@@ -29,6 +31,8 @@ final class SpatialWindowManager: ObservableObject {
     private(set) var activeMode: SpatialViewMode = .tabletop
     private var savedModeLayouts: [SpatialViewMode: [String: SpatialWindowPlacement]] = [:]
     private static let persistenceKey = "gtnhvision.spatialLayouts.v3"
+    private static let lockedPersistenceKey = "gtnhvision.lockedElements.v1"
+    private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
 
     /// Physical gap between docked window borders in workspace-local meters (~1.6 cm).
     private let dockGapMeters: Float = 0.016
@@ -73,7 +77,34 @@ final class SpatialWindowManager: ObservableObject {
             )
         }
         loadPersistedLayouts()
+        loadPersistedGlobalScale()
         applySavedLayoutIfPresent(for: .tabletop)
+        loadPersistedLockedElements()
+    }
+
+    // MARK: - Global UI Scale & Custom Renaming
+
+    func adjustGlobalScale(delta: CGFloat) {
+        let next = (globalUIScale + delta).roundedToStep(0.05)
+        globalUIScale = min(max(next, 0.75), 1.60)
+        UserDefaults.standard.set(Double(globalUIScale), forKey: Self.globalScaleKey)
+        recomputeDockedLayout()
+        markLayoutDirty()
+    }
+
+    func resetGlobalScale() {
+        globalUIScale = 1.0
+        UserDefaults.standard.set(1.0, forKey: Self.globalScaleKey)
+        recomputeDockedLayout()
+        markLayoutDirty()
+    }
+
+    func renameWindow(id: String, customTitle: String) {
+        guard let idx = index(of: id) else { return }
+        let trimmed = customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        windows[idx].customTitle = trimmed.isEmpty ? nil : trimmed
+        markLayoutDirty()
+        persistLayouts()
     }
 
     private func markLayoutDirty() {
@@ -167,8 +198,8 @@ final class SpatialWindowManager: ObservableObject {
         } else if wasClosed && windows[idx].dockedTo == nil {
             windows[idx].position = clampPositionIfTabletop(
                 kind.defaultPosition,
-                halfW: windows[idx].halfWidthMeters,
-                halfH: windows[idx].halfHeightMeters
+                halfW: effectiveHalfWidthMeters(for: windows[idx]),
+                halfH: effectiveHalfHeightMeters(for: windows[idx])
             )
         }
         recomputeDockedLayout()
@@ -183,6 +214,7 @@ final class SpatialWindowManager: ObservableObject {
             detachChildren(of: id)
             windows.remove(at: idx)
             markLayoutDirty()
+            persistLayouts()
             return
         }
         let kind = win.kind
@@ -320,19 +352,19 @@ final class SpatialWindowManager: ObservableObject {
     func detachTab(tabId: String) {
         guard let idx = index(of: tabId), let hostId = windows[idx].tabParentId else { return }
         let hostPos = window(id: hostId)?.position ?? windows[idx].kind.defaultPosition
-        let hostHalfW = window(id: hostId)?.halfWidthMeters ?? 0.16
+        let hostHalfW = window(id: hostId).map { effectiveHalfWidthMeters(for: $0) } ?? 0.16
         windows[idx].tabParentId = nil
         windows[idx].dockedTo = nil
         windows[idx].pinMode = .floating
         let offsetPos = SIMD3<Float>(
-            hostPos.x + hostHalfW + windows[idx].halfWidthMeters + 0.035,
+            hostPos.x + hostHalfW + effectiveHalfWidthMeters(for: windows[idx]) + 0.035,
             hostPos.y - 0.02,
             hostPos.z + 0.03
         )
         windows[idx].position = clampPositionIfTabletop(
             offsetPos,
-            halfW: windows[idx].halfWidthMeters,
-            halfH: windows[idx].halfHeightMeters
+            halfW: effectiveHalfWidthMeters(for: windows[idx]),
+            halfH: effectiveHalfHeightMeters(for: windows[idx])
         )
         windows[idx].zOrder = bumpZ()
 
@@ -412,6 +444,7 @@ final class SpatialWindowManager: ObservableObject {
         )
         windows.append(card)
         markLayoutDirty()
+        persistLayouts()
     }
 
     /// 1-tap Duplicate, Lock, and tether directly above `(result.x, result.y, result.z)` in 3D space!
@@ -420,11 +453,13 @@ final class SpatialWindowManager: ObservableObject {
         if let idx = index(of: copyId) {
             windows[idx].title = result.name
             windows[idx].pinnedInspectSnapshot = result
+            windows[idx].validationError = nil
             windows[idx].pinMode = .worldObject(x: result.x, y: result.y, z: result.z)
             windows[idx].isOpen = true
             windows[idx].isMinimized = false
             windows[idx].zOrder = bumpZ()
             markLayoutDirty()
+            persistLayouts()
             return
         }
         let card = SpatialWindow(
@@ -445,6 +480,7 @@ final class SpatialWindowManager: ObservableObject {
         )
         windows.append(card)
         markLayoutDirty()
+        persistLayouts()
     }
 
     /// Refreshes any locked/pinned WAILA copies matching the re-inspected block coordinates.
@@ -455,17 +491,58 @@ final class SpatialWindowManager: ObservableObject {
                snap.x == result.x && snap.y == result.y && snap.z == result.z {
                 windows[i].title = result.name
                 windows[i].pinnedInspectSnapshot = result
+                windows[i].validationError = nil
                 updated = true
             }
         }
         if updated {
             markLayoutDirty()
+            persistLayouts()
         }
+    }
+
+    /// Validates all persisted locked/duplicated WAILA elements against the live GTNH world on connect.
+    func validatePersistedLockedElements(using bridge: BridgeClient) {
+        guard bridge.isConnected else { return }
+        for win in windows where win.isLockedCopy {
+            guard let snap = win.pinnedInspectSnapshot else { continue }
+            bridge.sendValidateRequest(
+                validateId: win.id,
+                x: snap.x,
+                y: snap.y,
+                z: snap.z,
+                expectedName: snap.name
+            )
+        }
+    }
+
+    /// Re-validates one specific locked element (e.g. Retry button on an Invalid card).
+    func validateLockedElement(id: String, using bridge: BridgeClient) {
+        guard let win = window(id: id), let snap = win.pinnedInspectSnapshot else { return }
+        bridge.sendValidateRequest(
+            validateId: win.id,
+            x: snap.x,
+            y: snap.y,
+            z: snap.z,
+            expectedName: snap.name
+        )
+    }
+
+    /// Handles `0x09` validation responses for persisted locked elements without disturbing the primary WAILA stream.
+    func applyValidationResult(_ result: InspectResult) {
+        guard let vid = result.validateId, let idx = index(of: vid) else { return }
+        if result.isValid == false {
+            windows[idx].validationError = result.wailaError ?? "Block is no longer valid at (\(result.x), \(result.y), \(result.z))"
+        } else {
+            windows[idx].validationError = nil
+        }
+        markLayoutDirty()
     }
 
     func clearAllPinnedCopies() {
         windows.removeAll { $0.isLockedCopy }
         markLayoutDirty()
+        persistLayouts()
     }
 
     func focus(id: String) {
@@ -559,7 +636,23 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     func currentScale(for win: SpatialWindow) -> CGFloat {
-        liveScales[win.id] ?? win.userScale
+        (liveScales[win.id] ?? win.userScale) * globalUIScale
+    }
+
+    func effectiveWidthMeters(for win: SpatialWindow) -> Float {
+        Float(win.displayBaseWidthPt * currentScale(for: win)) / SpatialWindow.pointsPerMeter
+    }
+
+    func effectiveHeightMeters(for win: SpatialWindow) -> Float {
+        Float(win.totalBaseHeightPt * currentScale(for: win)) / SpatialWindow.pointsPerMeter
+    }
+
+    func effectiveHalfWidthMeters(for win: SpatialWindow) -> Float {
+        effectiveWidthMeters(for: win) * 0.5
+    }
+
+    func effectiveHalfHeightMeters(for win: SpatialWindow) -> Float {
+        effectiveHeightMeters(for: win) * 0.5
     }
 
     func beginDrag(id: String) {
@@ -611,7 +704,11 @@ final class SpatialWindowManager: ObservableObject {
 
         let win = windows[idx]
         let unclamped = startPos + deltaWorkspace
-        let proposedPos = clampPositionIfTabletop(unclamped, halfW: win.halfWidthMeters, halfH: win.halfHeightMeters)
+        let proposedPos = clampPositionIfTabletop(
+            unclamped,
+            halfW: effectiveHalfWidthMeters(for: win),
+            halfH: effectiveHalfHeightMeters(for: win)
+        )
         let appliedDelta = proposedPos - startPos
 
         livePositions[id] = proposedPos
@@ -619,8 +716,8 @@ final class SpatialWindowManager: ObservableObject {
             if let cStart = dragStartPositions[cid], let cw = window(id: cid) {
                 livePositions[cid] = clampPositionIfTabletop(
                     cStart + appliedDelta,
-                    halfW: cw.halfWidthMeters,
-                    halfH: cw.halfHeightMeters
+                    halfW: effectiveHalfWidthMeters(for: cw),
+                    halfH: effectiveHalfHeightMeters(for: cw)
                 )
             }
         }
@@ -638,8 +735,8 @@ final class SpatialWindowManager: ObservableObject {
             if let cIdx = index(of: cid) {
                 windows[cIdx].position = clampPositionIfTabletop(
                     pos,
-                    halfW: windows[cIdx].halfWidthMeters,
-                    halfH: windows[cIdx].halfHeightMeters
+                    halfW: effectiveHalfWidthMeters(for: windows[cIdx]),
+                    halfH: effectiveHalfHeightMeters(for: windows[cIdx])
                 )
             }
         }
@@ -692,7 +789,10 @@ final class SpatialWindowManager: ObservableObject {
         resizeCorner = corner
         resizeStartScale = windows[idx].userScale
         resizeStartPos = windows[idx].position
-        resizeStartHalfSize = SIMD2<Float>(windows[idx].halfWidthMeters, windows[idx].halfHeightMeters)
+        resizeStartHalfSize = SIMD2<Float>(
+            effectiveHalfWidthMeters(for: windows[idx]),
+            effectiveHalfHeightMeters(for: windows[idx])
+        )
         livePositions.removeAll()
         liveScales.removeAll()
         livePositions[id] = resizeStartPos
@@ -712,8 +812,9 @@ final class SpatialWindowManager: ObservableObject {
 
         liveScales[id] = nextScale
         let win = windows[idx]
-        let newHalfW = Float(win.baseSize.width * nextScale) / SpatialWindow.pointsPerMeter * 0.5
-        let newHalfH = Float(win.totalBaseHeightPt * nextScale) / SpatialWindow.pointsPerMeter * 0.5
+        let effScale = nextScale * globalUIScale
+        let newHalfW = Float(win.baseSize.width * effScale) / SpatialWindow.pointsPerMeter * 0.5
+        let newHalfH = Float(win.totalBaseHeightPt * effScale) / SpatialWindow.pointsPerMeter * 0.5
         let topY = resizeStartPos.y + resizeStartHalfSize.y
 
         let nextCenterX: Float
@@ -734,8 +835,8 @@ final class SpatialWindowManager: ObservableObject {
             if let p = livePositions[id] {
                 windows[idx].position = clampPositionIfTabletop(
                     p,
-                    halfW: windows[idx].halfWidthMeters,
-                    halfH: windows[idx].halfHeightMeters
+                    halfW: effectiveHalfWidthMeters(for: windows[idx]),
+                    halfH: effectiveHalfHeightMeters(for: windows[idx])
                 )
             }
         }
@@ -770,6 +871,11 @@ final class SpatialWindowManager: ObservableObject {
     ) -> SnapCandidate? {
         guard let src = window(id: sourceId) else { return nil }
 
+        let srcW = effectiveWidthMeters(for: src)
+        let srcH = effectiveHeightMeters(for: src)
+        let srcHalfW = srcW * 0.5
+        let srcHalfH = srcH * 0.5
+
         if !src.isLockedCopy && excluding.count == 1 {
             var bestTab: SnapCandidate? = nil
             var bestTabDist: Float = tabMergeRadiusMeters
@@ -778,8 +884,10 @@ final class SpatialWindowManager: ObservableObject {
                 && !target.isLockedCopy
                 && !excluding.contains(target.id) {
                 if abs(proposedPos.z - target.position.z) > 0.22 { continue }
+                let tgtW = effectiveWidthMeters(for: target)
+                let tgtHalfH = effectiveHalfHeightMeters(for: target)
                 let distXY = hypot(proposedPos.x - target.position.x, proposedPos.y - target.position.y)
-                let titleBarY = target.position.y + target.halfHeightMeters - 0.025
+                let titleBarY = target.position.y + tgtHalfH - 0.025
                 let distTitle = hypot(proposedPos.x - target.position.x, proposedPos.y - titleBarY)
                 let d = min(distXY, distTitle)
                 if d < bestTabDist {
@@ -791,7 +899,7 @@ final class SpatialWindowManager: ObservableObject {
                         alignOffset: 0,
                         snappedPosition: target.position,
                         highlightCenter: SIMD3<Float>(target.position.x, titleBarY, target.position.z + 0.008),
-                        highlightSize: SIMD3<Float>(max(0.12, target.widthMeters * 0.92), 0.012, 0.010)
+                        highlightSize: SIMD3<Float>(max(0.12, tgtW * 0.92), 0.012, 0.010)
                     )
                 }
             }
@@ -803,17 +911,21 @@ final class SpatialWindowManager: ObservableObject {
 
         for target in windows where target.isVisibleInSpace && target.pinMode == .floating && !excluding.contains(target.id) {
             if abs(proposedPos.z - target.position.z) > snapMaxZDiffMeters { continue }
-            let sumHalfW = src.halfWidthMeters + target.halfWidthMeters + dockGapMeters
-            let sumHalfH = src.halfHeightMeters + target.halfHeightMeters + dockGapMeters
+            let tgtW = effectiveWidthMeters(for: target)
+            let tgtH = effectiveHeightMeters(for: target)
+            let tgtHalfW = tgtW * 0.5
+            let tgtHalfH = tgtH * 0.5
+            let sumHalfW = srcHalfW + tgtHalfW + dockGapMeters
+            let sumHalfH = srcHalfH + tgtHalfH + dockGapMeters
 
             let rightX = target.position.x + sumHalfW
             let rightDist = abs(proposedPos.x - rightX)
-            let yOverlap = abs(proposedPos.y - target.position.y) <= (src.halfHeightMeters + target.halfHeightMeters + 0.05)
+            let yOverlap = abs(proposedPos.y - target.position.y) <= (srcHalfH + tgtHalfH + 0.05)
             if yOverlap && rightDist < bestDist {
                 bestDist = rightDist
-                let alignedY = alignCrossAxis(srcPos: proposedPos.y, srcHalf: src.halfHeightMeters, dstPos: target.position.y, dstHalf: target.halfHeightMeters)
-                let seamX = target.position.x + target.halfWidthMeters + dockGapMeters * 0.5
-                let seamH = min(src.heightMeters, target.heightMeters) * 0.88
+                let alignedY = alignCrossAxis(srcPos: proposedPos.y, srcHalf: srcHalfH, dstPos: target.position.y, dstHalf: tgtHalfH)
+                let seamX = target.position.x + tgtHalfW + dockGapMeters * 0.5
+                let seamH = min(srcH, tgtH) * 0.88
                 best = SnapCandidate(
                     sourceId: sourceId, targetId: target.id, kind: .edge(.right),
                     alignOffset: alignedY - target.position.y,
@@ -827,9 +939,9 @@ final class SpatialWindowManager: ObservableObject {
             let leftDist = abs(proposedPos.x - leftX)
             if yOverlap && leftDist < bestDist {
                 bestDist = leftDist
-                let alignedY = alignCrossAxis(srcPos: proposedPos.y, srcHalf: src.halfHeightMeters, dstPos: target.position.y, dstHalf: target.halfHeightMeters)
-                let seamX = target.position.x - target.halfWidthMeters - dockGapMeters * 0.5
-                let seamH = min(src.heightMeters, target.heightMeters) * 0.88
+                let alignedY = alignCrossAxis(srcPos: proposedPos.y, srcHalf: srcHalfH, dstPos: target.position.y, dstHalf: tgtHalfH)
+                let seamX = target.position.x - tgtHalfW - dockGapMeters * 0.5
+                let seamH = min(srcH, tgtH) * 0.88
                 best = SnapCandidate(
                     sourceId: sourceId, targetId: target.id, kind: .edge(.left),
                     alignOffset: alignedY - target.position.y,
@@ -841,12 +953,12 @@ final class SpatialWindowManager: ObservableObject {
 
             let topY = target.position.y + sumHalfH
             let topDist = abs(proposedPos.y - topY)
-            let xOverlap = abs(proposedPos.x - target.position.x) <= (src.halfWidthMeters + target.halfWidthMeters + 0.05)
+            let xOverlap = abs(proposedPos.x - target.position.x) <= (srcHalfW + tgtHalfW + 0.05)
             if xOverlap && topDist < bestDist {
                 bestDist = topDist
-                let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: src.halfWidthMeters, dstPos: target.position.x, dstHalf: target.halfWidthMeters)
-                let seamY = target.position.y + target.halfHeightMeters + dockGapMeters * 0.5
-                let seamW = min(src.widthMeters, target.widthMeters) * 0.88
+                let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: srcHalfW, dstPos: target.position.x, dstHalf: tgtHalfW)
+                let seamY = target.position.y + tgtHalfH + dockGapMeters * 0.5
+                let seamW = min(srcW, tgtW) * 0.88
                 best = SnapCandidate(
                     sourceId: sourceId, targetId: target.id, kind: .edge(.top),
                     alignOffset: alignedX - target.position.x,
@@ -860,9 +972,9 @@ final class SpatialWindowManager: ObservableObject {
             let bottomDist = abs(proposedPos.y - bottomY)
             if xOverlap && bottomDist < bestDist {
                 bestDist = bottomDist
-                let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: src.halfWidthMeters, dstPos: target.position.x, dstHalf: target.halfWidthMeters)
-                let seamY = target.position.y - target.halfHeightMeters - dockGapMeters * 0.5
-                let seamW = min(src.widthMeters, target.widthMeters) * 0.88
+                let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: srcHalfW, dstPos: target.position.x, dstHalf: tgtHalfW)
+                let seamY = target.position.y - tgtHalfH - dockGapMeters * 0.5
+                let seamW = min(srcW, tgtW) * 0.88
                 best = SnapCandidate(
                     sourceId: sourceId, targetId: target.id, kind: .edge(.bottom),
                     alignOffset: alignedX - target.position.x,
@@ -895,8 +1007,8 @@ final class SpatialWindowManager: ObservableObject {
                     continue
                 }
                 let src = windows[i]
-                let sumW = src.halfWidthMeters + parent.halfWidthMeters + dockGapMeters
-                let sumH = src.halfHeightMeters + parent.halfHeightMeters + dockGapMeters
+                let sumW = effectiveHalfWidthMeters(for: src) + effectiveHalfWidthMeters(for: parent) + dockGapMeters
+                let sumH = effectiveHalfHeightMeters(for: src) + effectiveHalfHeightMeters(for: parent) + dockGapMeters
                 let expected: SIMD3<Float>
                 switch link.edge {
                 case .right:
@@ -929,7 +1041,8 @@ final class SpatialWindowManager: ObservableObject {
                 pinMode: win.pinMode,
                 isOpen: win.isOpen,
                 isMinimized: win.isMinimized,
-                tabParentId: win.tabParentId
+                tabParentId: win.tabParentId,
+                customTitle: win.customTitle
             )
         }
         savedModeLayouts[activeMode] = snapshot
@@ -951,6 +1064,7 @@ final class SpatialWindowManager: ObservableObject {
                 windows[i].isOpen = p.isOpen
                 windows[i].isMinimized = p.isMinimized
                 windows[i].tabParentId = p.tabParentId
+                windows[i].customTitle = p.customTitle
             }
         }
         return true
@@ -965,6 +1079,24 @@ final class SpatialWindowManager: ObservableObject {
         if let data = try? JSONEncoder().encode(stringKeyed) {
             UserDefaults.standard.set(data, forKey: Self.persistenceKey)
         }
+        let lockedToSave: [PersistedLockedElement] = windows.compactMap { win in
+            guard win.isLockedCopy, let snap = win.pinnedInspectSnapshot else { return nil }
+            return PersistedLockedElement(
+                id: win.id,
+                title: win.title,
+                customTitle: win.customTitle,
+                posX: win.position.x,
+                posY: win.position.y,
+                posZ: win.position.z,
+                userScale: Double(win.userScale),
+                pinMode: win.pinMode,
+                dockedTo: win.dockedTo,
+                snapshot: snap
+            )
+        }
+        if let data = try? JSONEncoder().encode(lockedToSave) {
+            UserDefaults.standard.set(data, forKey: Self.lockedPersistenceKey)
+        }
     }
 
     private func loadPersistedLayouts() {
@@ -977,6 +1109,43 @@ final class SpatialWindowManager: ObservableObject {
                 savedModeLayouts[mode] = v
             }
         }
+    }
+
+    private func loadPersistedGlobalScale() {
+        let saved = UserDefaults.standard.double(forKey: Self.globalScaleKey)
+        if saved >= 0.75 && saved <= 1.60 {
+            globalUIScale = CGFloat(saved)
+        }
+    }
+
+    private func loadPersistedLockedElements() {
+        guard let data = UserDefaults.standard.data(forKey: Self.lockedPersistenceKey),
+              let decoded = try? JSONDecoder().decode([PersistedLockedElement].self, from: data) else {
+            return
+        }
+        for item in decoded {
+            guard index(of: item.id) == nil else { continue }
+            let card = SpatialWindow(
+                id: item.id,
+                kind: .inspector,
+                title: item.title,
+                customTitle: item.customTitle,
+                baseSize: SpatialWindowKind.inspector.baseSize,
+                userScale: min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale),
+                position: item.position,
+                isOpen: true,
+                isMinimized: false,
+                pinMode: item.pinMode,
+                dockedTo: item.dockedTo,
+                tabParentId: nil,
+                activeTabId: nil,
+                pinnedInspectSnapshot: item.snapshot,
+                validationError: nil,
+                zOrder: bumpZ()
+            )
+            windows.append(card)
+        }
+        duplicateCounter = max(duplicateCounter, decoded.count)
     }
 
     // MARK: - Helpers
@@ -1006,5 +1175,11 @@ final class SpatialWindowManager: ObservableObject {
     private func bumpZ() -> Int {
         nextZOrder += 1
         return nextZOrder
+    }
+}
+
+private extension CGFloat {
+    func roundedToStep(_ step: CGFloat) -> CGFloat {
+        (self / step).rounded() * step
     }
 }

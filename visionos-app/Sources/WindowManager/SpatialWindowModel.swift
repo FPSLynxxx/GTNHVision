@@ -158,6 +158,7 @@ struct SpatialWindowPlacement: Equatable, Codable {
     var isOpen: Bool
     var isMinimized: Bool
     var tabParentId: String?
+    var customTitle: String? = nil
 
     var position: SIMD3<Float> {
         SIMD3<Float>(posX, posY, posZ)
@@ -170,7 +171,8 @@ struct SpatialWindowPlacement: Equatable, Codable {
         pinMode: SpatialPinMode,
         isOpen: Bool,
         isMinimized: Bool,
-        tabParentId: String?
+        tabParentId: String?,
+        customTitle: String? = nil
     ) {
         self.posX = position.x
         self.posY = position.y
@@ -181,6 +183,26 @@ struct SpatialWindowPlacement: Equatable, Codable {
         self.isOpen = isOpen
         self.isMinimized = isMinimized
         self.tabParentId = tabParentId
+        self.customTitle = customTitle
+    }
+}
+
+/// Persisted snapshot of a duplicated & locked WAILA element so it survives app restarts & updates,
+/// and automatically re-validates against the live GTNH world on reconnect.
+struct PersistedLockedElement: Equatable, Codable {
+    let id: String
+    var title: String
+    var customTitle: String?
+    var posX: Float
+    var posY: Float
+    var posZ: Float
+    var userScale: Double
+    var pinMode: SpatialPinMode
+    var dockedTo: DockLink?
+    var snapshot: InspectResult
+
+    var position: SIMD3<Float> {
+        SIMD3<Float>(posX, posY, posZ)
     }
 }
 
@@ -260,6 +282,8 @@ struct SpatialWindow: Identifiable, Equatable {
     let id: String
     let kind: SpatialWindowKind
     var title: String
+    /// Optional user-assigned custom name (persisted across restarts & updates).
+    var customTitle: String? = nil
     var baseSize: CGSize
     var userScale: CGFloat
     var position: SIMD3<Float>
@@ -271,7 +295,16 @@ struct SpatialWindow: Identifiable, Equatable {
     var activeTabId: String? = nil
     /// Non-nil for duplicated & locked WAILA instances (independent of the primary live WAILA Inspector).
     var pinnedInspectSnapshot: InspectResult? = nil
+    /// Non-nil when a persisted locked element failed live validation (e.g. target block was broken/changed).
+    var validationError: String? = nil
     var zOrder: Int
+
+    var displayTitle: String {
+        if let c = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        return title
+    }
 
     var isLockedCopy: Bool {
         pinnedInspectSnapshot != nil

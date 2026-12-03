@@ -501,6 +501,52 @@
     image-rendering: crisp-edges;
     image-rendering: pixelated;
   }
+  .pinned-3d-card.invalid-card {
+    border-color: rgba(255, 69, 58, 0.85);
+  }
+  .pinned-3d-card.invalid-card .pinned-3d-header {
+    background: rgba(255, 69, 58, 0.22);
+  }
+  .invalid-banner {
+    width: 100%;
+    padding: 10px;
+    border-radius: 12px;
+    background: rgba(255, 69, 58, 0.14);
+    border: 1px solid rgba(255, 69, 58, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .invalid-banner-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #fff;
+  }
+  .invalid-banner-reason {
+    font-size: 11px;
+    color: var(--accent-orange);
+    line-height: 1.35;
+  }
+  .win-rename-input {
+    width: 145px !important;
+    padding: 3px 7px !important;
+    font-size: 12px !important;
+    border-radius: 7px !important;
+  }
+  .scale-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .scale-group .dock-btn {
+    padding: 5px 8px;
+    min-width: 28px;
+    justify-content: center;
+  }
+  #dock-scale-reset {
+    min-width: 44px;
+    font-variant-numeric: tabular-nums;
+  }
 
   /* Optional Atlas Inspector Drawer */
   #atlas-modal {
@@ -563,9 +609,16 @@
     <span class="dock-badge" id="dock-alert-badge" style="display:none;">0</span>
   </button>
 
+  <span class="pill-sep"></span>
+  <div class="scale-group" title="Scale all UI elements & text">
+    <button class="dock-btn" id="dock-scale-down" title="Decrease global UI scale">−</button>
+    <button class="dock-btn" id="dock-scale-reset" title="Reset global UI scale to 100%">100%</button>
+    <button class="dock-btn" id="dock-scale-up" title="Increase global UI scale">+</button>
+  </div>
+
   <div class="dock-menu-wrap" id="dock-pins-wrap" style="display:none;">
     <button class="dock-btn" id="dock-btn-pins" style="color:var(--accent-cyan);">
-      📍 <span id="dock-pins-count">0</span>
+      🔒 <span id="dock-pins-count">0</span>
     </button>
     <div class="dock-dropdown" id="dock-pins-menu"></div>
   </div>
@@ -739,7 +792,7 @@ const mats = {
   torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, vertexColors: true, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
   dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, vertexColors: true }),
   emissive: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
-  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.62, depthWrite: false, vertexColors: true, side: THREE.DoubleSide }),
+  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.62, depthWrite: false, vertexColors: true, side: THREE.FrontSide }),
   xrayDimmed: new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0.0, transparent: true, opacity: 0.12, depthWrite: false, vertexColors: true }),
   infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
 };
@@ -793,7 +846,7 @@ const state = {
 
 function materialForLayer(layer) {
   if (state.xray === 'All') {
-    if (layer === 1 || layer === 4 || layer === 5) return mats.cutout;
+    if (layer === 1 || layer === 3 || layer === 4 || layer === 5) return mats.cutout;
     if (layer === 2) return mats.translucent;
     if (layer === 6) return mats.emissive;
     if (layer === 7) return mats.shaded;
@@ -940,11 +993,15 @@ const WIN_DEFS = {
 };
 
 const STORAGE_KEY = 'gtnhvision.preview.layouts.v2';
+const LOCKED_STORAGE_KEY = 'gtnhvision.preview.lockedElements.v1';
+const SCALE_STORAGE_KEY = 'gtnhvision.preview.globalScale.v1';
 
 class PreviewWindowManager {
   constructor() {
     this.mode = 'tabletop';
     this.saved = this.loadStorage();
+    this.globalScale = this.loadGlobalScale();
+    this.editingTitleId = null;
     this.zCounter = 35;
     this.windows = this.defaultWindows();
     this.applySavedForMode('tabletop');
@@ -956,12 +1013,52 @@ class PreviewWindowManager {
     this.wireGlobalPointer();
   }
 
+  loadGlobalScale() {
+    try {
+      const v = parseFloat(localStorage.getItem(SCALE_STORAGE_KEY) || '1');
+      return Number.isFinite(v) && v >= 0.75 && v <= 1.60 ? v : 1.0;
+    } catch { return 1.0; }
+  }
+
+  adjustGlobalScale(delta) {
+    const next = Math.round((this.globalScale + delta) * 20) / 20;
+    this.globalScale = Math.max(0.75, Math.min(1.60, next));
+    try { localStorage.setItem(SCALE_STORAGE_KEY, String(this.globalScale)); } catch {}
+    this.recomputeDocks();
+    this.renderAll();
+    applyGlobalScaleToPinnedCards();
+  }
+
+  resetGlobalScale() {
+    this.globalScale = 1.0;
+    try { localStorage.setItem(SCALE_STORAGE_KEY, '1'); } catch {}
+    this.recomputeDocks();
+    this.renderAll();
+    applyGlobalScaleToPinnedCards();
+  }
+
+  renameWindow(id, customTitle) {
+    const trimmed = String(customTitle || '').trim();
+    this.windows[id].customTitle = trimmed || null;
+    this.editingTitleId = null;
+    this.persist();
+    this.renderAll();
+  }
+
+  displayTitle(win) {
+    return (win.customTitle && win.customTitle.trim()) ? win.customTitle.trim() : WIN_DEFS[win.id].title;
+  }
+
+  effectiveScale(win) {
+    return win.scale * this.globalScale;
+  }
+
   defaultWindows() {
     const W = window.innerWidth;
     return {
-      controls:  { id: 'controls',  x: 20,  y: 72,  scale: 1.0, isOpen: true,  isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'controls',  z: 31 },
-      inspector: { id: 'inspector', x: Math.max(360, W - 444), y: 72,  scale: 1.0, isOpen: false, isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'inspector', z: 32 },
-      alerts:    { id: 'alerts',    x: Math.max(360, W - 334), y: 396, scale: 1.0, isOpen: false, isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'alerts',    z: 33 },
+      controls:  { id: 'controls',  x: 20,  y: 72,  scale: 1.0, customTitle: null, isOpen: true,  isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'controls',  z: 31 },
+      inspector: { id: 'inspector', x: Math.max(360, W - 444), y: 72,  scale: 1.0, customTitle: null, isOpen: false, isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'inspector', z: 32 },
+      alerts:    { id: 'alerts',    x: Math.max(360, W - 334), y: 396, scale: 1.0, customTitle: null, isOpen: false, isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'alerts',    z: 33 },
     };
   }
 
@@ -1001,7 +1098,8 @@ class PreviewWindowManager {
 
   dims(win) {
     const d = WIN_DEFS[win.id];
-    return { w: d.baseW * win.scale, h: (d.baseH + 42) * win.scale };
+    const eff = this.effectiveScale(win);
+    return { w: d.baseW * eff, h: (d.baseH + 42) * eff };
   }
 
   isVisible(win) {
@@ -1320,7 +1418,7 @@ class PreviewWindowManager {
           el.style.width = `${nd.w}px`;
           el.style.height = `${nd.h}px`;
           const inner = el.querySelector('.spatial-window-inner');
-          if (inner) inner.style.transform = `scale(${nextScale})`;
+          if (inner) inner.style.transform = `scale(${this.effectiveScale(w)})`;
         }
       }
     });
@@ -1390,23 +1488,36 @@ class PreviewWindowManager {
     badge.style.display = state.alerts.length > 0 ? 'inline-flex' : 'none';
     badge.textContent = String(state.alerts.length);
 
+    const scaleLbl = document.getElementById('dock-scale-reset');
+    if (scaleLbl) {
+      scaleLbl.textContent = `${Math.round(this.globalScale * 100)}%`;
+      scaleLbl.style.color = Math.abs(this.globalScale - 1.0) > 0.01 ? 'var(--accent-cyan)' : '#fff';
+    }
+    const downBtn = document.getElementById('dock-scale-down');
+    if (downBtn) downBtn.disabled = this.globalScale <= 0.76;
+    const upBtn = document.getElementById('dock-scale-up');
+    if (upBtn) upBtn.disabled = this.globalScale >= 1.59;
+
     const pinsWrap = document.getElementById('dock-pins-wrap');
     const pinCount = state.pinnedCopies.size;
     pinsWrap.style.display = pinCount > 0 ? 'block' : 'none';
     document.getElementById('dock-pins-count').textContent = String(pinCount);
+    const hasInvalid = Array.from(state.pinnedCopies.values()).some(it => !!it.validationError);
+    document.getElementById('dock-btn-pins').style.color = hasInvalid ? 'var(--accent-orange)' : 'var(--accent-cyan)';
     const pinsMenu = document.getElementById('dock-pins-menu');
     pinsMenu.innerHTML = '';
     for (const [pid, item] of state.pinnedCopies.entries()) {
       const b = document.createElement('button');
       b.className = 'danger-item';
-      b.textContent = `✕ ${item.result.name}`;
+      const lbl = item.customTitle || item.result.name;
+      b.textContent = item.validationError ? `⚠ Remove Invalid: ${lbl}` : `✕ ${lbl}`;
       b.onclick = () => { removePinnedCopy(pid); pinsMenu.classList.remove('open'); };
       pinsMenu.appendChild(b);
     }
     if (pinCount > 0) {
       const clr = document.createElement('button');
       clr.className = 'danger-item';
-      clr.textContent = '🗑 Clear All 3D Pins';
+      clr.textContent = '🗑 Close All Locked WAILA Cards';
       clr.onclick = () => { clearAllPinnedCopies(); pinsMenu.classList.remove('open'); };
       pinsMenu.appendChild(clr);
     }
@@ -1414,6 +1525,8 @@ class PreviewWindowManager {
 
   renderStatusBar() {
     const root = document.getElementById('status-bar-root');
+    root.style.transform = `translateX(-50%) scale(${this.globalScale})`;
+    root.style.transformOrigin = 'top center';
     root.innerHTML = '';
     for (const w of Object.values(this.windows)) {
       if (!this.isVisible(w) || w.pinMode !== 'statusBar') continue;
@@ -1494,13 +1607,13 @@ class PreviewWindowManager {
       inner.className = 'spatial-window-inner';
       inner.style.width = `${d.baseW}px`;
       inner.style.height = `${d.baseH + 42}px`;
-      inner.style.transform = `scale(${w.scale})`;
+      inner.style.transform = `scale(${this.effectiveScale(w)})`;
 
       // Title bar
       const tb = document.createElement('div');
       tb.className = 'win-titlebar';
       tb.addEventListener('pointerdown', (e) => {
-        if (e.target.closest('button') || e.target.closest('.win-tab-pill')) return;
+        if (e.target.closest('button') || e.target.closest('input') || e.target.closest('.win-tab-pill')) return;
         this.focus(w.id);
         const wasDockedChild = !!w.dockedTo;
         const cluster = wasDockedChild ? new Set([w.id]) : this.collectSubtree(w.id);
@@ -1515,7 +1628,7 @@ class PreviewWindowManager {
         for (const m of members) {
           const pill = document.createElement('div');
           pill.className = 'win-tab-pill' + (m.id === active.id ? ' active' : '');
-          pill.innerHTML = `<span>${WIN_DEFS[m.id].icon} ${WIN_DEFS[m.id].short}</span>`;
+          pill.innerHTML = `<span>${WIN_DEFS[m.id].icon} ${escapeHtml(m.customTitle || WIN_DEFS[m.id].short)}</span>`;
           pill.onclick = () => this.selectTab(w.id, m.id);
           if (m.id !== w.id) {
             const pop = document.createElement('span');
@@ -1528,11 +1641,41 @@ class PreviewWindowManager {
           strip.appendChild(pill);
         }
         tb.appendChild(strip);
+      } else if (this.editingTitleId === w.id) {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'win-rename-input';
+        inp.value = w.customTitle || WIN_DEFS[w.id].title;
+        inp.placeholder = 'Custom name';
+        inp.onkeydown = (ev) => {
+          if (ev.key === 'Enter') this.renameWindow(w.id, inp.value);
+          else if (ev.key === 'Escape') { this.editingTitleId = null; this.renderAll(); }
+        };
+        const saveBtn = document.createElement('button');
+        saveBtn.className = 'win-chrome-btn cyan-btn';
+        saveBtn.textContent = '✓';
+        saveBtn.title = 'Save name';
+        saveBtn.onclick = () => this.renameWindow(w.id, inp.value);
+        const cancelBtn = document.createElement('button');
+        cancelBtn.className = 'win-chrome-btn';
+        cancelBtn.textContent = '✕';
+        cancelBtn.title = 'Cancel';
+        cancelBtn.onclick = () => { this.editingTitleId = null; this.renderAll(); };
+        tb.appendChild(inp);
+        tb.appendChild(saveBtn);
+        tb.appendChild(cancelBtn);
+        setTimeout(() => { inp.focus(); inp.select(); }, 0);
       } else {
         const title = document.createElement('div');
         title.className = 'win-title-text';
-        title.innerHTML = `<span style="color:var(--accent-cyan);margin-right:5px;">${d.icon}</span>${d.title}`;
+        title.innerHTML = `<span style="color:var(--accent-cyan);margin-right:5px;">${d.icon}</span>${escapeHtml(this.displayTitle(w))}`;
         tb.appendChild(title);
+        const renameBtn = document.createElement('button');
+        renameBtn.className = 'win-chrome-btn';
+        renameBtn.textContent = '✎';
+        renameBtn.title = 'Rename element';
+        renameBtn.onclick = () => { this.editingTitleId = w.id; this.renderAll(); };
+        tb.appendChild(renameBtn);
         if (w.dockedTo) {
           const undockBtn = document.createElement('button');
           undockBtn.className = 'win-chrome-btn cyan-btn';
@@ -1811,9 +1954,76 @@ function buildAlertsBody() {
 }
 
 // ============================================================================
-// 5. Multi-Instance 3D Pinned Machine Cards + Cyan Tether Lines
+// 5. Persisted Multi-Instance Locked / 3D Pinned Machine Cards + Validation
 // ============================================================================
 let lockedCopySeq = 0;
+
+function persistPinnedCopies() {
+  const arr = [];
+  for (const item of state.pinnedCopies.values()) {
+    arr.push({
+      id: item.id,
+      result: item.result,
+      floatingLocked: !!item.floatingLocked,
+      customTitle: item.customTitle || null,
+      x: item.x,
+      y: item.y,
+    });
+  }
+  try { localStorage.setItem(LOCKED_STORAGE_KEY, JSON.stringify(arr)); } catch {}
+}
+
+function loadPersistedPinnedCopies() {
+  try {
+    const raw = localStorage.getItem(LOCKED_STORAGE_KEY);
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return;
+    for (const saved of arr) {
+      if (!saved || !saved.id || !saved.result) continue;
+      const el = document.createElement('div');
+      el.className = 'pinned-3d-card';
+      document.getElementById('pinned-3d-layer').appendChild(el);
+      const item = {
+        id: saved.id,
+        result: saved.result,
+        el,
+        floatingLocked: !!saved.floatingLocked,
+        customTitle: saved.customTitle || null,
+        validationError: null,
+        editingTitle: false,
+        x: typeof saved.x === 'number' ? saved.x : 80,
+        y: typeof saved.y === 'number' ? saved.y : 420,
+      };
+      state.pinnedCopies.set(saved.id, item);
+      renderPinnedCard(item);
+    }
+    lockedCopySeq = Math.max(lockedCopySeq, arr.length);
+    wm.renderDockPill();
+  } catch {}
+}
+
+function validateAllPinnedCopies() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  for (const item of state.pinnedCopies.values()) {
+    const r = item.result;
+    sendInspectMessage({ validateId: item.id, x: r.x, y: r.y, z: r.z, expectedName: r.name || '' });
+  }
+}
+
+function validateSinglePinnedCopy(id) {
+  const item = state.pinnedCopies.get(id);
+  if (!item || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const r = item.result;
+  sendInspectMessage({ validateId: item.id, x: r.x, y: r.y, z: r.z, expectedName: r.name || '' });
+}
+
+function applyGlobalScaleToPinnedCards() {
+  for (const item of state.pinnedCopies.values()) {
+    renderPinnedCard(item);
+  }
+}
+
 function pinInspectorCopyIn3D(result, floatingLocked = false) {
   const id = floatingLocked
     ? `lock-${result.x}-${result.y}-${result.z}-${++lockedCopySeq}`
@@ -1823,42 +2033,109 @@ function pinInspectorCopyIn3D(result, floatingLocked = false) {
     const el = document.createElement('div');
     el.className = 'pinned-3d-card';
     document.getElementById('pinned-3d-layer').appendChild(el);
-    item = { id, result, el, floatingLocked, x: Math.max(40, window.innerWidth - 360 - (lockedCopySeq % 4) * 28), y: 420 + (lockedCopySeq % 4) * 32 };
+    item = {
+      id,
+      result,
+      el,
+      floatingLocked,
+      customTitle: null,
+      validationError: null,
+      editingTitle: false,
+      x: Math.max(40, window.innerWidth - 360 - (lockedCopySeq % 4) * 28),
+      y: 420 + (lockedCopySeq % 4) * 32,
+    };
     state.pinnedCopies.set(id, item);
   } else {
     item.result = result;
+    item.validationError = null;
   }
   renderPinnedCard(item);
+  persistPinnedCopies();
   wm.renderDockPill();
 }
 
 function renderPinnedCard(item) {
   const r = item.result;
   const hasImg = typeof r.wailaImage === 'string' && r.wailaImage.length > 0;
+  const titleText = (item.customTitle && item.customTitle.trim()) ? item.customTitle.trim() : r.name;
+  const isInvalid = !!item.validationError;
+  const sc = wm ? wm.globalScale : 1.0;
+
+  item.el.className = 'pinned-3d-card' + (isInvalid ? ' invalid-card' : '');
+  const headerTitleHtml = item.editingTitle
+    ? `<input type="text" class="win-rename-input" data-act="rename-input" value="${escapeHtml(titleText)}" />
+       <button class="win-chrome-btn cyan-btn" data-act="rename-save" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Save name">✓</button>
+       <button class="win-chrome-btn" data-act="rename-cancel" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Cancel">✕</button>`
+    : `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(titleText)}</span>
+       <button class="win-chrome-btn" data-act="rename" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Rename card">✎</button>`;
+
+  const bodyHtml = isInvalid
+    ? `<div class="invalid-banner">
+         <div class="invalid-banner-title">⛔ Pinned Block Invalid</div>
+         <div class="invalid-banner-reason">${escapeHtml(item.validationError)}</div>
+         <div class="row" style="gap:6px;">
+           <button class="small cyan" data-act="retry" style="flex:1;">↻ Retry</button>
+           <button class="small danger" data-act="remove" style="flex:1;">🗑 Remove</button>
+         </div>
+       </div>`
+    : (hasImg
+        ? `<img src="data:image/png;base64,${r.wailaImage}" alt="Locked WAILA" />`
+        : `<div style="font-size:11px;color:var(--text-secondary);">No WAILA image</div>`);
+
   item.el.innerHTML = `
     <div class="pinned-3d-header" style="${item.floatingLocked ? 'cursor:grab;' : ''}">
-      <span style="color:var(--accent-cyan);">${item.floatingLocked ? '🔒' : '📍'}</span>
-      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.name)}</span>
+      <span style="color:${isInvalid ? 'var(--accent-red)' : 'var(--accent-cyan)'};">${isInvalid ? '⚠' : (item.floatingLocked ? '🔒' : '📍')}</span>
+      ${headerTitleHtml}
       <span style="font-size:10px;color:var(--text-secondary);font-family:monospace;">${r.x},${r.y},${r.z}</span>
       <button class="win-chrome-btn cyan-btn" data-act="toggle-tether" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Toggle 3D tether vs floating">${item.floatingLocked ? '📍' : '🔓'}</button>
-      <button class="win-chrome-btn close-btn" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;">✕</button>
+      <button class="win-chrome-btn close-btn" data-act="close" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;">✕</button>
     </div>
     <div class="pinned-3d-body">
-      ${hasImg ? `<img src="data:image/png;base64,${r.wailaImage}" alt="Locked WAILA" />` : `<div style="font-size:11px;color:var(--text-secondary);">No WAILA image</div>`}
+      ${bodyHtml}
     </div>
   `;
+
+  if (item.editingTitle) {
+    const inp = item.el.querySelector('[data-act="rename-input"]');
+    const commit = () => {
+      item.customTitle = inp.value.trim() || null;
+      item.editingTitle = false;
+      renderPinnedCard(item);
+      persistPinnedCopies();
+      wm.renderDockPill();
+    };
+    inp.onkeydown = (ev) => {
+      if (ev.key === 'Enter') commit();
+      else if (ev.key === 'Escape') { item.editingTitle = false; renderPinnedCard(item); }
+    };
+    item.el.querySelector('[data-act="rename-save"]').onclick = commit;
+    item.el.querySelector('[data-act="rename-cancel"]').onclick = () => { item.editingTitle = false; renderPinnedCard(item); };
+    setTimeout(() => { inp.focus(); inp.select(); }, 0);
+  } else {
+    const rn = item.el.querySelector('[data-act="rename"]');
+    if (rn) rn.onclick = () => { item.editingTitle = true; renderPinnedCard(item); };
+  }
+
+  const retryBtn = item.el.querySelector('[data-act="retry"]');
+  if (retryBtn) retryBtn.onclick = () => validateSinglePinnedCopy(item.id);
+  const removeBtn = item.el.querySelector('[data-act="remove"]');
+  if (removeBtn) removeBtn.onclick = () => removePinnedCopy(item.id);
+
   item.el.querySelector('[data-act="toggle-tether"]').onclick = () => {
     item.floatingLocked = !item.floatingLocked;
     renderPinnedCard(item);
+    persistPinnedCopies();
   };
-  item.el.querySelector('.close-btn').onclick = () => removePinnedCopy(item.id);
+  item.el.querySelector('[data-act="close"]').onclick = () => removePinnedCopy(item.id);
+
   if (item.floatingLocked) {
-    item.el.style.transform = 'none';
+    item.el.style.transformOrigin = 'top left';
+    item.el.style.transform = `scale(${sc})`;
     item.el.style.left = `${item.x}px`;
     item.el.style.top = `${item.y}px`;
     const hdr = item.el.querySelector('.pinned-3d-header');
     hdr.onpointerdown = (ev) => {
-      if (ev.target.closest('button')) return;
+      if (ev.target.closest('button') || ev.target.closest('input')) return;
       const sx = ev.clientX, sy = ev.clientY, ox = item.x, oy = item.y;
       const onMove = (me) => {
         item.x = Math.max(8, ox + me.clientX - sx);
@@ -1866,12 +2143,17 @@ function renderPinnedCard(item) {
         item.el.style.left = `${item.x}px`;
         item.el.style.top = `${item.y}px`;
       };
-      const onUp = () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        persistPinnedCopies();
+      };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     };
   } else {
-    item.el.style.transform = 'translate(-50%, -100%)';
+    item.el.style.transformOrigin = 'bottom center';
+    item.el.style.transform = `translate(-50%, -100%) scale(${sc})`;
   }
 }
 
@@ -1880,6 +2162,7 @@ function removePinnedCopy(id) {
   if (item) {
     item.el.remove();
     state.pinnedCopies.delete(id);
+    persistPinnedCopies();
     wm.renderDockPill();
   }
 }
@@ -1887,6 +2170,7 @@ function removePinnedCopy(id) {
 function clearAllPinnedCopies() {
   for (const item of state.pinnedCopies.values()) item.el.remove();
   state.pinnedCopies.clear();
+  persistPinnedCopies();
   wm.renderDockPill();
 }
 
@@ -1996,9 +2280,13 @@ renderer.domElement.addEventListener('pointerup', (e) => {
 
 // Wire Dock Pill buttons & dropdowns
 const wm = new PreviewWindowManager();
+loadPersistedPinnedCopies();
 document.getElementById('dock-btn-controls').onclick = () => wm.toggle('controls');
 document.getElementById('dock-btn-inspector').onclick = () => wm.toggle('inspector');
 document.getElementById('dock-btn-alerts').onclick = () => wm.toggle('alerts');
+document.getElementById('dock-scale-down').onclick = () => wm.adjustGlobalScale(-0.10);
+document.getElementById('dock-scale-reset').onclick = () => wm.resetGlobalScale();
+document.getElementById('dock-scale-up').onclick = () => wm.adjustGlobalScale(0.10);
 document.getElementById('dock-btn-presets').onclick = (e) => {
   e.stopPropagation();
   document.getElementById('dock-pins-menu').classList.remove('open');
@@ -2050,6 +2338,7 @@ function connectWS() {
     clearSceneMeshes();
     state.connected = true;
     wm.renderAll();
+    validateAllPinnedCopies();
   };
   ws.onclose = () => { state.connected = false; wm.renderAll(); };
   ws.onerror = () => { state.connected = false; wm.renderAll(); };
@@ -2236,18 +2525,32 @@ function handleBinaryFrame(buf) {
     } catch {}
 
   } else if (msgType === 0x09) {
-    if (!state.inspectStreamActive) return;
     const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
     try {
       const r = JSON.parse(jsonStr);
+      if (r.validateId) {
+        const item = state.pinnedCopies.get(r.validateId);
+        if (item) {
+          item.validationError = r.isValid === false ? (r.wailaError || `Block is no longer valid at (${r.x}, ${r.y}, ${r.z})`) : null;
+          renderPinnedCard(item);
+          wm.renderDockPill();
+        }
+        return;
+      }
+      if (!state.inspectStreamActive) return;
       state.inspected = r;
       selectionBox.position.set(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z);
       selectionBox.visible = true;
-      const pinId = `pin-${r.x}-${r.y}-${r.z}`;
-      if (state.pinnedCopies.has(pinId)) {
-        state.pinnedCopies.get(pinId).result = r;
-        renderPinnedCard(state.pinnedCopies.get(pinId));
+      let updatedPinned = false;
+      for (const item of state.pinnedCopies.values()) {
+        if (item.result.x === r.x && item.result.y === r.y && item.result.z === r.z) {
+          item.result = r;
+          item.validationError = null;
+          renderPinnedCard(item);
+          updatedPinned = true;
+        }
       }
+      if (updatedPinned) persistPinnedCopies();
       wm.renderAll();
     } catch {}
 

@@ -155,6 +155,10 @@ struct InspectResult: Codable, Equatable {
     let wailaImageHeight: Int?
     /// Reason the tooltip capture failed, when it actually failed.
     let wailaError: String?
+    /// Optional correlation ID for persisted locked-element validation (`nil` for primary WAILA stream).
+    let validateId: String?
+    /// Optional validation result (`true` = block still exists/matches, `false` = removed/changed/unloaded).
+    let isValid: Bool?
 }
 
 enum WireDecoder {
@@ -359,6 +363,24 @@ enum WireDecoder {
     /// Stops the active WAILA tooltip stream (`{"cancel":true}` on the inspect request type).
     static func encodeInspectCancel() -> Data {
         let json = Data(#"{"cancel":true}"#.utf8)
+        var frame = Data(capacity: 5 + json.count)
+        frame.append(WireMsgType.inspectRequest.rawValue)
+        frame.appendLE(UInt32(json.count))
+        frame.append(json)
+        return frame
+    }
+
+    static func encodeValidateRequest(validateId: String, x: Int, y: Int, z: Int, expectedName: String) -> Data? {
+        struct ValidatePayload: Codable {
+            let validateId: String
+            let x: Int
+            let y: Int
+            let z: Int
+            let expectedName: String
+        }
+        guard let json = try? JSONEncoder().encode(
+            ValidatePayload(validateId: validateId, x: x, y: y, z: z, expectedName: expectedName)
+        ) else { return nil }
         var frame = Data(capacity: 5 + json.count)
         frame.append(WireMsgType.inspectRequest.rawValue)
         frame.appendLE(UInt32(json.count))

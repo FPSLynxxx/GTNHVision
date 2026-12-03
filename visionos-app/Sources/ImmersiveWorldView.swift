@@ -188,6 +188,15 @@ struct ImmersiveWorldView: View {
             bridge.onInspectResult = { result in
                 windowManager.updatePinnedCopiesIfMatching(result)
             }
+            bridge.onValidateResult = { result in
+                windowManager.applyValidationResult(result)
+            }
+            bridge.onConnected = {
+                windowManager.validatePersistedLockedElements(using: bridge)
+            }
+            if bridge.isConnected {
+                windowManager.validatePersistedLockedElements(using: bridge)
+            }
             windowManager.onRecenterWorkspace = {
                 recenterWorkspaceToHead(immediate: false)
             }
