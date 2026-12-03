@@ -122,7 +122,11 @@ struct InspectorCardView: View {
         } else if let error = result.wailaError {
             unavailable(systemImage: "exclamationmark.triangle", text: "WAILA capture failed: \(error)")
         } else if result.wailaImage == nil {
-            unavailable(systemImage: nil, text: "Waiting for 1:1 WAILA tooltip…")
+            if isLockedCopy {
+                lockedFallbackSummary
+            } else {
+                unavailable(systemImage: nil, text: "Waiting for 1:1 WAILA tooltip…")
+            }
         } else if let decoded {
             if let image = decoded.image {
                 pixelImage(image)
@@ -132,6 +136,61 @@ struct InspectorCardView: View {
         } else {
             unavailable(systemImage: nil, text: "Loading WAILA tooltip…")
         }
+    }
+
+    private var lockedFallbackSummary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "cube.transparent")
+                    .font(.headline)
+                    .foregroundStyle(Color.cyan)
+                Text(result.name)
+                    .font(.headline)
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let onRetryValidation {
+                    Button(action: onRetryValidation) {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.black)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(Color.cyan)
+                    .hoverEffect(.highlight)
+                }
+            }
+            if !result.status.isEmpty {
+                Text(result.status)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .lineLimit(2)
+            }
+            if !result.euText.isEmpty {
+                Text(result.euText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.yellow)
+            }
+            if !result.progressText.isEmpty {
+                Text(result.progressText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.green)
+            }
+            HStack(spacing: 6) {
+                ProgressView()
+                    .scaleEffect(0.75)
+                Text("Refreshing live 1:1 WAILA tooltip…")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            }
+            .padding(.top, 2)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func invalidElementBanner(reason: String) -> some View {

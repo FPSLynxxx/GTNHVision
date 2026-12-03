@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +58,7 @@ public final class WailaCaptureEngine {
         return thread;
     });
     private final AtomicBoolean encoding = new AtomicBoolean();
+    private final ConcurrentLinkedQueue<Request> pinnedQueue = new ConcurrentLinkedQueue<>();
     private volatile Request active;
     private Api api;
     private boolean apiInitFailed = false;
@@ -65,12 +67,19 @@ public final class WailaCaptureEngine {
     private long nextCapture;
 
     public synchronized void request(World world, int x, int y, int z, String json, LanWebSocketServer server) {
-        active = new Request(world, x, y, z, json, server);
+        active = new Request(world, x, y, z, json, server, false);
         nextCapture = 0;
+    }
+
+    /** Enqueues a one-shot 1:1 WAILA capture for a persisted/pinned card without disturbing the primary live inspector. */
+    public void requestOneShot(World world, int x, int y, int z, String json, LanWebSocketServer server) {
+        if (world == null || server == null || pinnedQueue.size() >= 32) return;
+        pinnedQueue.offer(new Request(world, x, y, z, json, server, true));
     }
 
     public synchronized void cancel() {
         active = null;
+        pinnedQueue.clear();
     }
 
     public void shutdown() {
@@ -107,11 +116,16 @@ public final class WailaCaptureEngine {
 
     /** Called on Minecraft's render thread (RenderTickEvent.Phase.END). */
     public void onRender() {
-        Request request = active;
         Minecraft mc = Minecraft.getMinecraft();
+        Request oneShot = pinnedQueue.peek();
+        Request request = (oneShot != null) ? oneShot : active;
         if (request == null || mc == null || mc.thePlayer == null || mc.theWorld != request.world || !request.server.hasClients()) {
-            if (request != null) cancel();
-            if (hasAllocatedFbo) {
+            if (oneShot != null) {
+                pinnedQueue.poll();
+            } else if (request != null) {
+                cancel();
+            }
+            if (active == null && pinnedQueue.isEmpty() && hasAllocatedFbo) {
                 hasAllocatedFbo = false;
                 try {
                     OffscreenGlCaptureShim.release();
@@ -120,8 +134,13 @@ public final class WailaCaptureEngine {
             return;
         }
         long now = System.nanoTime();
-        if (now < nextCapture || !encoding.compareAndSet(false, true)) return;
-        nextCapture = now + 250_000_000L;
+        if (!request.oneShot && now < nextCapture) return;
+        if (!encoding.compareAndSet(false, true)) return;
+        if (request.oneShot) {
+            pinnedQueue.poll();
+        } else {
+            nextCapture = now + 250_000_000L;
+        }
         try {
             if (!OffscreenGlCaptureShim.isFramebufferSupported()) {
                 throw new IllegalStateException("Minecraft framebuffer support is disabled");
@@ -321,11 +340,13 @@ public final class WailaCaptureEngine {
         for (int row = 0; row < cropH; row++) {
             System.arraycopy(pixels, (minY + row) * width + minX, cropped, row * cropW, cropW);
         }
-        synchronized (this) {
-            if (active != request) return;
-            if (request.lastWidth == cropW && request.lastHeight == cropH && Arrays.equals(request.lastPixels, cropped)
-                    && request.lastError == null) {
-                return;
+        if (!request.oneShot) {
+            synchronized (this) {
+                if (active != request) return;
+                if (request.lastWidth == cropW && request.lastHeight == cropH && Arrays.equals(request.lastPixels, cropped)
+                        && request.lastError == null) {
+                    return;
+                }
             }
         }
         BufferedImage image = new BufferedImage(cropW, cropH, BufferedImage.TYPE_INT_ARGB);
@@ -337,22 +358,26 @@ public final class WailaCaptureEngine {
         response.addProperty("wailaImage", Base64.getEncoder().encodeToString(png.toByteArray()));
         response.addProperty("wailaImageWidth", cropW);
         response.addProperty("wailaImageHeight", cropH);
-        synchronized (this) {
-            if (active != request) return;
+        if (request.oneShot) {
             request.server.broadcast(encodeResponse(response.toString()));
-            request.lastPixels = cropped;
-            request.lastWidth = cropW;
-            request.lastHeight = cropH;
-            request.lastError = null;
+        } else {
+            synchronized (this) {
+                if (active != request) return;
+                request.server.broadcast(encodeResponse(response.toString()));
+                request.lastPixels = cropped;
+                request.lastWidth = cropW;
+                request.lastHeight = cropH;
+                request.lastError = null;
+            }
         }
     }
 
     private synchronized void sendError(Request request, Throwable error) {
-        if (active != request) return;
+        if (!request.oneShot && active != request) return;
         Throwable cause = error;
         while (cause.getCause() != null) cause = cause.getCause();
         String message = cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage();
-        if (message.equals(request.lastError)) return;
+        if (!request.oneShot && message.equals(request.lastError)) return;
         request.lastError = message;
         JsonObject response = new JsonParser().parse(request.json).getAsJsonObject();
         response.addProperty("wailaError", message);
@@ -377,6 +402,7 @@ public final class WailaCaptureEngine {
         final int x, y, z;
         final String json;
         final LanWebSocketServer server;
+        final boolean oneShot;
         Object accessor;
         volatile NBTTagCompound lastRawRemoteNbt;
         volatile NBTTagCompound receivedNbt;
@@ -384,13 +410,14 @@ public final class WailaCaptureEngine {
         int lastWidth, lastHeight;
         String lastError;
 
-        Request(World world, int x, int y, int z, String json, LanWebSocketServer server) {
+        Request(World world, int x, int y, int z, String json, LanWebSocketServer server, boolean oneShot) {
             this.world = world;
             this.x = x;
             this.y = y;
             this.z = z;
             this.json = json;
             this.server = server;
+            this.oneShot = oneShot;
         }
     }
 

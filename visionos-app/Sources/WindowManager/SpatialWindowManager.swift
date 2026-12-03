@@ -355,6 +355,7 @@ final class SpatialWindowManager: ObservableObject {
             detachChildren(of: id)
             windows.remove(at: idx)
             removeWindowFromAllModeLayouts(id: id)
+            removePinnedWailaImageCache(for: id)
             markLayoutDirty()
             persistLayouts()
             return
@@ -608,6 +609,9 @@ final class SpatialWindowManager: ObservableObject {
             zOrder: bumpZ()
         )
         windows.append(card)
+        if let img = result.wailaImage {
+            savePinnedWailaImageCache(img, for: copyId)
+        }
         resolveNonDockedOverlaps(movingId: copyId)
         markLayoutDirty()
         persistLayouts()
@@ -624,6 +628,9 @@ final class SpatialWindowManager: ObservableObject {
             windows[idx].isOpen = true
             windows[idx].isMinimized = false
             windows[idx].zOrder = bumpZ()
+            if let img = result.wailaImage {
+                savePinnedWailaImageCache(img, for: copyId)
+            }
             markLayoutDirty()
             persistLayouts()
             return
@@ -645,6 +652,9 @@ final class SpatialWindowManager: ObservableObject {
             zOrder: bumpZ()
         )
         windows.append(card)
+        if let img = result.wailaImage {
+            savePinnedWailaImageCache(img, for: copyId)
+        }
         resolveNonDockedOverlaps(movingId: copyId)
         markLayoutDirty()
         persistLayouts()
@@ -663,6 +673,9 @@ final class SpatialWindowManager: ObservableObject {
                 windows[i].title = result.name
                 windows[i].pinnedInspectSnapshot = result
                 windows[i].validationError = nil
+                if let img = result.wailaImage {
+                    savePinnedWailaImageCache(img, for: windows[i].id)
+                }
                 updated = true
             }
         }
@@ -701,13 +714,43 @@ final class SpatialWindowManager: ObservableObject {
         )
     }
 
-    /// Handles `0x09` validation responses for persisted locked elements without disturbing the primary WAILA stream.
+    /// Handles `0x09` validation & one-shot live WAILA refresh responses for persisted locked elements
+    /// without disturbing the primary WAILA stream.
     func applyValidationResult(_ result: InspectResult) {
         guard let vid = result.validateId, let idx = index(of: vid) else { return }
         if result.isValid == false {
             windows[idx].validationError = result.wailaError ?? "Block is no longer valid at (\(result.x), \(result.y), \(result.z))"
         } else {
             windows[idx].validationError = nil
+            if let existing = windows[idx].pinnedInspectSnapshot {
+                if let freshImage = result.wailaImage, !freshImage.isEmpty {
+                    let merged = InspectResult(
+                        x: existing.x, y: existing.y, z: existing.z, meta: existing.meta,
+                        name: result.name.isEmpty ? existing.name : result.name,
+                        mod: existing.mod, category: existing.category,
+                        status: existing.status, statusColor: existing.statusColor,
+                        progress: existing.progress, progressText: existing.progressText,
+                        euText: existing.euText, lines: existing.lines, items: existing.items,
+                        wailaImage: freshImage,
+                        wailaImageWidth: result.wailaImageWidth ?? existing.wailaImageWidth,
+                        wailaImageHeight: result.wailaImageHeight ?? existing.wailaImageHeight,
+                        wailaError: nil, validateId: nil, isValid: true
+                    )
+                    windows[idx].pinnedInspectSnapshot = merged
+                    savePinnedWailaImageCache(freshImage, for: vid)
+                } else if let err = result.wailaError, existing.wailaImage == nil {
+                    let merged = InspectResult(
+                        x: existing.x, y: existing.y, z: existing.z, meta: existing.meta,
+                        name: existing.name, mod: existing.mod, category: existing.category,
+                        status: existing.status, statusColor: existing.statusColor,
+                        progress: existing.progress, progressText: existing.progressText,
+                        euText: existing.euText, lines: existing.lines, items: existing.items,
+                        wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
+                        wailaError: err, validateId: nil, isValid: true
+                    )
+                    windows[idx].pinnedInspectSnapshot = merged
+                }
+            }
         }
         markLayoutDirty()
     }
@@ -718,6 +761,7 @@ final class SpatialWindowManager: ObservableObject {
             detachChildren(of: id)
             unscaledRootPositions.removeValue(forKey: id)
             removeWindowFromAllModeLayouts(id: id)
+            removePinnedWailaImageCache(for: id)
         }
         windows.removeAll { $0.isLockedCopy }
         recomputeDockedLayout()
@@ -998,7 +1042,7 @@ final class SpatialWindowManager: ObservableObject {
                 windows[i].activeTabId = nil
             }
         }
-        // Restore locked WAILA cards
+        // Restore locked WAILA cards (hydrating cached 1:1 WAILA PNGs from disk immediately!)
         for item in layout.lockedElements {
             guard index(of: item.id) == nil else { continue }
             let scale = min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale)
@@ -1011,7 +1055,7 @@ final class SpatialWindowManager: ObservableObject {
                 userScale: scale,
                 position: clampedPos, isOpen: true, isMinimized: false,
                 pinMode: item.pinMode, dockedTo: item.dockedTo,
-                tabParentId: nil, activeTabId: nil, pinnedInspectSnapshot: item.snapshot,
+                tabParentId: nil, activeTabId: nil, pinnedInspectSnapshot: hydratePinnedSnapshot(item.snapshot, id: item.id),
                 poppedDashboardId: nil, validationError: nil, zOrder: bumpZ()
             ))
         }
@@ -1818,13 +1862,61 @@ final class SpatialWindowManager: ObservableObject {
                 dockedTo: item.dockedTo,
                 tabParentId: nil,
                 activeTabId: nil,
-                pinnedInspectSnapshot: item.snapshot,
+                pinnedInspectSnapshot: hydratePinnedSnapshot(item.snapshot, id: item.id),
                 validationError: nil,
                 zOrder: bumpZ()
             )
             windows.append(card)
         }
         duplicateCounter = max(duplicateCounter, decoded.count)
+    }
+
+    // MARK: - Lightweight Disk Cache for Pinned WAILA PNGs (Zero UserDefaults Bloat + Instant Launch Render)
+
+    private func hydratePinnedSnapshot(_ snap: InspectResult, id: String) -> InspectResult {
+        guard snap.wailaImage == nil, let cachedImg = loadPinnedWailaImageCache(for: id) else {
+            return snap
+        }
+        return InspectResult(
+            x: snap.x, y: snap.y, z: snap.z, meta: snap.meta,
+            name: snap.name, mod: snap.mod, category: snap.category,
+            status: snap.status, statusColor: snap.statusColor,
+            progress: snap.progress, progressText: snap.progressText,
+            euText: snap.euText, lines: snap.lines, items: snap.items,
+            wailaImage: cachedImg, wailaImageWidth: snap.wailaImageWidth,
+            wailaImageHeight: snap.wailaImageHeight,
+            wailaError: nil, validateId: nil, isValid: nil
+        )
+    }
+
+    private func pinnedWailaCacheURL(for id: String) -> URL? {
+        guard !ephemeral,
+              let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = caches.appendingPathComponent("WailaPinned", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeName = id.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+        return dir.appendingPathComponent("\(safeName).b64")
+    }
+
+    private func savePinnedWailaImageCache(_ base64: String, for id: String) {
+        guard let url = pinnedWailaCacheURL(for: id),
+              let data = base64.data(using: .utf8) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func loadPinnedWailaImageCache(for id: String) -> String? {
+        guard let url = pinnedWailaCacheURL(for: id),
+              let data = try? Data(contentsOf: url),
+              let str = String(data: data, encoding: .utf8),
+              !str.isEmpty else { return nil }
+        return str
+    }
+
+    private func removePinnedWailaImageCache(for id: String) {
+        guard let url = pinnedWailaCacheURL(for: id) else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 
     private func loadPersistedPoppedDashboards() {

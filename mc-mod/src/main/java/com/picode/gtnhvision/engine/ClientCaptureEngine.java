@@ -3435,12 +3435,17 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             sb.append(",\"wailaError\":\"").append(escapeJson(errMsg)).append("\"");
         }
         sb.append("}");
-        byte[] payload = sb.toString().getBytes(StandardCharsets.UTF_8);
+        String responseJson = sb.toString();
+        byte[] payload = responseJson.getBytes(StandardCharsets.UTF_8);
         ByteBuffer buf = ByteBuffer.allocate(5 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
         buf.put((byte) 0x09);
         buf.putInt(payload.length);
         buf.put(payload);
         wsServer.broadcast(buf.array());
+        if (valid) {
+            // Queue a one-shot live 1:1 WAILA PNG capture so persisted/pinned cards immediately render fresh tooltips!
+            waila.requestOneShot(world, bx, by, bz, responseJson, wsServer);
+        }
     }
 
     private void handleInspectRequest(World world, double fx, double fy, double fz) {
