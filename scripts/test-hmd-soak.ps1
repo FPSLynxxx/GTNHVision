@@ -20,7 +20,14 @@ param(
 
 $ErrorActionPreference = "Continue"
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$bundleId = "com.picode.avp.GTNHVision"
+$bundleId = "com.picode.avp.GTNHVision.FA2WP2659Z"
+if (Test-Path $IpaPath) {
+    $detected = python -c "import zipfile,plistlib,sys; z=zipfile.ZipFile(sys.argv[1]); print(plistlib.loads(z.read('Payload/GTNHVision.app/Info.plist')).get('CFBundleIdentifier',''))" $IpaPath 2>$null
+    if ($detected -and $detected.Trim().Length -gt 0) {
+        $bundleId = $detected.Trim()
+    }
+}
+Write-Host "Target Bundle ID: $bundleId" -ForegroundColor DarkCyan
 
 Write-Host "`n=== Step 1: Snapshot Existing Vision Pro Crash Reports ===" -ForegroundColor Cyan
 $beforeRaw = pymobiledevice3 crash ls --remotepairing 2>&1
