@@ -643,4 +643,29 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(previewHtml).toContain("data-toggle-live");
     expect(previewHtml).toContain("function autoTidyVisibleWindows()");
   });
+
+  test("Inspector/Companion use matching Liquid Glass backing and Tabletop spawns close-low with UI/Dock behind & above", () => {
+    const sideHudSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "CompanionWindowView.swift"), "utf8");
+    const inspectorSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "InspectorCardView.swift"), "utf8");
+    const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
+    const wmSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowManager.swift"), "utf8");
+
+    expect(sideHudSwift).toContain(".glassBackgroundEffect(in: corner)");
+    expect(inspectorSwift).toContain("Color.black.opacity(0.32)");
+
+    const worldMatch = smSwift.match(/defaultTabletopWorldOffset\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
+    const uiMatch = wmSwift.match(/defaultTabletopWorkspaceAnchor\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
+    expect(worldMatch).not.toBeNull();
+    expect(uiMatch).not.toBeNull();
+
+    const worldY = parseFloat(worldMatch![2]);
+    const worldZ = parseFloat(worldMatch![3]);
+    const uiY = parseFloat(uiMatch![2]);
+    const uiZ = parseFloat(uiMatch![3]);
+    // Tabletop close & low (down 1-2ft from HMD), UI + Interaction Pill behind (-Z) and above (+Y)
+    expect(worldY).toBeLessThanOrEqual(-0.30);
+    expect(worldZ).toBeGreaterThanOrEqual(0.30);
+    expect(uiY).toBeGreaterThan(worldY + 0.40);
+    expect(uiZ).toBeLessThan(worldZ - 0.40);
+  });
 });

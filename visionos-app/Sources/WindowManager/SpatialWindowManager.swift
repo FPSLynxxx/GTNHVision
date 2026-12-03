@@ -44,11 +44,12 @@ final class SpatialWindowManager: ObservableObject {
     private static let namedLayoutsPersistenceKey = "gtnhvision.namedLayouts.v1"
     private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
     private static let modeGlobalScaleKey = "gtnhvision.modeGlobalUIScale.v1"
-    private static let modeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v3"
-    private static let legacyModeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v2"
+    private static let modeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v4"
+    private static let legacyModeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v3"
 
-    /// Default Tabletop workspace root position cleanly IN FRONT (`+Z`) inside the 2.00m x 1.45m x 2.00m volume!
-    static let defaultTabletopWorkspaceAnchor = SIMD3<Float>(0, -0.02, 0.34)
+    /// Default Tabletop workspace root positioned cleanly BEHIND (`-Z`) and ABOVE (`+Y`) the close-low Tabletop
+    /// so all floating UIs and the Interaction Pill stay in comfortable forward sightlines (never below/behind the user)!
+    static let defaultTabletopWorkspaceAnchor = SIMD3<Float>(0, 0.24, -0.26)
     /// Default Immersive workspace root offset relative to head gaze `(right, up, forwardMeters)`.
     static let defaultImmersiveWorkspaceAnchor = SIMD3<Float>(0, -0.05, 1.48)
 

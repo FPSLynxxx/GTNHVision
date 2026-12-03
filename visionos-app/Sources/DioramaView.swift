@@ -43,21 +43,21 @@ struct DioramaView: View {
             content.add(sceneManager.dioramaContainer)
             sceneManager.applyDioramaTransform()
 
-            // Mount detached SpatialWindowManager workspace & Dock cleanly IN FRONT (+Z) of the viewer
-            // while the Tabletop 3D world renderer & its movement controls sit BEHIND (-Z)!
+            // Mount detached SpatialWindowManager workspace & Interaction Pill cleanly BEHIND (-Z) and ABOVE (+Y)
+            // the close-low Tabletop 3D hologram so the pill & UIs stay in clear sightlines (never below/behind the player)!
             windowRig.workspaceRoot.removeFromParent()
             windowRig.workspaceRoot.position = windowManager.workspaceAnchor(for: .tabletop)
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.80)
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.42, 0.34)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.56, -0.26)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.34, 0.10),
+                dockPosition: SIMD3<Float>(0, -0.22, 0.06),
                 sceneManager: sceneManager,
                 isImmersive: false,
                 force: true
@@ -77,7 +77,7 @@ struct DioramaView: View {
             content.add(fill)
             rs.tabletopFillLight = fill
             rs.tabletopWeatherRoot.name = "TabletopWeatherFX"
-            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.48, -0.20)
+            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.14, 0.44)
             rs.tabletopWeatherRoot.removeFromParent()
             content.add(rs.tabletopWeatherRoot)
             updateTabletopSun(sun)
@@ -124,7 +124,7 @@ struct DioramaView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.34, 0.10),
+                dockPosition: SIMD3<Float>(0, -0.22, 0.06),
                 sceneManager: sceneManager,
                 isImmersive: false
             )
@@ -295,8 +295,8 @@ struct DioramaView: View {
                         let next = sceneManager.dioramaOffset + step
                         sceneManager.dioramaOffset = SIMD3<Float>(
                             min(max(next.x, -0.72), 0.72),
-                            min(max(next.y, -0.48), 0.48),
-                            min(max(next.z, -0.64), 0.56)
+                            min(max(next.y, -0.58), 0.36),
+                            min(max(next.z, -0.45), 0.76)
                         )
                     } else {
                         // Keep pan baseline synced while 2-hand rotate/magnify is active so releasing 1 hand never teleports!

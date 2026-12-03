@@ -208,8 +208,8 @@ final class SpatialWindowRig {
     /// turning the taskbar and all attached windows cleanly toward the viewer's eyes.
     func orbitWorkspaceInTabletop(to proposedPos: SIMD3<Float>) {
         let clampedX = min(max(proposedPos.x, -0.85), 0.85)
-        let clampedY = min(max(proposedPos.y, -0.45), 0.56)
-        let clampedZ = min(max(proposedPos.z, -0.55), 0.58)
+        let clampedY = min(max(proposedPos.y, -0.28), 0.56)
+        let clampedZ = min(max(proposedPos.z, -0.65), 0.45)
         // Viewer sits in front of the Tabletop volume (~z = +1.40m); rotate cleanly around Y to face the viewer
         let viewerZ: Float = 1.40
         let yaw = min(max(-atan2(clampedX, max(0.45, viewerZ - clampedZ)), -0.78), 0.78)

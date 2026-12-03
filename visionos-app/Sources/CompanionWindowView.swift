@@ -34,6 +34,7 @@ struct CompanionWindowView: View {
     @State private var alertPulse: Bool = false
 
     var body: some View {
+        let corner = RoundedRectangle(cornerRadius: 28, style: .continuous)
         VStack(spacing: 0) {
             topStatusBar
             Divider().overlay(Color.white.opacity(0.14))
@@ -42,7 +43,10 @@ struct CompanionWindowView: View {
             tabContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color.black.opacity(0.18))
+        .background(Color.black.opacity(0.28))
+        .clipShape(corner)
+        .overlay(corner.strokeBorder(Color.white.opacity(0.20), lineWidth: 1.0))
+        .glassBackgroundEffect(in: corner)
         .onAppear {
             sceneManager.isCompanionWindowOpen = true
         }

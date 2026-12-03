@@ -574,12 +574,21 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertEqual(sm.dioramaOffset.x, SceneManager.defaultTabletopWorldOffset.x, accuracy: 0.001)
         XCTAssertEqual(sm.dioramaOffset.z, SceneManager.defaultTabletopWorldOffset.z, accuracy: 0.001)
 
-        // Once worldOrigin locks, Tabletop centers cleanly inside the 2.00m volumetric bounds
+        // Once worldOrigin locks, Tabletop centers cleanly inside the close-low ergonomic table zone
         sm.setWorldOrigin(SIMD3<Float>(-1420, 68, 850))
         XCTAssertLessThanOrEqual(abs(sm.dioramaOffset.x), 0.72)
-        XCTAssertLessThanOrEqual(abs(sm.dioramaOffset.y), 0.48)
-        XCTAssertGreaterThanOrEqual(sm.dioramaOffset.z, -0.64)
-        XCTAssertLessThanOrEqual(sm.dioramaOffset.z, 0.56)
+        XCTAssertGreaterThanOrEqual(sm.dioramaOffset.y, -0.58)
+        XCTAssertLessThanOrEqual(sm.dioramaOffset.y, 0.36)
+        XCTAssertGreaterThanOrEqual(sm.dioramaOffset.z, -0.45)
+        XCTAssertLessThanOrEqual(sm.dioramaOffset.z, 0.76)
+
+        // Tabletop spawns close & low (+Z, -Y) while UI workspace spawns cleanly BEHIND (-Z) and ABOVE (+Y) it
+        let ttWorld = SceneManager.defaultTabletopWorldOffset
+        let ttUi = SpatialWindowManager.defaultTabletopWorkspaceAnchor
+        XCTAssertLessThanOrEqual(ttWorld.y, -0.30)
+        XCTAssertGreaterThanOrEqual(ttWorld.z, 0.30)
+        XCTAssertGreaterThan(ttUi.y, ttWorld.y + 0.40)
+        XCTAssertLessThan(ttUi.z, ttWorld.z - 0.40)
     }
 
     @MainActor
