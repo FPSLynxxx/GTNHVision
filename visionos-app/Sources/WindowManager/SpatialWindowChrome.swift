@@ -19,6 +19,8 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
     let onUndock: () -> Void
     let onCyclePin: () -> Void
     let onRename: (String) -> Void
+    var onToggleLiveRefresh: (() -> Void)? = nil
+    var onFocus: (() -> Void)? = nil
     @ViewBuilder let compactContent: () -> CompactContent
     @ViewBuilder let content: () -> Content
 
@@ -46,6 +48,7 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
             Capsule().strokeBorder(Color.cyan.opacity(0.50), lineWidth: 1.4)
         )
         .glassBackgroundEffect(in: Capsule())
+        .simultaneousGesture(TapGesture().onEnded { onFocus?() })
     }
 
     private var unpinHudButton: some View {
@@ -100,6 +103,7 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
         .clipShape(corner)
         .overlay(corner.strokeBorder(strokeColor, lineWidth: strokeWidth))
         .glassBackgroundEffect(in: corner)
+        .simultaneousGesture(TapGesture().onEnded { onFocus?() })
     }
 
     private var titleBar: some View {
@@ -208,13 +212,28 @@ struct SpatialWindowChrome<Content: View, CompactContent: View>: View {
                         .background(Color.red, in: Capsule())
                         .fixedSize()
                 } else if window.isLockedCopy {
-                    Text("Locked")
-                        .font(.caption2.bold())
-                        .foregroundStyle(Color.black)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.cyan, in: Capsule())
+                    Button {
+                        onToggleLiveRefresh?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: window.isLiveRefreshEnabled ? "dot.radiowaves.left.and.right" : "snowflake")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(window.isLiveRefreshEnabled ? "Live" : "Frozen")
+                                .font(.caption2.bold())
+                        }
+                        .foregroundStyle(window.isLiveRefreshEnabled ? Color.black : Color.white.opacity(0.85))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            window.isLiveRefreshEnabled ? Color.green.opacity(0.92) : Color.white.opacity(0.18),
+                            in: Capsule()
+                        )
                         .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .contentShape(Capsule())
+                    .hoverEffect(.highlight)
+                    .help(window.isLiveRefreshEnabled ? "Auto-refreshing live WAILA — tap to freeze" : "Frozen snapshot — tap for live auto-refresh")
                 } else if window.isPoppedDashboard {
                     Text("Custom")
                         .font(.caption2.bold())
@@ -425,10 +444,11 @@ struct SpatialDockPillView: View {
                 pinnedCountMenu
             }
 
-            if sceneManager.isImmersiveOpen {
+            if windowManager.onRecenterWorkspace != nil {
                 recenterButton
             }
 
+            autoTidyButton
             presetsMenu
         }
         .padding(.horizontal, 18)
@@ -439,12 +459,12 @@ struct SpatialDockPillView: View {
     private var statusReadout: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(bridge.isConnected ? Color.green : Color.orange)
+                .fill(bridge.isConnected ? Color.green : (bridge.isReconnecting ? Color.yellow : Color.orange))
                 .frame(width: 10, height: 10)
 
-            Text(String(format: "%.0f fps", profiler.fps))
+            Text(bridge.isReconnecting ? "Sync…" : String(format: "%.0f fps", profiler.fps))
                 .font(.subheadline.monospacedDigit().bold())
-                .foregroundStyle(Color.white.opacity(0.90))
+                .foregroundStyle(bridge.isReconnecting ? Color.yellow : Color.white.opacity(0.90))
         }
     }
 
@@ -615,8 +635,29 @@ struct SpatialDockPillView: View {
         .help("Recenter UI in front of you")
     }
 
+    private var autoTidyButton: some View {
+        Button {
+            windowManager.autoTidyVisibleWindows()
+        } label: {
+            Image(systemName: "sparkles")
+                .font(.callout.bold())
+                .foregroundStyle(Color.cyan)
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.circle)
+        .hoverEffect(.highlight)
+        .help("Auto-Tidy all open windows into a balanced curved arc")
+    }
+
     private var presetsMenu: some View {
         Menu {
+            Button {
+                windowManager.autoTidyVisibleWindows()
+            } label: {
+                Label("Auto-Tidy Arc", systemImage: "sparkles")
+            }
+            Divider()
             ForEach(SpatialLayoutPreset.allCases) { preset in
                 Button {
                     windowManager.applyPreset(preset)

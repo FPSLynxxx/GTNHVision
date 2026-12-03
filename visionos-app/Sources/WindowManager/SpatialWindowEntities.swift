@@ -62,6 +62,12 @@ final class SpatialWindowRig {
     private var lastDraggingId: String? = nil
     private var lastResizingId: String? = nil
     private let snapPreviewEntity: ModelEntity
+    private let snapGhostRoot = Entity()
+    private let snapGhostFill: ModelEntity
+    private let snapGhostTop: ModelEntity
+    private let snapGhostBottom: ModelEntity
+    private let snapGhostLeft: ModelEntity
+    private let snapGhostRight: ModelEntity
 
     private static let grabBoxMesh = MeshResource.generateBox(size: SIMD3<Float>(1, 1, 1), cornerRadius: 0.48)
     private static let resizeArcMesh = MeshResource.generateBox(size: SIMD3<Float>(1, 0.36, 0.36), cornerRadius: 0.16)
@@ -74,7 +80,7 @@ final class SpatialWindowRig {
 
     private let grabMat: UnlitMaterial = {
         var m = UnlitMaterial(color: UIColor(red: 0.88, green: 0.92, blue: 1.0, alpha: 1.0))
-        m.blending = .transparent(opacity: .init(scale: 0.34))
+        m.blending = .transparent(opacity: .init(scale: 0.22))
         return m
     }()
 
@@ -86,7 +92,7 @@ final class SpatialWindowRig {
 
     private let resizeMat: UnlitMaterial = {
         var m = UnlitMaterial(color: UIColor(red: 0.82, green: 0.90, blue: 1.0, alpha: 1.0))
-        m.blending = .transparent(opacity: .init(scale: 0.38))
+        m.blending = .transparent(opacity: .init(scale: 0.24))
         return m
     }()
 
@@ -108,6 +114,26 @@ final class SpatialWindowRig {
         snapPreviewEntity.name = "SpatialSnapPreviewBar"
         snapPreviewEntity.isEnabled = false
         workspaceRoot.addChild(snapPreviewEntity)
+
+        // Full destination ghost outline (translucent cyan fill + 4 crisp glowing perimeter rails)
+        let unitBox = MeshResource.generateBox(size: SIMD3<Float>(1, 1, 1), cornerRadius: 0.08)
+        var fillMat = UnlitMaterial(color: UIColor(red: 0.0, green: 0.88, blue: 1.0, alpha: 1.0))
+        fillMat.blending = .transparent(opacity: .init(scale: 0.11))
+        var railMat = UnlitMaterial(color: UIColor(red: 0.15, green: 0.94, blue: 1.0, alpha: 1.0))
+        railMat.blending = .transparent(opacity: .init(scale: 0.88))
+        snapGhostFill = ModelEntity(mesh: unitBox, materials: [fillMat])
+        snapGhostTop = ModelEntity(mesh: unitBox, materials: [railMat])
+        snapGhostBottom = ModelEntity(mesh: unitBox, materials: [railMat])
+        snapGhostLeft = ModelEntity(mesh: unitBox, materials: [railMat])
+        snapGhostRight = ModelEntity(mesh: unitBox, materials: [railMat])
+        snapGhostRoot.name = "SpatialSnapGhostOutline"
+        snapGhostRoot.addChild(snapGhostFill)
+        snapGhostRoot.addChild(snapGhostTop)
+        snapGhostRoot.addChild(snapGhostBottom)
+        snapGhostRoot.addChild(snapGhostLeft)
+        snapGhostRoot.addChild(snapGhostRight)
+        snapGhostRoot.isEnabled = false
+        workspaceRoot.addChild(snapGhostRoot)
     }
 
     static func grabWindowId(from entity: Entity) -> String? {
@@ -178,14 +204,14 @@ final class SpatialWindowRig {
         animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
     }
 
-    /// Smoothly orbits the Tabletop workspace anywhere inside the enlarged 2.80m volume without ratcheting Z,
+    /// Smoothly orbits the Tabletop workspace anywhere inside the 2.00m volume without ratcheting Z,
     /// turning the taskbar and all attached windows cleanly toward the viewer's eyes.
     func orbitWorkspaceInTabletop(to proposedPos: SIMD3<Float>) {
-        let clampedX = min(max(proposedPos.x, -1.05), 1.05)
-        let clampedY = min(max(proposedPos.y, -0.52), 0.78)
-        let clampedZ = min(max(proposedPos.z, -0.82), 0.96)
-        // Viewer sits in front of the Tabletop volume (~z = +1.55m); rotate cleanly around Y to face the viewer
-        let viewerZ: Float = 1.55
+        let clampedX = min(max(proposedPos.x, -0.85), 0.85)
+        let clampedY = min(max(proposedPos.y, -0.45), 0.56)
+        let clampedZ = min(max(proposedPos.z, -0.55), 0.58)
+        // Viewer sits in front of the Tabletop volume (~z = +1.40m); rotate cleanly around Y to face the viewer
+        let viewerZ: Float = 1.40
         let yaw = min(max(-atan2(clampedX, max(0.45, viewerZ - clampedZ)), -0.78), 0.78)
         let finalPos = SIMD3<Float>(clampedX, clampedY, clampedZ)
         let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
@@ -597,6 +623,8 @@ final class SpatialWindowRig {
         lastStatusBarYaw = nil
         lastSyncedLayoutVersion = -1
         hasActiveAnimations = false
+        snapPreviewEntity.isEnabled = false
+        snapGhostRoot.isEnabled = false
         workspaceRoot.removeFromParent()
         statusBarRoot.removeFromParent()
     }
@@ -764,10 +792,11 @@ final class SpatialWindowRig {
         }
     }
 
-    /// Places and orients the glowing cyan magnetic snap preview bar cleanly on the unified cylindrical cockpit!
+    /// Places and orients both the glowing cyan seam bar AND the full curved destination ghost outline!
     private func updateSnapPreview(_ snap: SnapCandidate?, manager: SpatialWindowManager) {
         guard let snap else {
             snapPreviewEntity.isEnabled = false
+            snapGhostRoot.isEnabled = false
             return
         }
         let (arcPos, arcRot) = Self.projectToCockpit(snap.highlightCenter)
@@ -777,6 +806,28 @@ final class SpatialWindowRig {
         snapPreviewEntity.orientation = arcRot
         snapPreviewEntity.scale = snap.highlightSize
         snapPreviewEntity.isEnabled = true
+
+        // Full destination ghost box showing the exact curved slot & height-matched footprint before release
+        let (ghostPos, ghostRot) = Self.projectToCockpit(snap.snappedPosition)
+        let ghostNormal = ghostRot.act(SIMD3<Float>(0, 0, snap.kind == .tabMerge ? 0.014 : 0.004))
+        snapGhostRoot.position = ghostPos + ghostNormal
+        snapGhostRoot.orientation = ghostRot
+        let w = max(0.08, snap.ghostSize.x)
+        let h = max(0.08, snap.ghostSize.y)
+        let hw = w * 0.5
+        let hh = h * 0.5
+        let rail: Float = 0.0065
+        snapGhostFill.position = .zero
+        snapGhostFill.scale = SIMD3<Float>(w, h, 0.002)
+        snapGhostTop.position = SIMD3<Float>(0, hh, 0.002)
+        snapGhostTop.scale = SIMD3<Float>(w + rail, rail, rail)
+        snapGhostBottom.position = SIMD3<Float>(0, -hh, 0.002)
+        snapGhostBottom.scale = SIMD3<Float>(w + rail, rail, rail)
+        snapGhostLeft.position = SIMD3<Float>(-hw, 0, 0.002)
+        snapGhostLeft.scale = SIMD3<Float>(rail, h + rail, rail)
+        snapGhostRight.position = SIMD3<Float>(hw, 0, 0.002)
+        snapGhostRight.scale = SIMD3<Float>(rail, h + rail, rail)
+        snapGhostRoot.isEnabled = true
     }
 
     private func removeWindowEntities(id: String) {

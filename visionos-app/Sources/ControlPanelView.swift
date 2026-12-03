@@ -63,23 +63,39 @@ struct ControlPanelView: View {
 
     private var bridgeSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("GTNH Bridge")
-                .font(.caption.bold())
-                .foregroundStyle(Color.secondary)
+            HStack {
+                Text("GTNH Bridge")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Button {
+                    bridge.autoReconnectEnabled.toggle()
+                } label: {
+                    Text(bridge.autoReconnectEnabled ? "Auto-Reconnect: On" : "Auto-Reconnect: Off")
+                        .font(.caption2.bold())
+                        .foregroundStyle(bridge.autoReconnectEnabled ? Color.black : Color.white)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(bridge.autoReconnectEnabled ? Color.cyan : Color.gray.opacity(0.32))
+                .hoverEffect(.highlight)
+            }
 
             TextField("Host:Port", text: $bridge.hostAddress)
                 .textFieldStyle(.roundedBorder)
 
             Button {
-                if bridge.isConnected {
+                if bridge.isConnected || bridge.isReconnecting {
                     bridge.disconnect()
                 } else {
                     bridge.connect()
                 }
             } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: bridge.isConnected ? "bolt.slash.fill" : "bolt.fill")
-                    Text(bridge.isConnected ? "Disconnect" : "Connect")
+                    Image(systemName: (bridge.isConnected || bridge.isReconnecting) ? "bolt.slash.fill" : "bolt.fill")
+                    Text(bridge.isConnected ? "Disconnect" : (bridge.isReconnecting ? bridge.statusText : "Connect"))
                         .font(.subheadline.bold())
                         .lineLimit(1)
                         .fixedSize()
@@ -89,7 +105,7 @@ struct ControlPanelView: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
-            .tint(bridge.isConnected ? Color.red : Color.blue)
+            .tint(bridge.isConnected ? Color.red : (bridge.isReconnecting ? Color.orange : Color.blue))
             .hoverEffect(.highlight)
         }
     }
@@ -557,7 +573,7 @@ struct ControlPanelView: View {
             }
 
             HStack(spacing: 8) {
-                ForEach([(2, "5×5"), (3, "7×7"), (4, "9×9")], id: \.0) { preset in
+                ForEach([(2, "5×5 Fast"), (3, "7×7"), (4, "9×9 Wide")], id: \.0) { preset in
                     let active = sceneManager.nearChunkRadius == preset.0
                     Button {
                         sceneManager.nearChunkRadius = preset.0
@@ -703,7 +719,7 @@ struct ControlPanelView: View {
                     sceneManager.isImmersiveOpen = true
                     bridge.sendCameraFocus(
                         dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
-                        immersive: true, nearRadius: UInt8(clamping: max(sceneManager.nearChunkRadius, 4)), dhEnabled: true
+                        immersive: true, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: true
                     )
                     dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false

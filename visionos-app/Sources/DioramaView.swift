@@ -34,6 +34,7 @@ struct DioramaView: View {
 
     @State private var windowRig = SpatialWindowRig()
     @State private var rs = DioramaRenderState()
+    @State private var alertPulse: Bool = false
 
     var body: some View {
         RealityView { content, attachments in
@@ -50,13 +51,13 @@ struct DioramaView: View {
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.46, 0.42)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.42, 0.34)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.38, 0.14),
+                dockPosition: SIMD3<Float>(0, -0.34, 0.10),
                 sceneManager: sceneManager,
                 isImmersive: false,
                 force: true
@@ -76,7 +77,7 @@ struct DioramaView: View {
             content.add(fill)
             rs.tabletopFillLight = fill
             rs.tabletopWeatherRoot.name = "TabletopWeatherFX"
-            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.56, -0.36)
+            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.48, -0.20)
             rs.tabletopWeatherRoot.removeFromParent()
             content.add(rs.tabletopWeatherRoot)
             updateTabletopSun(sun)
@@ -89,7 +90,7 @@ struct DioramaView: View {
                 if let s = rs.tabletopSun {
                     rs.sunUpdateAccum += dt
                     let isStorm = sceneManager.effectiveWeather == .storm && sceneManager.weatherFxEnabled
-                    if isStorm || rs.sunUpdateAccum >= 0.10 {
+                    if isStorm || rs.sunUpdateAccum >= 0.50 {
                         rs.sunUpdateAccum = 0
                         updateTabletopSun(s)
                     }
@@ -123,7 +124,7 @@ struct DioramaView: View {
             windowRig.sync(
                 manager: windowManager,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.38, 0.14),
+                dockPosition: SIMD3<Float>(0, -0.34, 0.10),
                 sceneManager: sceneManager,
                 isImmersive: false
             )
@@ -150,6 +151,9 @@ struct DioramaView: View {
         .onAppear {
             sceneManager.isTabletopOpen = true
             sceneManager.isMixedTabletopMode = true
+            sceneManager.dioramaContainer.isEnabled = true
+            sceneManager.attachToDiorama()
+            sceneManager.applyDioramaTransform()
             sceneManager.onToggleTabletopFullScale = nil
             sceneManager.onResetMixedTabletop = {
                 sceneManager.resetDioramaView()
@@ -177,6 +181,7 @@ struct DioramaView: View {
                 if !assigned.isEmpty {
                     bridge.sendWidgetPoll(coords: assigned)
                 }
+                windowManager.pollNextLivePinnedWaila(using: bridge)
             }
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
@@ -289,9 +294,9 @@ struct DioramaView: View {
                         }
                         let next = sceneManager.dioramaOffset + step
                         sceneManager.dioramaOffset = SIMD3<Float>(
-                            min(max(next.x, -1.25), 1.25),
-                            min(max(next.y, -0.78), 0.78),
-                            min(max(next.z, -1.20), 1.20)
+                            min(max(next.x, -0.72), 0.72),
+                            min(max(next.y, -0.48), 0.48),
+                            min(max(next.z, -0.64), 0.56)
                         )
                     } else {
                         // Keep pan baseline synced while 2-hand rotate/magnify is active so releasing 1 hand never teleports!
@@ -364,6 +369,48 @@ struct DioramaView: View {
                     .fill(bridge.isConnected ? Color.green : Color.orange)
                     .frame(width: 9, height: 9)
                     .padding(.leading, 6)
+
+                if let topAlert = sceneManager.highestSeverityAlert {
+                    let isFault = topAlert.severity == "fault"
+                    let count = sceneManager.alertBeacons.count
+                    Button {
+                        focusHighestSeverityAlert(topAlert)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: isFault ? "bolt.trianglebadge.exclamationmark.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption.bold())
+                            Text(count == 1 ? "Focus Fault" : "\(count) Faults")
+                                .font(.caption.bold())
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 40)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(isFault ? Color.red : Color.orange)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                (isFault ? Color.red : Color.orange).opacity(alertPulse ? 0.95 : 0.20),
+                                lineWidth: alertPulse ? 2.5 : 1.0
+                            )
+                            .scaleEffect(alertPulse ? 1.05 : 1.0)
+                    )
+                    .hoverEffect(.highlight)
+                    .help("Pause Follow, zoom 3D Desk Radar directly to \(topAlert.label), and inspect its live WAILA")
+                    .onAppear {
+                        alertPulse = false
+                        withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                            alertPulse = true
+                        }
+                    }
+                    .onDisappear {
+                        alertPulse = false
+                    }
+                }
 
                 Button {
                     if sceneManager.companionFollowPlayer {
@@ -516,7 +563,7 @@ struct DioramaView: View {
                                 dim: sceneManager.currentDimension,
                                 x: 0, y: 8, z: 0,
                                 immersive: true,
-                                nearRadius: UInt8(clamping: max(sceneManager.nearChunkRadius, 4)),
+                                nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
                                 dhEnabled: true
                             )
                             dismissWindow(id: "TabletopVolume")
@@ -542,6 +589,17 @@ struct DioramaView: View {
             .padding(.vertical, 7)
             .glassBackgroundEffect(in: Capsule())
         }
+    }
+
+    private func focusHighestSeverityAlert(_ alert: AlertBeacon) {
+        sceneManager.focusTabletopOn(x: alert.x, y: alert.y, z: alert.z)
+        bridge.sendInspectRequest(
+            fx: Float(alert.x) + 0.5,
+            fy: Float(alert.y) + 0.5,
+            fz: Float(alert.z) + 0.5,
+            dim: sceneManager.currentDimension
+        )
+        windowManager.open(.inspector)
     }
 
     private func updateTabletopSun(_ sun: DirectionalLight) {

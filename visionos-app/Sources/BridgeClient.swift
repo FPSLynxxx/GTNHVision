@@ -6,6 +6,8 @@ import UIKit
 final class BridgeClient: ObservableObject {
     @Published var hostAddress: String = "192.168.1.99:8765"
     @Published var isConnected: Bool = false
+    @Published var isReconnecting: Bool = false
+    @Published var autoReconnectEnabled: Bool = true
     @Published var statusText: String = "Disconnected"
     @Published var worldName: String = "GTNH Vision"
     /// Non-published live telemetry snapshot so 1 Hz ticks never force full RealityView body re-evaluations!
@@ -35,6 +37,9 @@ final class BridgeClient: ObservableObject {
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectAttempt: Int = 0
+    private var userRequestedDisconnect: Bool = false
     private var connectionGen: UInt64 = 0
     private var hasInstalledAtlasForSession: Bool = false
     private var preAtlasPatchQueue: [[(Int, Int, Int, Int, CGImage)]] = []
@@ -51,7 +56,16 @@ final class BridgeClient: ObservableObject {
     }()
 
     func connect() {
-        disconnect()
+        userRequestedDisconnect = false
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
+        startConnection(isRetry: false)
+    }
+
+    private func startConnection(isRetry: Bool) {
+        teardownSocket(markManualDisconnect: false)
         connectionGen &+= 1
         let gen = connectionGen
         hasInstalledAtlasForSession = false
@@ -69,9 +83,10 @@ final class BridgeClient: ObservableObject {
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !cleaned.isEmpty, let url = URL(string: "ws://\(cleaned)/ws") else {
             statusText = "Invalid host"
+            isReconnecting = false
             return
         }
-        statusText = "Connecting..."
+        statusText = isRetry ? "Reconnecting…" : "Connecting..."
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 64 * 1024 * 1024 // Allow large texture atlas PNG
         wsTask = task
@@ -84,6 +99,17 @@ final class BridgeClient: ObservableObject {
     }
 
     func disconnect() {
+        teardownSocket(markManualDisconnect: true)
+    }
+
+    private func teardownSocket(markManualDisconnect: Bool) {
+        if markManualDisconnect {
+            userRequestedDisconnect = true
+            reconnectAttempt = 0
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            isReconnecting = false
+        }
         connectionGen &+= 1
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
@@ -96,10 +122,32 @@ final class BridgeClient: ObservableObject {
         preAtlasPatchQueue.removeAll()
         let wasConnected = isConnected
         if isConnected { isConnected = false }
-        statusText = "Disconnected"
+        if markManualDisconnect {
+            statusText = "Disconnected"
+        }
         isInspectStreamActive = false
         if wasConnected {
             onDisconnected?()
+        }
+    }
+
+    private func scheduleAutoReconnect() {
+        guard autoReconnectEnabled && !userRequestedDisconnect else {
+            isReconnecting = false
+            return
+        }
+        reconnectAttempt += 1
+        // Exponential backoff: 2s -> 4s -> 8s -> 15s cap (seamless recovery when restarting GTNH or switching saves!)
+        let delaySec = min(15, 1 << min(reconnectAttempt, 4))
+        isReconnecting = true
+        statusText = "Reconnecting in \(delaySec)s…"
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delaySec))
+            guard !Task.isCancelled, let self, !self.userRequestedDisconnect, self.autoReconnectEnabled, !self.isConnected else {
+                return
+            }
+            self.startConnection(isRetry: true)
         }
     }
 
@@ -130,10 +178,10 @@ final class BridgeClient: ObservableObject {
         isInspectStreamActive = true
     }
 
-    func sendValidateRequest(validateId: String, x: Int, y: Int, z: Int, expectedName: String) {
+    func sendValidateRequest(validateId: String, x: Int, y: Int, z: Int, expectedName: String, liveRefresh: Bool = false) {
         guard let wsTask, isConnected,
               let frame = WireDecoder.encodeValidateRequest(
-                validateId: validateId, x: x, y: y, z: z, expectedName: expectedName
+                validateId: validateId, x: x, y: y, z: z, expectedName: expectedName, liveRefresh: liveRefresh
               ) else { return }
         wsTask.send(.data(frame)) { _ in }
     }
@@ -182,6 +230,10 @@ final class BridgeClient: ObservableObject {
                 let message = try await task.receive()
                 guard self.wsTask === task, self.connectionGen == gen else { break }
                 if !isConnected {
+                    reconnectAttempt = 0
+                    isReconnecting = false
+                    reconnectTask?.cancel()
+                    reconnectTask = nil
                     isConnected = true
                     statusText = "Connected"
                     onConnected?()
@@ -196,6 +248,7 @@ final class BridgeClient: ObservableObject {
                     isConnected = false
                     statusText = "Disconnected (\(error.localizedDescription))"
                     onDisconnected?()
+                    scheduleAutoReconnect()
                 }
                 break
             }

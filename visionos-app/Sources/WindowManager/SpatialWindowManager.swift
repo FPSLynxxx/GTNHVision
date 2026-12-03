@@ -44,11 +44,11 @@ final class SpatialWindowManager: ObservableObject {
     private static let namedLayoutsPersistenceKey = "gtnhvision.namedLayouts.v1"
     private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
     private static let modeGlobalScaleKey = "gtnhvision.modeGlobalUIScale.v1"
-    private static let modeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v2"
-    private static let legacyModeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v1"
+    private static let modeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v3"
+    private static let legacyModeWorkspaceAnchorKey = "gtnhvision.modeWorkspaceAnchor.v2"
 
-    /// Default Tabletop workspace root position in volume-local meters — cleanly IN FRONT (`+Z`) of the rear world renderer!
-    static let defaultTabletopWorkspaceAnchor = SIMD3<Float>(0, -0.02, 0.44)
+    /// Default Tabletop workspace root position cleanly IN FRONT (`+Z`) inside the 2.00m x 1.45m x 2.00m volume!
+    static let defaultTabletopWorkspaceAnchor = SIMD3<Float>(0, -0.02, 0.34)
     /// Default Immersive workspace root offset relative to head gaze `(right, up, forwardMeters)`.
     static let defaultImmersiveWorkspaceAnchor = SIMD3<Float>(0, -0.05, 1.48)
 
@@ -67,6 +67,7 @@ final class SpatialWindowManager: ObservableObject {
 
     private var nextZOrder: Int = 10
     private var duplicateCounter: Int = 0
+    private var liveRefreshCursor: Int = 0
     private let ephemeral: Bool
     /// Unscaled baseline positions for floating root windows so repeated Tabletop zoom in/out never ratchets inward.
     private var unscaledRootPositions: [String: SIMD3<Float>] = [:]
@@ -711,7 +712,37 @@ final class SpatialWindowManager: ObservableObject {
             x: snap.x,
             y: snap.y,
             z: snap.z,
-            expectedName: snap.name
+            expectedName: snap.name,
+            liveRefresh: false
+        )
+    }
+
+    /// Toggles background round-robin live WAILA refreshing (`Live` <-> `Frozen`) for a pinned WAILA card.
+    func toggleLiveRefresh(id: String) {
+        guard let idx = index(of: id), windows[idx].isLockedCopy else { return }
+        windows[idx].isLiveRefreshEnabled.toggle()
+        markLayoutDirty()
+        persistLayouts()
+    }
+
+    /// Round-robin polls ONE visible, live-enabled pinned WAILA card per call (typically invoked at 1 Hz from telemetry).
+    /// Skips minimized/hidden cards and lets the Java mod pixel-diff dedupe unchanged machines (0 bytes when idle!).
+    func pollNextLivePinnedWaila(using bridge: BridgeClient) {
+        guard bridge.isConnected && !areAllElementsHidden else { return }
+        let liveCards = windows.filter {
+            $0.isLockedCopy && $0.isVisibleInSpace && $0.isLiveRefreshEnabled && $0.pinnedInspectSnapshot != nil
+        }
+        guard !liveCards.isEmpty else { return }
+        let card = liveCards[liveRefreshCursor % liveCards.count]
+        liveRefreshCursor = (liveRefreshCursor + 1) % liveCards.count
+        guard let snap = card.pinnedInspectSnapshot else { return }
+        bridge.sendValidateRequest(
+            validateId: card.id,
+            x: snap.x,
+            y: snap.y,
+            z: snap.z,
+            expectedName: snap.name,
+            liveRefresh: true
         )
     }
 
@@ -929,6 +960,86 @@ final class SpatialWindowManager: ObservableObject {
         applyPreset(.defaultLayout)
     }
 
+    /// 1-tap Auto-Tidy Arc: arranges all currently open floating windows into a symmetrical, zero-overlap
+    /// curved cockpit arc centered at `x = 0` (1 row for <= 4 windows, balanced 2-row grid for 5+ windows).
+    func autoTidyVisibleWindows() {
+        let visibleFloating = windows.filter { $0.isVisibleInSpace && $0.pinMode == .floating }
+        guard !visibleFloating.isEmpty else { return }
+
+        let kindRank: (SpatialWindow) -> Int = { win in
+            if win.isLockedCopy { return 60 }
+            if win.isPoppedDashboard { return 50 }
+            switch win.kind {
+            case .controls: return 10
+            case .dashboards: return 20
+            case .inspector: return 30
+            case .alerts: return 40
+            case .environment: return 45
+            }
+        }
+        let sorted = visibleFloating.sorted { a, b in
+            let ra = kindRank(a)
+            let rb = kindRank(b)
+            if ra != rb { return ra < rb }
+            return a.displayTitle < b.displayTitle
+        }
+
+        // Clear stale dock chains among floating windows so the tidy arc is completely clean
+        for win in sorted {
+            if let idx = index(of: win.id) {
+                windows[idx].dockedTo = nil
+            }
+        }
+
+        let rows: [[SpatialWindow]]
+        if sorted.count <= 4 {
+            rows = [sorted]
+        } else {
+            let split = (sorted.count + 1) / 2
+            rows = [Array(sorted[..<split]), Array(sorted[split...])]
+        }
+
+        let rowHeights: [Float] = rows.map { row in
+            row.map { effectiveHeightMeters(for: $0) }.max() ?? 0.30
+        }
+        let totalStackH = rowHeights.reduce(0, +) + Float(max(0, rows.count - 1)) * dockGapY
+        var cursorY = totalStackH * 0.5 + 0.04
+
+        for (rIdx, row) in rows.enumerated() {
+            let rowH = rowHeights[rIdx]
+            let centerY = cursorY - rowH * 0.5
+            cursorY -= (rowH + dockGapY)
+
+            // Compute exact cylindrical arc spans for every item in this row at radialOffset = 0
+            let halfSpans: [Float] = row.map {
+                halfWidthArcSpan(effectiveHalfWidthMeters(for: $0), radialOffset: 0, halfGap: dockGapX * 0.5)
+            }
+            let totalArc = halfSpans.reduce(Float(0)) { $0 + $1 * 2.0 }
+            var cursorX = -totalArc * 0.5
+            for (cIdx, win) in row.enumerated() {
+                let hs = halfSpans[cIdx]
+                let cx = cursorX + hs
+                cursorX += hs * 2.0
+                if let idx = index(of: win.id) {
+                    let proposed = SIMD3<Float>(cx, centerY, 0.0)
+                    windows[idx].position = clampPositionIfTabletop(
+                        proposed,
+                        halfW: effectiveHalfWidthMeters(for: windows[idx]),
+                        halfH: effectiveHalfHeightMeters(for: windows[idx])
+                    )
+                }
+            }
+        }
+
+        livePositions.removeAll()
+        liveScales.removeAll()
+        liveSnapPreview = nil
+        activeSnapPreview = nil
+        captureUnscaledRootPositions()
+        markLayoutDirty()
+        persistLayouts()
+    }
+
     // MARK: - Named Custom HUD/UI Layouts (Save, Rename, Load, Delete)
 
     @discardableResult
@@ -955,7 +1066,8 @@ final class SpatialWindowManager: ObservableObject {
                 id: win.id, title: win.title, customTitle: win.customTitle,
                 posX: win.position.x, posY: win.position.y, posZ: win.position.z,
                 userScale: Double(win.userScale), pinMode: win.pinMode, dockedTo: win.dockedTo,
-                snapshot: snap.strippingWailaImage()
+                snapshot: snap.strippingWailaImage(),
+                isLiveRefreshEnabled: win.isLiveRefreshEnabled
             )
         }
         let poppedToSave: [PersistedPoppedDashboard] = windows.compactMap { win in
@@ -1057,7 +1169,9 @@ final class SpatialWindowManager: ObservableObject {
                 position: clampedPos, isOpen: true, isMinimized: false,
                 pinMode: item.pinMode, dockedTo: item.dockedTo,
                 tabParentId: nil, activeTabId: nil, pinnedInspectSnapshot: hydratePinnedSnapshot(item.snapshot, id: item.id),
-                poppedDashboardId: nil, validationError: nil, zOrder: bumpZ()
+                poppedDashboardId: nil, validationError: nil,
+                isLiveRefreshEnabled: item.isLiveRefreshEnabled ?? true,
+                zOrder: bumpZ()
             ))
         }
         // Restore popped-out Custom GUIs (preserving tabParentId!)
@@ -1379,18 +1493,18 @@ final class SpatialWindowManager: ObservableObject {
         persistLayouts()
     }
 
-    // MARK: - Tabletop Bounds Soft-Clamp (Expanded 2.80m x 1.90m x 2.80m Volume + 150° Cylindrical Orbit)
+    // MARK: - Tabletop Bounds Soft-Clamp (2.00m x 1.45m x 2.00m Volume + 150° Cylindrical Orbit)
 
     private func clampPositionIfTabletop(_ pos: SIMD3<Float>, halfW: Float, halfH: Float) -> SIMD3<Float> {
         guard activeMode == .tabletop else { return pos }
-        // Allow full cylindrical wraparound arc (`±1.85m` arc length ≈ `±70°`) so snapped wings never collide at the edges!
-        let maxX = max(1.10, 1.88 - halfW)
-        let maxY = max(0.42, 0.86 - halfH)
-        let minY = min(-0.36, -0.78 + halfH)
+        // Allow wide cylindrical wraparound arc while keeping depth safely inside the 2.00m volumetric bounds
+        let maxX = max(1.05, 1.65 - halfW)
+        let maxY = max(0.36, 0.68 - halfH)
+        let minY = min(-0.32, -0.64 + halfH)
         return SIMD3<Float>(
             min(max(pos.x, -maxX), maxX),
             min(max(pos.y, minY), maxY),
-            min(max(pos.z, -0.58), 0.58)
+            min(max(pos.z, -0.48), 0.48)
         )
     }
 
@@ -1435,7 +1549,8 @@ final class SpatialWindowManager: ObservableObject {
                 && !excluding.contains(target.id) {
                 if abs(proposedPos.z - target.position.z) > 0.22 { continue }
                 let tgtW = effectiveWidthMeters(for: target)
-                let tgtHalfH = effectiveHalfHeightMeters(for: target)
+                let tgtH = effectiveHeightMeters(for: target)
+                let tgtHalfH = tgtH * 0.5
                 let distXY = hypot(proposedPos.x - target.position.x, proposedPos.y - target.position.y)
                 let titleBarY = target.position.y + tgtHalfH - 0.025
                 let distTitle = hypot(proposedPos.x - target.position.x, proposedPos.y - titleBarY)
@@ -1449,7 +1564,8 @@ final class SpatialWindowManager: ObservableObject {
                         alignOffset: 0,
                         snappedPosition: target.position,
                         highlightCenter: SIMD3<Float>(target.position.x, titleBarY, target.position.z + 0.008),
-                        highlightSize: SIMD3<Float>(max(0.12, tgtW * 0.92), 0.012, 0.010)
+                        highlightSize: SIMD3<Float>(max(0.12, tgtW * 0.92), 0.012, 0.010),
+                        ghostSize: SIMD2<Float>(tgtW, tgtH)
                     )
                 }
             }
@@ -1469,6 +1585,11 @@ final class SpatialWindowManager: ObservableObject {
             let sumHalfH = srcHalfH + tgtHalfH + dockGapY
             let tgtEdgeArc = halfWidthArcSpan(tgtHalfW, radialOffset: target.position.z, halfGap: dockGapX * 0.5)
 
+            let heightMatchRatio = target.heightMeters / max(0.05, src.heightMeters)
+            let sidePreviewMult: Float = (heightMatchRatio >= 0.78 && heightMatchRatio <= 1.28) ? heightMatchRatio : 1.0
+            let sideGhostSize = SIMD2<Float>(srcW * sidePreviewMult, srcH * sidePreviewMult)
+            let verticalGhostSize = SIMD2<Float>(srcW, srcH)
+
             let rightX = target.position.x + sumHalfW
             let rightDist = abs(proposedPos.x - rightX)
             let yOverlap = abs(proposedPos.y - target.position.y) <= (srcHalfH + tgtHalfH + 0.04)
@@ -1484,7 +1605,8 @@ final class SpatialWindowManager: ObservableObject {
                         alignOffset: alignedY - target.position.y,
                         snappedPosition: candPos,
                         highlightCenter: SIMD3<Float>(seamX, (alignedY + target.position.y) * 0.5, target.position.z),
-                        highlightSize: SIMD3<Float>(0.007, max(0.08, seamH), 0.007)
+                        highlightSize: SIMD3<Float>(0.007, max(0.08, seamH), 0.007),
+                        ghostSize: sideGhostSize
                     )
                 }
             }
@@ -1503,7 +1625,8 @@ final class SpatialWindowManager: ObservableObject {
                         alignOffset: alignedY - target.position.y,
                         snappedPosition: candPos,
                         highlightCenter: SIMD3<Float>(seamX, (alignedY + target.position.y) * 0.5, target.position.z),
-                        highlightSize: SIMD3<Float>(0.007, max(0.08, seamH), 0.007)
+                        highlightSize: SIMD3<Float>(0.007, max(0.08, seamH), 0.007),
+                        ghostSize: sideGhostSize
                     )
                 }
             }
@@ -1528,7 +1651,8 @@ final class SpatialWindowManager: ObservableObject {
                         alignOffset: alignedX - target.position.x,
                         snappedPosition: candPos,
                         highlightCenter: SIMD3<Float>((alignedX + target.position.x) * 0.5, seamY, target.position.z),
-                        highlightSize: SIMD3<Float>(max(0.08, seamW), 0.007, 0.007)
+                        highlightSize: SIMD3<Float>(max(0.08, seamW), 0.007, 0.007),
+                        ghostSize: verticalGhostSize
                     )
                 }
             }
@@ -1552,7 +1676,8 @@ final class SpatialWindowManager: ObservableObject {
                         alignOffset: alignedX - target.position.x,
                         snappedPosition: candPos,
                         highlightCenter: SIMD3<Float>((alignedX + target.position.x) * 0.5, seamY, target.position.z),
-                        highlightSize: SIMD3<Float>(max(0.08, seamW), 0.007, 0.007)
+                        highlightSize: SIMD3<Float>(max(0.08, seamW), 0.007, 0.007),
+                        ghostSize: verticalGhostSize
                     )
                 }
             }
@@ -1791,7 +1916,8 @@ final class SpatialWindowManager: ObservableObject {
                 userScale: Double(win.userScale),
                 pinMode: win.pinMode,
                 dockedTo: win.dockedTo,
-                snapshot: snap.strippingWailaImage()
+                snapshot: snap.strippingWailaImage(),
+                isLiveRefreshEnabled: win.isLiveRefreshEnabled
             )
         }
         if let data = try? JSONEncoder().encode(lockedToSave) {
@@ -1912,6 +2038,7 @@ final class SpatialWindowManager: ObservableObject {
                 activeTabId: nil,
                 pinnedInspectSnapshot: hydratePinnedSnapshot(item.snapshot, id: item.id),
                 validationError: nil,
+                isLiveRefreshEnabled: item.isLiveRefreshEnabled ?? true,
                 zOrder: bumpZ()
             )
             windows.append(card)

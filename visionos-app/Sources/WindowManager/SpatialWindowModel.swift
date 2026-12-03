@@ -140,6 +140,9 @@ struct SnapCandidate: Equatable {
     let snappedPosition: SIMD3<Float>
     let highlightCenter: SIMD3<Float>
     let highlightSize: SIMD3<Float>
+    /// Exact destination `(widthMeters, heightMeters)` of the dragged window (including height-matched scale)
+    /// for rendering the full curved destination ghost outline!
+    let ghostSize: SIMD2<Float>
 
     var edge: DockEdge? {
         if case .edge(let e) = kind { return e }
@@ -231,6 +234,8 @@ struct PersistedLockedElement: Equatable, Codable {
     var pinMode: SpatialPinMode
     var dockedTo: DockLink?
     var snapshot: InspectResult
+    /// Whether this pinned WAILA card participates in background round-robin live refreshing (default `true`).
+    var isLiveRefreshEnabled: Bool? = true
 
     var position: SIMD3<Float> {
         SIMD3<Float>(posX, posY, posZ)
@@ -381,6 +386,8 @@ struct SpatialWindow: Identifiable, Equatable {
     var poppedDashboardId: String? = nil
     /// Non-nil when a persisted locked element failed live validation (e.g. target block was broken/changed).
     var validationError: String? = nil
+    /// For locked/pinned WAILA cards: enables background round-robin live tooltip refresh (`true` = Live, `false` = Frozen).
+    var isLiveRefreshEnabled: Bool = true
     var zOrder: Int
 
     var displayTitle: String {

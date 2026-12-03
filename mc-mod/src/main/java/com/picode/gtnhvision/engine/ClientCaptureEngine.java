@@ -3359,8 +3359,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         int by = json.get("y").getAsInt();
                         int bz = json.get("z").getAsInt();
                         String expected = json.has("expectedName") ? json.get("expectedName").getAsString() : "";
+                        String liveFlag = (json.has("liveRefresh") && json.get("liveRefresh").getAsBoolean()) ? "1" : "0";
                         if (pendingValidateRequests.size() < 64) {
-                            pendingValidateRequests.offer(new String[] { vid, String.valueOf(bx), String.valueOf(by), String.valueOf(bz), expected });
+                            pendingValidateRequests.offer(new String[] { vid, String.valueOf(bx), String.valueOf(by), String.valueOf(bz), expected, liveFlag });
                         }
                     } else if (json.has("cancel") && json.get("cancel").getAsBoolean()) {
                         pendingInspectRequests.offer(new double[0]);
@@ -3390,6 +3391,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int by = Integer.parseInt(req[2]);
         int bz = Integer.parseInt(req[3]);
         String expectedName = req[4];
+        boolean liveRefresh = req.length >= 6 && "1".equals(req[5]);
 
         boolean loaded = world.blockExists(bx, by, bz);
         Block block = loaded ? safeGetBlock(world, bx, by, bz) : null;
@@ -3436,6 +3438,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         }
         sb.append("}");
         String responseJson = sb.toString();
+        if (valid && liveRefresh) {
+            // Periodic round-robin live refresh: skip blank validation packet & only broadcast when PNG pixels change!
+            waila.requestOneShot(world, bx, by, bz, responseJson, wsServer, validateId, false);
+            return;
+        }
         byte[] payload = responseJson.getBytes(StandardCharsets.UTF_8);
         ByteBuffer buf = ByteBuffer.allocate(5 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
         buf.put((byte) 0x09);
@@ -3443,8 +3450,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         buf.put(payload);
         wsServer.broadcast(buf.array());
         if (valid) {
-            // Queue a one-shot live 1:1 WAILA PNG capture so persisted/pinned cards immediately render fresh tooltips!
-            waila.requestOneShot(world, bx, by, bz, responseJson, wsServer);
+            // Initial connect/reconnect or manual refresh: force a fresh 1:1 WAILA PNG capture immediately!
+            waila.requestOneShot(world, bx, by, bz, responseJson, wsServer, validateId, true);
         }
     }
 

@@ -49,8 +49,8 @@ final class SceneManager: ObservableObject {
     /// Non-published counters & high-frequency transforms so 90 Hz streaming/gestures NEVER churn SwiftUI bodies!
     private(set) var activeEntitiesCount: Int = 0
     private(set) var activeTriangles: Int = 0
-    /// Default Tabletop world center pushed BEHIND (`z = -0.36`) so all menus, GUIs, pins & Dock spawn cleanly IN FRONT (`+Z`)!
-    static let defaultTabletopWorldOffset = SIMD3<Float>(0, -0.06, -0.36)
+    /// Default Tabletop world center positioned cleanly BEHIND front UI (`z = -0.20`) inside the 2.00m volume!
+    static let defaultTabletopWorldOffset = SIMD3<Float>(0, -0.06, -0.20)
     var dioramaScale: Float = 0.0085 { didSet { applyDioramaTransform() } }
     var dioramaOffset: SIMD3<Float> = SceneManager.defaultTabletopWorldOffset { didSet { applyDioramaTransform() } }
     var yawRadians: Float = 0.0 { didSet { applyDioramaTransform() } }
@@ -673,19 +673,19 @@ final class SceneManager: ObservableObject {
         }
     }
 
-    /// Computes the exact Tabletop translation that places the live Minecraft player centered in the REAR world sphere (`z = -0.36`)
-    /// so all menus, GUIs, pins & Dock stay cleanly unobstructed in FRONT (`+Z`).
+    /// Computes the exact Tabletop translation that places the live Minecraft player centered in the REAR world sphere (`z = -0.20`)
+    /// so all menus, GUIs, pins & Dock stay cleanly unobstructed in FRONT (`+Z`) and strictly inside the 2.00m volume!
     private func targetDioramaOffsetForPlayer() -> SIMD3<Float> {
         let base = Self.defaultTabletopWorldOffset
-        guard hasReceivedPlayerBeacon else {
+        guard hasReceivedPlayerBeacon && hasLockedWorldOrigin else {
             return base
         }
         let local = lastPlayerWorldPos - worldOrigin
         let rotated = dioramaRotation.act(local * dioramaScale)
         return SIMD3<Float>(
-            min(max(-rotated.x + base.x, -1.25), 1.25),
-            min(max(-rotated.y + base.y, -0.78), 0.78),
-            min(max(-rotated.z + base.z, -1.20), 1.20)
+            min(max(-rotated.x + base.x, -0.72), 0.72),
+            min(max(-rotated.y + base.y, -0.48), 0.48),
+            min(max(-rotated.z + base.z, -0.64), 0.56)
         )
     }
 
@@ -696,7 +696,9 @@ final class SceneManager: ObservableObject {
             yawRadians = companionHeadingUp ? ((lastPlayerYawDeg + 180.0) * .pi / 180.0) : 0.0
         }
         dioramaOffset = targetDioramaOffsetForPlayer()
-        hasCenteredTabletopOnPlayer = true
+        if hasReceivedPlayerBeacon && hasLockedWorldOrigin {
+            hasCenteredTabletopOnPlayer = true
+        }
     }
 
     /// Silky 90 fps companion tracking (Desk Tilt, Heading-Up 3D radar spin, and Live Player Follow) with ZERO SwiftUI body churn.
@@ -719,7 +721,7 @@ final class SceneManager: ObservableObject {
             }
         }
 
-        if companionFollowPlayer && hasReceivedPlayerBeacon {
+        if companionFollowPlayer && hasReceivedPlayerBeacon && hasLockedWorldOrigin {
             let desired = targetDioramaOffsetForPlayer()
             if simd_distance(dioramaOffset, desired) > 0.0006 {
                 let alpha = 1.0 - exp(-6.5 * dt)
@@ -729,7 +731,7 @@ final class SceneManager: ObservableObject {
     }
 
     private func applyAutoYSliceForPlayerY() {
-        guard companionAutoYSlice && hasReceivedPlayerBeacon else { return }
+        guard companionAutoYSlice && hasReceivedPlayerBeacon && hasLockedWorldOrigin else { return }
         // Peel away roofs & surface terrain starting ~6 blocks above the player's feet
         let targetSubchunkY = min(15, max(0, (Int(floor(lastPlayerWorldPos.y)) + 6) >> 4))
         if maxSubchunkY != targetSubchunkY {
@@ -823,6 +825,11 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    /// Highest-severity active GregTech alert (`fault` prioritized over `maintenance`), or `nil` when all machines are OK.
+    var highestSeverityAlert: AlertBeacon? {
+        alertBeacons.first(where: { $0.severity == "fault" }) ?? alertBeacons.first
+    }
+
     /// Centers the Tabletop hologram cleanly on `(x, y, z)` in the rear world sphere so Teleport works in Tabletop without hitting front UI!
     func focusTabletopOn(x: Int, y: Int, z: Int) {
         companionFollowPlayer = false
@@ -832,9 +839,9 @@ final class SceneManager: ObservableObject {
         let local = localPositionInWorldRoot(x: x, y: y, z: z)
         let rotated = dioramaRotation.act(local * dioramaScale)
         dioramaOffset = SIMD3<Float>(
-            min(max(-rotated.x + base.x, -1.25), 1.25),
-            min(max(-rotated.y + base.y, -0.78), 0.78),
-            min(max(-rotated.z + base.z, -1.20), 1.20)
+            min(max(-rotated.x + base.x, -0.72), 0.72),
+            min(max(-rotated.y + base.y, -0.48), 0.48),
+            min(max(-rotated.z + base.z, -0.64), 0.56)
         )
     }
 
@@ -933,7 +940,7 @@ final class SceneManager: ObservableObject {
         if companionAutoYSlice {
             applyAutoYSliceForPlayerY()
         }
-        if !hasCenteredTabletopOnPlayer && !isImmersiveOpen {
+        if !hasCenteredTabletopOnPlayer && hasLockedWorldOrigin && !isImmersiveOpen {
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         }
     }
@@ -1039,6 +1046,9 @@ final class SceneManager: ObservableObject {
                     lastPlayerWorldPos.z - worldOrigin.z
                 )
             }
+        }
+        if !isImmersiveOpen {
+            centerDioramaOnPlayer(preserveScaleAndYaw: true)
         }
     }
 
@@ -1692,10 +1702,22 @@ final class SceneManager: ObservableObject {
                 }
             }
         }
-        // Build a fast 1-part static-mesh collision BVH at `.utility` priority with proper cancellation propagation!
+        // Build fast 1-part static-mesh collision BVHs ONLY for nearby interactive chunks (within ~2 chunks of player/origin)
+        // so outer-ring chunks render at full detail with ZERO 90 Hz eye-tracking raycast BVH overhead on M2!
+        let refX = hasReceivedPlayerBeacon ? lastPlayerWorldPos.x : worldOrigin.x
+        let refZ = hasReceivedPlayerBeacon ? lastPlayerWorldPos.z : worldOrigin.z
+        let refCx = Int32(floor(refX / 16.0))
+        let refCz = Int32(floor(refZ / 16.0))
+        let dcx = key.cx - refCx
+        let dcz = key.cz - refCz
+        let isNearInteractive = (dcx * dcx + dcz * dcz) <= 5
         let nowCol = CACurrentMediaTime()
         let prevColTime = lastCollisionBuildTime[key] ?? 0
-        if targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0 {
+        if !isNearInteractive {
+            if targetEntity.collision != nil {
+                targetEntity.collision = nil
+            }
+        } else if targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0 {
             let meshForCollision: MeshResource
             if !usedStockPath && fallbackBucketCount > 1 {
                 var cDesc = MeshDescriptor(name: "col_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)")

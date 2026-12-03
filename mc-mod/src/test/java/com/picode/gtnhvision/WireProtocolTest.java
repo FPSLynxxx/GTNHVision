@@ -114,4 +114,50 @@ public class WireProtocolTest {
         assertFalse(decoded.contains("lscStored"));
         assertFalse(decoded.contains("lscCharge"));
     }
+
+    @Test
+    public void testExtendedCrosshairBeaconAndLiveRefreshValidateFraming() {
+        // Verify 33-byte 0x05 ENTITY_BATCH extended crosshair format stays little-endian & 20-byte prefix compatible
+        ByteBuffer beacon = ByteBuffer.allocate(38).order(ByteOrder.LITTLE_ENDIAN);
+        beacon.put(WireProtocol.MSG_ENTITY_BATCH);
+        beacon.putInt(33);
+        beacon.putInt(0);
+        beacon.putFloat(-240.5f);
+        beacon.putFloat(64.0f);
+        beacon.putFloat(132.25f);
+        beacon.putFloat(180.0f);
+        beacon.put((byte) 1);
+        beacon.putInt(-241);
+        beacon.putInt(65);
+        beacon.putInt(133);
+
+        ByteBuffer read = ByteBuffer.wrap(beacon.array()).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(WireProtocol.MSG_ENTITY_BATCH, read.get());
+        assertEquals(33, read.getInt());
+        assertEquals(0, read.getInt());
+        assertEquals(-240.5f, read.getFloat(), 1e-6f);
+        assertEquals(64.0f, read.getFloat(), 1e-6f);
+        assertEquals(132.25f, read.getFloat(), 1e-6f);
+        assertEquals(180.0f, read.getFloat(), 1e-6f);
+        assertEquals((byte) 1, read.get());
+        assertEquals(-241, read.getInt());
+        assertEquals(65, read.getInt());
+        assertEquals(133, read.getInt());
+        assertEquals(0, read.remaining());
+
+        // Verify 0x08 validateId + liveRefresh framing round-trips UTF-8 JSON cleanly
+        String req = "{\"validateId\":\"locked-waila-1\",\"x\":-240,\"y\":64,\"z\":132,\"expectedName\":\"EBF\",\"liveRefresh\":true}";
+        byte[] payload = req.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer frame = ByteBuffer.allocate(5 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        frame.put(WireProtocol.MSG_INSPECT_REQUEST);
+        frame.putInt(payload.length);
+        frame.put(payload);
+        ByteBuffer rf = ByteBuffer.wrap(frame.array()).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(WireProtocol.MSG_INSPECT_REQUEST, rf.get());
+        byte[] out = new byte[rf.getInt()];
+        rf.get(out);
+        String parsed = new String(out, StandardCharsets.UTF_8);
+        assertTrue(parsed.contains("\"liveRefresh\":true"));
+        assertTrue(parsed.contains("\"validateId\":\"locked-waila-1\""));
+    }
 }

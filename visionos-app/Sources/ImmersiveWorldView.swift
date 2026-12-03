@@ -35,6 +35,7 @@ private final class ImmersiveRenderState {
     var lastAppliedShadows: Bool? = nil
     var lastAppliedPassthrough: Bool? = nil
     var lastAppliedDim: Int32? = nil
+    var lastAppliedSunPos: SIMD3<Float>? = nil
     var hasInitializedPose: Bool = false
     var latestHeadWorldPos: SIMD3<Float> = SIMD3<Float>(0, 1.45, 0)
     var latestHeadForwardXZ: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
@@ -229,7 +230,7 @@ struct ImmersiveWorldView: View {
 
                 rs.sunUpdateAccum += dt
                 let isStorm = sceneManager.effectiveWeather == .storm && sceneManager.weatherFxEnabled
-                if isStorm || rs.sunUpdateAccum >= 0.10 {
+                if isStorm || rs.sunUpdateAccum >= 0.50 {
                     rs.sunUpdateAccum = 0
                     applySkyAndSun(force: false)
                 }
@@ -307,6 +308,7 @@ struct ImmersiveWorldView: View {
                 if !assigned.isEmpty {
                     bridge.sendWidgetPoll(coords: assigned)
                 }
+                windowManager.pollNextLivePinnedWaila(using: bridge)
             }
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
@@ -750,14 +752,19 @@ struct ImmersiveWorldView: View {
         let passthrough = sceneManager.usePassthrough
         let dim = sceneManager.currentDimension
 
-        // Always keep directional sun arc smoothly synced (including 90 fps storm lightning flashes!)
+        // Keep directional sun arc smoothly synced while skipping redundant per-frame matrix writes at 90 fps!
         if let sun = rs.sunLight {
             let l = sceneManager.computeSunLighting(distance: 24.0)
-            sun.light.intensity = l.intensity
-            sun.light.color = l.color
-            sun.look(at: .zero, from: l.pos, relativeTo: nil)
-            rs.fillLight?.light.intensity = l.fillIntensity
-            rs.fillLight?.light.color = l.fillColor
+            let isStorm = weather == .storm && fxOn
+            let sunMoved = rs.lastAppliedSunPos.map { simd_distance($0, l.pos) > 0.06 } ?? true
+            if force || isStorm || sunMoved || rs.lastAppliedWeather != weather || rs.lastAppliedDim != dim {
+                sun.light.intensity = l.intensity
+                sun.light.color = l.color
+                sun.look(at: .zero, from: l.pos, relativeTo: nil)
+                rs.fillLight?.light.intensity = l.fillIntensity
+                rs.fillLight?.light.color = l.fillColor
+                rs.lastAppliedSunPos = l.pos
+            }
             if force || rs.lastAppliedShadows != shadows {
                 sun.shadow = shadows ? DirectionalLightComponent.Shadow(maximumDistance: 36.0, depthBias: 0.35) : nil
             }

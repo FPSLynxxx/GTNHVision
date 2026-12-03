@@ -443,3 +443,204 @@ describe("Audit Hardening Guardrails", () => {
     expect(yml).not.toContain("NSAllowsArbitraryLoads: true");
   });
 });
+
+// ============================================================================
+// 6. Companion Mode, Live Pinned WAILA, Cylindrical Orbit, Auto-Tidy,
+//    Auto-Reconnect, Tabletop Visibility & 1:1 90fps Regression Suite
+// ============================================================================
+describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressions", () => {
+  test("0x05 ENTITY_BATCH supports both 20-byte legacy and 33-byte crosshair extension", () => {
+    // 20-byte legacy beacon
+    const legacy = new Uint8Array(20);
+    const ldv = new DataView(legacy.buffer);
+    ldv.setInt32(0, 0, true);
+    ldv.setFloat32(4, -240.5, true);
+    ldv.setFloat32(8, 64.0, true);
+    ldv.setFloat32(12, 132.25, true);
+    ldv.setFloat32(16, 180.0, true);
+    const fLegacy = parseFrame(buildFrame(0x05, legacy))!;
+    expect(fLegacy.msgType).toBe(0x05);
+    expect(fLegacy.payload.length).toBe(20);
+
+    // 33-byte extended beacon with crosshair target block
+    const ext = new Uint8Array(33);
+    ext.set(legacy, 0);
+    const edv = new DataView(ext.buffer);
+    edv.setUint8(20, 1);
+    edv.setInt32(21, -241, true);
+    edv.setInt32(25, 65, true);
+    edv.setInt32(29, 133, true);
+    const fExt = parseFrame(buildFrame(0x05, ext))!;
+    expect(fExt.msgType).toBe(0x05);
+    expect(fExt.payload.length).toBe(33);
+    const pdv = new DataView(fExt.payload.buffer, fExt.payload.byteOffset, fExt.payload.byteLength);
+    expect(pdv.getUint8(20)).toBe(1);
+    expect(pdv.getInt32(21, true)).toBe(-241);
+    expect(pdv.getInt32(25, true)).toBe(65);
+    expect(pdv.getInt32(29, true)).toBe(133);
+  });
+
+  test("live loopback WebSocket handles pinned WAILA validateId + liveRefresh PNG response", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return;
+        return new Response("ok");
+      },
+      websocket: {
+        message(ws, msg) {
+          const bytes = msg instanceof Uint8Array ? msg : new Uint8Array(msg as ArrayBuffer);
+          const frame = parseFrame(bytes);
+          if (!frame || frame.msgType !== 0x08) return;
+          const req = JSON.parse(new TextDecoder().decode(frame.payload));
+          if (req.validateId && req.liveRefresh === true) {
+            const resp = new TextEncoder().encode(
+              JSON.stringify({
+                x: req.x,
+                y: req.y,
+                z: req.z,
+                meta: 0,
+                name: req.expectedName,
+                mod: "gregtech",
+                category: "validate",
+                status: "Valid",
+                statusColor: "green",
+                progress: -1,
+                progressText: "",
+                euText: "",
+                lines: [],
+                items: [],
+                validateId: req.validateId,
+                isValid: true,
+                wailaImage: "iVBORw0KGgoAAAANSUhEUg==",
+                wailaImageWidth: 200,
+                wailaImageHeight: 80,
+              })
+            );
+            ws.send(buildFrame(0x09, resp));
+          }
+        },
+      },
+    });
+
+    try {
+      const respJson: any = await new Promise((resolveDone, rejectDone) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+        ws.binaryType = "arraybuffer";
+        const timeout = setTimeout(() => rejectDone(new Error("WAILA liveRefresh timeout")), 4000);
+        ws.onopen = () => {
+          const req = new TextEncoder().encode(
+            JSON.stringify({
+              validateId: "locked-waila-1",
+              x: -240,
+              y: 64,
+              z: 132,
+              expectedName: "Electric Blast Furnace",
+              liveRefresh: true,
+            })
+          );
+          ws.send(buildFrame(0x08, req));
+        };
+        ws.onmessage = (ev) => {
+          const frame = parseFrame(new Uint8Array(ev.data as ArrayBuffer));
+          if (!frame || frame.msgType !== 0x09) return;
+          clearTimeout(timeout);
+          ws.close();
+          resolveDone(JSON.parse(new TextDecoder().decode(frame.payload)));
+        };
+        ws.onerror = (e) => {
+          clearTimeout(timeout);
+          rejectDone(e);
+        };
+      });
+
+      expect(respJson.validateId).toBe("locked-waila-1");
+      expect(respJson.isValid).toBe(true);
+      expect(respJson.wailaImage).toBe("iVBORw0KGgoAAAANSUhEUg==");
+      expect(respJson.wailaImageWidth).toBe(200);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("Tabletop volume stays within visionOS 2.0m volumetric bounds & guards pre-origin beacon", () => {
+    const appSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "GTNHVisionApp.swift"), "utf8");
+    const sizeMatch = appSwift.match(/\.defaultSize\(width:\s*([0-9.]+),\s*height:\s*([0-9.]+),\s*depth:\s*([0-9.]+)/);
+    expect(sizeMatch).not.toBeNull();
+    expect(parseFloat(sizeMatch![1])).toBeLessThanOrEqual(2.2);
+    expect(parseFloat(sizeMatch![2])).toBeLessThanOrEqual(1.6);
+    expect(parseFloat(sizeMatch![3])).toBeLessThanOrEqual(2.2);
+
+    const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
+    expect(smSwift).toContain("guard hasReceivedPlayerBeacon && hasLockedWorldOrigin");
+    expect(smSwift).toContain("isNearInteractive");
+  });
+
+  test("1:1 Immersive respects user nearChunkRadius (never forces 9x9 radius 4) & throttles sun updates", () => {
+    const cpSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ControlPanelView.swift"), "utf8");
+    const dioramaSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
+    const immSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ImmersiveWorldView.swift"), "utf8");
+
+    expect(cpSwift).not.toContain("max(sceneManager.nearChunkRadius, 4)");
+    expect(dioramaSwift).not.toContain("max(sceneManager.nearChunkRadius, 4)");
+    expect(immSwift).toContain("rs.sunUpdateAccum >= 0.50");
+    expect(immSwift).toContain("lastAppliedSunPos");
+  });
+
+  test("WindowManager implements true 150-deg cylindrical orbit, full snap ghost outline, Auto-Tidy & Live pinned refresh", () => {
+    const entSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowEntities.swift"), "utf8");
+    const mgrSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowManager.swift"), "utf8");
+    const chromeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowChrome.swift"), "utf8");
+
+    expect(entSwift).toContain("static func projectToCockpit");
+    expect(entSwift).toContain("static func unprojectFromCockpit");
+    expect(entSwift).toContain("SpatialSnapGhostOutline");
+    expect(mgrSwift).toContain("func autoTidyVisibleWindows()");
+    expect(mgrSwift).toContain("func toggleLiveRefresh(id: String)");
+    expect(mgrSwift).toContain("func pollNextLivePinnedWaila(using bridge: BridgeClient)");
+    expect(mgrSwift).toContain("horizontalArcSpacing");
+    expect(mgrSwift).toContain("WailaPinned");
+    expect(chromeSwift).toContain("autoTidyButton");
+    expect(chromeSwift).toContain("onToggleLiveRefresh");
+  });
+
+  test("BridgeClient implements exponential-backoff auto-reconnect & WailaCaptureEngine supports NBT-warmed pinned dedup", () => {
+    const bridgeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "BridgeClient.swift"), "utf8");
+    const wailaJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "WailaCaptureEngine.java"), "utf8");
+    const engineJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "ClientCaptureEngine.java"), "utf8");
+
+    expect(bridgeSwift).toContain("func scheduleAutoReconnect()");
+    expect(bridgeSwift).toContain("userRequestedDisconnect");
+    expect(bridgeSwift).toContain("autoReconnectEnabled");
+    expect(wailaJava).toContain("activePinned");
+    expect(wailaJava).toContain("pinnedPixelHashes");
+    expect(wailaJava).toContain("nbtArrived");
+    expect(engineJava).toContain('"liveRefresh"');
+  });
+
+  test("CI defaults to fast macos-26 runner, Companion Bar & Side HUD include Focus Fault, Tap-to-Focus & Desktop Preview parity", () => {
+    const ciYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "build-visionos.yml"), "utf8");
+    expect(ciYml).toContain('default: "macos-26"');
+    expect(ciYml).toContain("inputs.runner || 'macos-26'");
+    expect(ciYml).not.toContain("inputs.runner || 'macos-15'");
+
+    const dioramaSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
+    const sideHudSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "CompanionWindowView.swift"), "utf8");
+    expect(dioramaSwift).toContain("highestSeverityAlert");
+    expect(dioramaSwift).toContain("Focus Fault");
+    expect(sideHudSwift).toContain("highestSeverityAlert");
+    expect(sideHudSwift).toContain("Focus Fault");
+
+    const chromeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowChrome.swift"), "utf8");
+    const viewsSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowViews.swift"), "utf8");
+    expect(chromeSwift).toContain("var onFocus: (() -> Void)? = nil");
+    expect(viewsSwift).toContain("onFocus: { windowManager.focus(id: window.id) }");
+    expect(viewsSwift).not.toContain("nearRadius: 8");
+
+    const previewHtml = readFileSync(join(REPO_ROOT, "scripts", "window-manager-preview.html"), "utf8");
+    expect(previewHtml).toContain('id="snap-ghost"');
+    expect(previewHtml).toContain('id="dock-auto-tidy"');
+    expect(previewHtml).toContain("data-toggle-live");
+    expect(previewHtml).toContain("function autoTidyVisibleWindows()");
+  });
+});

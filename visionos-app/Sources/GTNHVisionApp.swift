@@ -11,8 +11,7 @@ struct GTNHVisionApp: App {
         // 1. Primary Shared-Space Tabletop Volume (`UIWindowSceneSessionRoleVolumetricApplication`):
         //    Lives in the visionOS Shared Space so ALL your other Vision Pro apps (Safari, Discord,
         //    Mac Virtual Display, Music, etc.) stay open and usable right alongside your GTNH base!
-        //    Uses an enlarged 2.80m x 1.90m x 2.80m render volume centered on the player, with the
-        //    Tabletop bar & grab handle mounted behind and above so the full sphere stays unobstructed.
+        //    Sized at visionOS's crisp 2.00m x 1.45m x 2.00m volumetric ceiling (never clipped/clamped by OS!).
         WindowGroup(id: "TabletopVolume") {
             DioramaView()
                 .volumeBaseplateVisibility(.hidden)
@@ -23,7 +22,7 @@ struct GTNHVisionApp: App {
                 .environmentObject(dashboardStore)
         }
         .windowStyle(.volumetric)
-        .defaultSize(width: 2.80, height: 1.90, depth: 2.80, in: .meters)
+        .defaultSize(width: 2.00, height: 1.45, depth: 2.00, in: .meters)
 
         // 2. Detachable 2D Companion Side-Window (`WindowGroup(id: "CompanionWindow")`):
         //    Park directly beside your Virtual Monitor's left or right bezel in Shared Space for hands-free

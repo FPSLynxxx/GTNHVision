@@ -22,7 +22,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,7 +61,10 @@ public final class WailaCaptureEngine {
     });
     private final AtomicBoolean encoding = new AtomicBoolean();
     private final ConcurrentLinkedQueue<Request> pinnedQueue = new ConcurrentLinkedQueue<>();
+    private final Map<String, Integer> pinnedPixelHashes = new HashMap<>();
     private volatile Request active;
+    private volatile Request activePinned;
+    private long pinnedStartedNanos = 0;
     private Api api;
     private boolean apiInitFailed = false;
     private boolean hasAllocatedFbo = false;
@@ -67,19 +72,38 @@ public final class WailaCaptureEngine {
     private long nextCapture;
 
     public synchronized void request(World world, int x, int y, int z, String json, LanWebSocketServer server) {
-        active = new Request(world, x, y, z, json, server, false);
+        active = new Request(world, x, y, z, json, server, false, null, true);
         nextCapture = 0;
     }
 
     /** Enqueues a one-shot 1:1 WAILA capture for a persisted/pinned card without disturbing the primary live inspector. */
     public void requestOneShot(World world, int x, int y, int z, String json, LanWebSocketServer server) {
+        requestOneShot(world, x, y, z, json, server, null, true);
+    }
+
+    /**
+     * Enqueues a pinned WAILA capture with multiplayer NBT warmup and optional pixel-hash deduplication
+     * (`forceSend == false` skips encoding/broadcasting when the rendered pixels haven't changed).
+     */
+    public void requestOneShot(
+            World world, int x, int y, int z, String json, LanWebSocketServer server, String cacheKey, boolean forceSend) {
         if (world == null || server == null || pinnedQueue.size() >= 32) return;
-        pinnedQueue.offer(new Request(world, x, y, z, json, server, true));
+        if (cacheKey != null) {
+            // Avoid stacking duplicate pending refreshes for the exact same pinned card
+            for (Request pending : pinnedQueue) {
+                if (cacheKey.equals(pending.cacheKey)) return;
+            }
+            Request cur = activePinned;
+            if (cur != null && cacheKey.equals(cur.cacheKey)) return;
+        }
+        pinnedQueue.offer(new Request(world, x, y, z, json, server, true, cacheKey, forceSend));
     }
 
     public synchronized void cancel() {
         active = null;
+        activePinned = null;
         pinnedQueue.clear();
+        pinnedPixelHashes.clear();
     }
 
     public void shutdown() {
@@ -99,17 +123,24 @@ public final class WailaCaptureEngine {
     }
 
     public void pollRemoteNbt() {
-        Request request = active;
-        if (request == null || api == null) return;
+        if (api == null) return;
+        Request primary = active;
+        Request pinned = activePinned;
+        if (primary == null && pinned == null) return;
         try {
             Object originalAccessor = api.accessorInstance.get(null);
             if (originalAccessor == null) return;
             NBTTagCompound received = (NBTTagCompound) api.remoteNbt.get(originalAccessor);
-            if (matches(received, request) && received != request.lastRawRemoteNbt) {
-                request.lastRawRemoteNbt = received;
-                boolean changed = !received.equals(request.receivedNbt);
-                request.receivedNbt = (NBTTagCompound) received.copy();
+            if (primary != null && matches(received, primary) && received != primary.lastRawRemoteNbt) {
+                primary.lastRawRemoteNbt = received;
+                boolean changed = !received.equals(primary.receivedNbt);
+                primary.receivedNbt = (NBTTagCompound) received.copy();
                 if (changed) nextCapture = 0;
+            }
+            if (pinned != null && matches(received, pinned) && received != pinned.lastRawRemoteNbt) {
+                pinned.lastRawRemoteNbt = received;
+                pinned.receivedNbt = (NBTTagCompound) received.copy();
+                pinned.nbtArrived = true;
             }
         } catch (Throwable ignored) {}
     }
@@ -117,15 +148,34 @@ public final class WailaCaptureEngine {
     /** Called on Minecraft's render thread (RenderTickEvent.Phase.END). */
     public void onRender() {
         Minecraft mc = Minecraft.getMinecraft();
-        Request oneShot = pinnedQueue.peek();
-        Request request = (oneShot != null) ? oneShot : active;
+        long now = System.nanoTime();
+        if (activePinned == null && !pinnedQueue.isEmpty()) {
+            activePinned = pinnedQueue.poll();
+            pinnedStartedNanos = now;
+        }
+
+        // Prioritize activePinned pass 1 (triggers server NBT sync) or pass 2 (once fresh NBT arrives or 180ms elapses)
+        Request request = null;
+        boolean retiringPinned = false;
+        Request pinned = activePinned;
+        if (pinned != null) {
+            if (mc == null || mc.thePlayer == null || mc.theWorld != pinned.world || !pinned.server.hasClients()) {
+                activePinned = null;
+            } else if (pinned.capturesDone == 0) {
+                request = pinned;
+            } else if (pinned.nbtArrived || (now - pinnedStartedNanos) >= 180_000_000L) {
+                request = pinned;
+                retiringPinned = true;
+            }
+        }
+        if (request == null) {
+            request = active;
+        }
         if (request == null || mc == null || mc.thePlayer == null || mc.theWorld != request.world || !request.server.hasClients()) {
-            if (oneShot != null) {
-                pinnedQueue.poll();
-            } else if (request != null) {
+            if (request != null && !request.oneShot) {
                 cancel();
             }
-            if (active == null && pinnedQueue.isEmpty() && hasAllocatedFbo) {
+            if (active == null && activePinned == null && pinnedQueue.isEmpty() && hasAllocatedFbo) {
                 hasAllocatedFbo = false;
                 try {
                     OffscreenGlCaptureShim.release();
@@ -133,11 +183,13 @@ public final class WailaCaptureEngine {
             }
             return;
         }
-        long now = System.nanoTime();
         if (!request.oneShot && now < nextCapture) return;
         if (!encoding.compareAndSet(false, true)) return;
         if (request.oneShot) {
-            pinnedQueue.poll();
+            request.capturesDone++;
+            if (retiringPinned) {
+                activePinned = null;
+            }
         } else {
             nextCapture = now + 250_000_000L;
         }
@@ -159,11 +211,12 @@ public final class WailaCaptureEngine {
             }
             CapturedFrame frame = render(request, mc);
             hasAllocatedFbo = true;
+            final Request captureReq = request;
             encoder.execute(() -> {
                 try {
-                    encode(request, frame.width, frame.height, frame.black, frame.white);
+                    encode(captureReq, frame.width, frame.height, frame.black, frame.white);
                 } catch (Exception e) {
-                    sendError(request, e);
+                    sendError(captureReq, e);
                 } finally {
                     encoding.set(false);
                 }
@@ -340,7 +393,19 @@ public final class WailaCaptureEngine {
         for (int row = 0; row < cropH; row++) {
             System.arraycopy(pixels, (minY + row) * width + minX, cropped, row * cropW, cropW);
         }
-        if (!request.oneShot) {
+        if (request.oneShot) {
+            if (request.cacheKey != null) {
+                int pixelHash = Arrays.hashCode(cropped) ^ (cropW * 31) ^ (cropH * 131);
+                synchronized (this) {
+                    Integer prevHash = pinnedPixelHashes.get(request.cacheKey);
+                    boolean isFirstForce = request.forceSend && request.capturesDone <= 1;
+                    if (!isFirstForce && prevHash != null && prevHash == pixelHash) {
+                        return;
+                    }
+                    pinnedPixelHashes.put(request.cacheKey, pixelHash);
+                }
+            }
+        } else {
             synchronized (this) {
                 if (active != request) return;
                 if (request.lastWidth == cropW && request.lastHeight == cropH && Arrays.equals(request.lastPixels, cropped)
@@ -403,14 +468,19 @@ public final class WailaCaptureEngine {
         final String json;
         final LanWebSocketServer server;
         final boolean oneShot;
+        final String cacheKey;
+        final boolean forceSend;
         Object accessor;
         volatile NBTTagCompound lastRawRemoteNbt;
         volatile NBTTagCompound receivedNbt;
+        volatile boolean nbtArrived = false;
+        int capturesDone = 0;
         int[] lastPixels;
         int lastWidth, lastHeight;
         String lastError;
 
-        Request(World world, int x, int y, int z, String json, LanWebSocketServer server, boolean oneShot) {
+        Request(World world, int x, int y, int z, String json, LanWebSocketServer server,
+                boolean oneShot, String cacheKey, boolean forceSend) {
             this.world = world;
             this.x = x;
             this.y = y;
@@ -418,6 +488,8 @@ public final class WailaCaptureEngine {
             this.json = json;
             this.server = server;
             this.oneShot = oneShot;
+            this.cacheKey = cacheKey;
+            this.forceSend = forceSend;
         }
     }
 

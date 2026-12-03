@@ -14,11 +14,11 @@ on:
       runner:
         description: "GitHub macOS Apple Silicon runner (visionOS requires arm64)"
         required: false
-        default: "macos-15"
+        default: "macos-26"
         type: choice
         options:
-          - macos-15
           - macos-26
+          - macos-15
       run_simulator_tests:
         description: "Run visionOS Simulator XCTest suite (Tier A)"
         required: false
@@ -37,7 +37,7 @@ concurrency:
 jobs:
   build:
     name: Build Unsigned IPA (xros)
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
 
     steps:
       - name: Checkout repository (SHA-256 & PR compatible)
@@ -94,7 +94,7 @@ jobs:
   test-simulator:
     name: Unit & Launch Tests (xrsimulator)
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_simulator_tests)
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
 
     steps:
       - name: Checkout repository (SHA-256 & PR compatible)

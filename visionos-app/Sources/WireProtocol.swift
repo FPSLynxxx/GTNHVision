@@ -495,16 +495,31 @@ enum WireDecoder {
         return frame
     }
 
-    static func encodeValidateRequest(validateId: String, x: Int, y: Int, z: Int, expectedName: String) -> Data? {
+    static func encodeValidateRequest(
+        validateId: String,
+        x: Int,
+        y: Int,
+        z: Int,
+        expectedName: String,
+        liveRefresh: Bool = false
+    ) -> Data? {
         struct ValidatePayload: Codable {
             let validateId: String
             let x: Int
             let y: Int
             let z: Int
             let expectedName: String
+            let liveRefresh: Bool?
         }
         guard let json = try? JSONEncoder().encode(
-            ValidatePayload(validateId: validateId, x: x, y: y, z: z, expectedName: expectedName)
+            ValidatePayload(
+                validateId: validateId,
+                x: x,
+                y: y,
+                z: z,
+                expectedName: expectedName,
+                liveRefresh: liveRefresh ? true : nil
+            )
         ) else { return nil }
         var frame = Data(capacity: 5 + json.count)
         frame.append(WireMsgType.inspectRequest.rawValue)

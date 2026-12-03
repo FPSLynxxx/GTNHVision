@@ -342,4 +342,270 @@ final class GTNHVisionTests: XCTestCase {
         let finalX = mgr.window(kind: .controls)!.position.x
         XCTAssertEqual(finalX, origX, accuracy: 0.02)
     }
+
+    // MARK: - 7. Virtual-Monitor Companion, Cylindrical Orbit, Snap Ghost, Auto-Tidy, Live Pinned WAILA & Perf Regressions
+
+    func testPlayerBeaconExtendedCrosshairDecodeAndLegacyBackcompat() {
+        func appendI32(_ d: inout Data, _ v: Int32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+        func appendF32(_ d: inout Data, _ v: Float) { var le = v.bitPattern.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+
+        // 1. Legacy 20-byte payload (no crosshair bytes) -> lookBlock must be nil
+        var legacy = Data()
+        appendI32(&legacy, 0)
+        appendF32(&legacy, -100.5); appendF32(&legacy, 64.0); appendF32(&legacy, 200.25); appendF32(&legacy, 90.0)
+        guard let pktLegacy = WireDecoder.decodePlayerBeacon(legacy) else {
+            return XCTFail("Failed to decode legacy 20-byte beacon")
+        }
+        XCTAssertEqual(pktLegacy.dim, 0)
+        XCTAssertEqual(pktLegacy.x, -100.5, accuracy: 0.001)
+        XCTAssertNil(pktLegacy.lookBlock)
+
+        // 2. Extended 33-byte payload with hasLook = 1 -> decodes exact lookBlock
+        var ext = legacy
+        ext.append(1)
+        appendI32(&ext, -240); appendI32(&ext, 65); appendI32(&ext, 132)
+        guard let pktExt = WireDecoder.decodePlayerBeacon(ext) else {
+            return XCTFail("Failed to decode extended 33-byte beacon")
+        }
+        XCTAssertEqual(pktExt.lookBlock, SIMD3<Int32>(-240, 65, 132))
+
+        // 3. Extended 33-byte payload with hasLook = 0 -> lookBlock must be nil
+        var extNone = legacy
+        extNone.append(0)
+        appendI32(&extNone, 10); appendI32(&extNone, 20); appendI32(&extNone, 30)
+        XCTAssertNil(WireDecoder.decodePlayerBeacon(extNone)?.lookBlock)
+    }
+
+    func testValidateRequestEncodesLiveRefreshFlagCleanly() throws {
+        guard let normalFrame = WireDecoder.encodeValidateRequest(
+            validateId: "locked-1", x: 1, y: 64, z: 2, expectedName: "EBF", liveRefresh: false
+        ), let (_, normalPayload) = WireDecoder.decodeHeader(normalFrame) else {
+            return XCTFail("Failed to encode normal validate request")
+        }
+        let normalObj = try JSONSerialization.jsonObject(with: normalPayload) as? [String: Any]
+        XCTAssertEqual(normalObj?["validateId"] as? String, "locked-1")
+        XCTAssertNil(normalObj?["liveRefresh"])
+
+        guard let liveFrame = WireDecoder.encodeValidateRequest(
+            validateId: "locked-1", x: 1, y: 64, z: 2, expectedName: "EBF", liveRefresh: true
+        ), let (_, livePayload) = WireDecoder.decodeHeader(liveFrame) else {
+            return XCTFail("Failed to encode liveRefresh validate request")
+        }
+        let liveObj = try JSONSerialization.jsonObject(with: livePayload) as? [String: Any]
+        XCTAssertEqual(liveObj?["liveRefresh"] as? Bool, true)
+    }
+
+    @MainActor
+    func testCylindricalOrbitProjectAndUnprojectRoundTripWithoutDoubleZDrift() {
+        let samples: [SIMD3<Float>] = [
+            SIMD3<Float>(0.0, 0.0, 0.0),
+            SIMD3<Float>(1.15, 0.12, 0.0),    // ~43° right (past old 39° clamp wall!)
+            SIMD3<Float>(-1.75, -0.18, 0.15), // ~66° left, slightly closer
+            SIMD3<Float>(1.85, 0.25, -0.20)   // ~70° right, slightly farther
+        ]
+        for orig in samples {
+            let (worldPos, _) = SpatialWindowRig.projectToCockpit(orig)
+            let back = SpatialWindowRig.unprojectFromCockpit(worldPos)
+            XCTAssertEqual(back.x, orig.x, accuracy: 0.004)
+            XCTAssertEqual(back.y, orig.y, accuracy: 0.002)
+            XCTAssertEqual(back.z, orig.z, accuracy: 0.004)
+        }
+        // Orbiting past ±0.68 rad (1.03m) must keep increasing worldX rather than clamping flat
+        let (p45, _) = SpatialWindowRig.projectToCockpit(SIMD3<Float>(1.19, 0, 0))
+        let (p70, _) = SpatialWindowRig.projectToCockpit(SIMD3<Float>(1.85, 0, 0))
+        XCTAssertGreaterThan(p70.x, p45.x + 0.25)
+    }
+
+    @MainActor
+    func testSnapGhostOutlineDimensionsAndNonClippingSideSnap() {
+        let mgr = SpatialWindowManager(ephemeral: true)
+        mgr.setActiveMode(.immersive)
+        mgr.open(.inspector)
+        mgr.open(.alerts)
+        guard let iIdx = mgr.windows.firstIndex(where: { $0.kind == .inspector }),
+              let aIdx = mgr.windows.firstIndex(where: { $0.kind == .alerts }) else {
+            return XCTFail("Missing inspector/alerts windows")
+        }
+        let insId = mgr.windows[iIdx].id
+        let altId = mgr.windows[aIdx].id
+        mgr.windows[iIdx].position = SIMD3<Float>(0.20, 0.0, 0.0)
+        mgr.windows[aIdx].position = SIMD3<Float>(0.90, 0.0, 0.0)
+
+        let startWorld = SpatialWindowRig.projectToCockpit(mgr.windows[aIdx].position).0
+        let desiredSnapArcX = mgr.windows[iIdx].position.x
+            + mgr.effectiveHalfWidthMeters(for: mgr.windows[iIdx])
+            + mgr.effectiveHalfWidthMeters(for: mgr.windows[aIdx]) + 0.04
+        let targetWorld = SpatialWindowRig.projectToCockpit(SIMD3<Float>(desiredSnapArcX, 0.0, 0.0)).0
+
+        mgr.beginDrag(id: altId)
+        mgr.updateDrag(id: altId, deltaWorkspace: targetWorld - startWorld)
+        guard let snap = mgr.liveSnapPreview else {
+            return XCTFail("Expected live snap preview when dragging next to Inspector")
+        }
+        XCTAssertEqual(snap.targetId, insId)
+        XCTAssertEqual(snap.kind, .edge(.right))
+        XCTAssertGreaterThan(snap.ghostSize.x, 0.15)
+        XCTAssertGreaterThan(snap.ghostSize.y, 0.15)
+
+        mgr.endDrag(id: altId)
+        let ins = mgr.window(id: insId)!
+        let alt = mgr.window(id: altId)!
+        // Verify 3D right edge of Inspector and left edge of Alerts do NOT clip on the curved cylinder
+        let (pIns, rIns) = SpatialWindowRig.projectToCockpit(ins.position)
+        let (pAlt, rAlt) = SpatialWindowRig.projectToCockpit(alt.position)
+        let insRightEdge = pIns + rIns.act(SIMD3<Float>(mgr.effectiveHalfWidthMeters(for: ins), 0, 0))
+        let altLeftEdge = pAlt + rAlt.act(SIMD3<Float>(-mgr.effectiveHalfWidthMeters(for: alt), 0, 0))
+        XCTAssertGreaterThan(simd_distance(insRightEdge, altLeftEdge), 0.020)
+    }
+
+    @MainActor
+    func testAutoTidyArcArrangesSingleAndMultiRowWithoutOverlap() {
+        let mgr = SpatialWindowManager(ephemeral: true)
+        mgr.setActiveMode(.immersive)
+        mgr.open(.controls)
+        mgr.open(.inspector)
+        mgr.open(.alerts)
+        // Stack them directly on top of each other first
+        for i in mgr.windows.indices where mgr.windows[i].isOpen {
+            mgr.windows[i].position = .zero
+        }
+        mgr.autoTidyVisibleWindows()
+        let open3 = mgr.visibleWindows.filter { $0.pinMode == .floating }
+        XCTAssertEqual(open3.count, 3)
+        for i in 0..<open3.count {
+            for j in (i + 1)..<open3.count {
+                let a = open3[i], b = open3[j]
+                let minSep = mgr.effectiveHalfWidthMeters(for: a) + mgr.effectiveHalfWidthMeters(for: b)
+                XCTAssertGreaterThan(abs(a.position.x - b.position.x), minSep)
+            }
+        }
+
+        // Now open 5+ windows -> must form balanced 2-row grid with zero overlap
+        mgr.open(.dashboards)
+        mgr.open(.environment)
+        mgr.autoTidyVisibleWindows()
+        let open5 = mgr.visibleWindows.filter { $0.pinMode == .floating }
+        let distinctYs = Set(open5.map { Int(round($0.position.y * 100)) })
+        XCTAssertEqual(distinctYs.count, 2)
+    }
+
+    @MainActor
+    func testSeparateTabletopAndImmersiveLayoutsForMenusGuisPinsScaleAndAnchors() {
+        let mgr = SpatialWindowManager(ephemeral: true)
+        let snap = InspectResult(
+            x: 5, y: 64, z: 5, meta: 0, name: "LCR", mod: "gregtech", category: "machine",
+            status: "Active", statusColor: "green", progress: 0.25, progressText: "25%",
+            euText: "480 EU/t", lines: [], items: [],
+            wailaImage: "iVBORw0KGgo=", wailaImageWidth: 32, wailaImageHeight: 32,
+            wailaError: nil, validateId: nil, isValid: nil
+        )
+        let spec = CustomDashboardSpec(id: "sep-gui-1", title: "Reactor", icon: "bolt.fill", widgets: [])
+        mgr.setActiveMode(.tabletop)
+        mgr.open(.controls)
+        mgr.popOutDashboard(spec)
+        mgr.duplicateAndLockInspector(result: snap)
+        let popId = mgr.poppedDashboardWindowId(for: spec.id)
+        let lockId = mgr.pinnedCopies.first!.id
+
+        let ttCtrlPos = SIMD3<Float>(-0.45, 0.12, 0.0)
+        let ttPopPos = SIMD3<Float>(0.35, 0.18, 0.0)
+        let ttLockPos = SIMD3<Float>(0.42, -0.18, 0.0)
+        mgr.windows[mgr.windows.firstIndex { $0.id == SpatialWindowKind.controls.rawValue }!].position = ttCtrlPos
+        mgr.windows[mgr.windows.firstIndex { $0.id == popId }!].position = ttPopPos
+        mgr.windows[mgr.windows.firstIndex { $0.id == lockId }!].position = ttLockPos
+        mgr.adjustGlobalScale(delta: -0.15) // 0.85x in Tabletop
+        mgr.setWorkspaceAnchor(SIMD3<Float>(0.10, 0.05, 0.30), for: .tabletop)
+
+        // Switch to Immersive and place everything differently
+        mgr.setActiveMode(.immersive)
+        mgr.windows[mgr.windows.firstIndex { $0.id == SpatialWindowKind.controls.rawValue }!].position = SIMD3<Float>(-0.88, -0.10, 0.0)
+        mgr.windows[mgr.windows.firstIndex { $0.id == popId }!].position = SIMD3<Float>(0.80, 0.30, 0.0)
+        mgr.windows[mgr.windows.firstIndex { $0.id == lockId }!].position = SIMD3<Float>(-0.20, 0.40, 0.0)
+        mgr.adjustGlobalScale(delta: 0.25) // 1.25x in Immersive
+        mgr.setWorkspaceAnchor(SIMD3<Float>(-0.20, 0.10, 1.70), for: .immersive)
+
+        // Return to Tabletop -> every menu, popped GUI, locked pin, scale, and anchor must be untouched!
+        mgr.setActiveMode(.tabletop)
+        XCTAssertEqual(mgr.globalUIScale, 0.85, accuracy: 0.01)
+        XCTAssertEqual(mgr.workspaceAnchor(for: .tabletop).x, 0.10, accuracy: 0.001)
+        XCTAssertEqual(mgr.workspaceAnchor(for: .immersive).z, 1.70, accuracy: 0.001)
+        XCTAssertEqual(mgr.window(kind: .controls)!.position.x, ttCtrlPos.x, accuracy: 0.02)
+        XCTAssertEqual(mgr.window(id: popId)!.position.x, ttPopPos.x, accuracy: 0.02)
+        XCTAssertEqual(mgr.window(id: lockId)!.position.x, ttLockPos.x, accuracy: 0.02)
+    }
+
+    @MainActor
+    func testLivePinnedWailaToggleAndValidationImageHydration() {
+        let mgr = SpatialWindowManager(ephemeral: true)
+        let strippedSnap = InspectResult(
+            x: 12, y: 70, z: -30, meta: 0, name: "EBF", mod: "gregtech", category: "machine",
+            status: "Idle", statusColor: "cyan", progress: 0, progressText: "",
+            euText: "", lines: [], items: [],
+            wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
+            wailaError: nil, validateId: nil, isValid: nil
+        )
+        mgr.duplicateAndLockInspector(result: strippedSnap)
+        let lockId = mgr.pinnedCopies.first!.id
+        XCTAssertTrue(mgr.window(id: lockId)?.isLiveRefreshEnabled ?? false)
+
+        mgr.toggleLiveRefresh(id: lockId)
+        XCTAssertFalse(mgr.window(id: lockId)?.isLiveRefreshEnabled ?? true)
+
+        // Apply fresh live validation response with PNG -> must hydrate image & clear validationError
+        let liveResp = InspectResult(
+            x: 12, y: 70, z: -30, meta: 0, name: "Electric Blast Furnace", mod: "gregtech", category: "validate",
+            status: "Valid", statusColor: "green", progress: -1, progressText: "",
+            euText: "", lines: [], items: [],
+            wailaImage: "iVBORw0KGgoAAAANSUhEUg==", wailaImageWidth: 240, wailaImageHeight: 96,
+            wailaError: nil, validateId: lockId, isValid: true
+        )
+        mgr.applyValidationResult(liveResp)
+        XCTAssertNil(mgr.window(id: lockId)?.validationError)
+        XCTAssertEqual(mgr.window(id: lockId)?.pinnedInspectSnapshot?.wailaImage, "iVBORw0KGgoAAAANSUhEUg==")
+        XCTAssertEqual(mgr.window(id: lockId)?.pinnedInspectSnapshot?.wailaImageWidth, 240)
+    }
+
+    @MainActor
+    func testTabletopPreOriginBeaconNeverPushesWorldOutsideVolume() {
+        let sm = SceneManager()
+        sm.resetWorldOriginLock()
+        // Beacon arrives BEFORE telemetry locks worldOrigin -> must stay at clean default center!
+        sm.updatePlayerBeacon(x: -1420, y: 68, z: 850, yawDeg: 45, lookBlock: nil)
+        XCTAssertEqual(sm.dioramaOffset.x, SceneManager.defaultTabletopWorldOffset.x, accuracy: 0.001)
+        XCTAssertEqual(sm.dioramaOffset.z, SceneManager.defaultTabletopWorldOffset.z, accuracy: 0.001)
+
+        // Once worldOrigin locks, Tabletop centers cleanly inside the 2.00m volumetric bounds
+        sm.setWorldOrigin(SIMD3<Float>(-1420, 68, 850))
+        XCTAssertLessThanOrEqual(abs(sm.dioramaOffset.x), 0.72)
+        XCTAssertLessThanOrEqual(abs(sm.dioramaOffset.y), 0.48)
+        XCTAssertGreaterThanOrEqual(sm.dioramaOffset.z, -0.64)
+        XCTAssertLessThanOrEqual(sm.dioramaOffset.z, 0.56)
+    }
+
+    @MainActor
+    func testBridgeAutoReconnectDefaultsAndManualDisconnectCancelsRetry() {
+        let client = BridgeClient()
+        XCTAssertTrue(client.autoReconnectEnabled)
+        XCTAssertFalse(client.isReconnecting)
+        client.disconnect()
+        XCTAssertFalse(client.isConnected)
+        XCTAssertFalse(client.isReconnecting)
+        XCTAssertEqual(client.statusText, "Disconnected")
+    }
+
+    @MainActor
+    func testHighestSeverityAlertPrioritizesFaultOverMaintenance() {
+        let sm = SceneManager()
+        XCTAssertNil(sm.highestSeverityAlert)
+
+        let maint = AlertBeacon(x: 10, y: 64, z: 20, severity: "maintenance", kind: "maintenance", label: "Boiler", detail: "Needs Wrench")
+        let fault = AlertBeacon(x: -50, y: 70, z: 120, severity: "fault", kind: "powerfail", label: "EBF", detail: "Power Fail")
+        sm.updateAlertBeacons([maint, fault])
+
+        XCTAssertEqual(sm.highestSeverityAlert?.label, "EBF")
+        XCTAssertEqual(sm.highestSeverityAlert?.severity, "fault")
+
+        sm.updateAlertBeacons([maint])
+        XCTAssertEqual(sm.highestSeverityAlert?.label, "Boiler")
+    }
 }

@@ -31,6 +31,7 @@ struct CompanionWindowView: View {
     @EnvironmentObject private var dashboardStore: CustomDashboardStore
 
     @State private var selectedTab: CompanionTab = .waila
+    @State private var alertPulse: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -68,6 +69,55 @@ struct CompanionWindowView: View {
             }
 
             Spacer(minLength: 8)
+
+            if let topAlert = sceneManager.highestSeverityAlert {
+                let isFault = topAlert.severity == "fault"
+                let count = sceneManager.alertBeacons.count
+                Button {
+                    sceneManager.teleportTo(x: topAlert.x, y: topAlert.y, z: topAlert.z)
+                    bridge.sendInspectRequest(
+                        fx: Float(topAlert.x) + 0.5,
+                        fy: Float(topAlert.y) + 0.5,
+                        fz: Float(topAlert.z) + 0.5,
+                        dim: sceneManager.currentDimension
+                    )
+                    selectedTab = .waila
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isFault ? "bolt.trianglebadge.exclamationmark.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption.bold())
+                        Text(count == 1 ? "Focus Fault" : "\(count) Faults")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 36)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(isFault ? Color.red : Color.orange)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            (isFault ? Color.red : Color.orange).opacity(alertPulse ? 0.95 : 0.20),
+                            lineWidth: alertPulse ? 2.4 : 1.0
+                        )
+                        .scaleEffect(alertPulse ? 1.05 : 1.0)
+                )
+                .hoverEffect(.highlight)
+                .help("Focus 3D Desk Radar on \(topAlert.label) and stream its live WAILA")
+                .onAppear {
+                    alertPulse = false
+                    withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                        alertPulse = true
+                    }
+                }
+                .onDisappear {
+                    alertPulse = false
+                }
+            }
 
             Button {
                 sceneManager.companionCrosshairWailaSync.toggle()

@@ -205,6 +205,16 @@
     white-space: nowrap;
   }
   .badge-locked { background: var(--cyan); color: #06131c; }
+  .badge-live {
+    background: rgba(52, 211, 153, 0.22); color: var(--green);
+    border: 1px solid rgba(52, 211, 153, 0.55); cursor: pointer;
+  }
+  .badge-live:hover { background: rgba(52, 211, 153, 0.34); }
+  .badge-frozen {
+    background: rgba(148, 163, 184, 0.22); color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.45); cursor: pointer;
+  }
+  .badge-frozen:hover { background: rgba(148, 163, 184, 0.34); }
   .badge-invalid { background: var(--red); color: #fff; }
   .badge-scale { background: rgba(0,0,0,0.55); color: var(--cyan); font-variant-numeric: tabular-nums; }
 
@@ -265,9 +275,9 @@
     position: absolute; left: 50%; bottom: -17px; transform: translateX(-50%);
     height: 8px; width: 44%; min-width: 84px; max-width: 170px;
     border-radius: 999px;
-    background: rgba(226, 236, 255, 0.36);
+    background: rgba(226, 236, 255, 0.22);
     cursor: grab; transition: background 0.14s, transform 0.14s;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.28);
   }
   .win-grab-bar:hover, .spatial-win.dragging .win-grab-bar {
     background: var(--cyan); transform: translateX(-50%) scaleX(1.08);
@@ -275,8 +285,8 @@
   .win-resize-br {
     position: absolute; right: -10px; bottom: -10px;
     width: 24px; height: 24px; cursor: nwse-resize;
-    border-right: 4px solid rgba(212, 230, 255, 0.42);
-    border-bottom: 4px solid rgba(212, 230, 255, 0.42);
+    border-right: 4px solid rgba(212, 230, 255, 0.24);
+    border-bottom: 4px solid rgba(212, 230, 255, 0.24);
     border-bottom-right-radius: 13px;
     transition: border-color 0.14s, transform 0.14s;
   }
@@ -284,12 +294,20 @@
     border-color: var(--cyan); transform: scale(1.12);
   }
 
-  /* Magnetic Snap Seam Indicator */
+  /* Magnetic Snap Seam Indicator + Full Destination Ghost Outline */
   #snap-preview {
     position: fixed; z-index: 150; pointer-events: none;
     background: var(--cyan);
     border-radius: 999px;
     box-shadow: 0 0 18px rgba(56, 232, 255, 0.9);
+    display: none;
+  }
+  #snap-ghost {
+    position: fixed; z-index: 145; pointer-events: none;
+    border-radius: 26px;
+    background: rgba(56, 232, 255, 0.11);
+    border: 2px solid rgba(56, 232, 255, 0.88);
+    box-shadow: 0 0 28px rgba(56, 232, 255, 0.28), inset 0 0 18px rgba(56, 232, 255, 0.14);
     display: none;
   }
 
@@ -459,6 +477,7 @@
   <div id="status-bar-root"></div>
   <svg id="tether-svg"></svg>
   <div id="workspace-root"></div>
+  <div id="snap-ghost"></div>
   <div id="snap-preview"></div>
 
   <!-- Draggable Spatial Taskbar / Dock -->
@@ -1121,6 +1140,7 @@
     html += `<button class="pill-btn sm" id="dock-scale-rst" style="min-width:48px;font-variant-numeric:tabular-nums;">${Math.round(state.globalUIScale * 100)}%</button>`;
     html += `<button class="icon-btn" id="dock-scale-up" style="width:30px;height:30px;min-width:30px;">+</button>`;
     html += `<div class="dock-sep"></div>`;
+    html += `<button class="pill-btn sm" id="dock-auto-tidy" title="Auto-Tidy visible floating windows into a balanced arc">✨ Tidy</button>`;
     html += `<button class="pill-btn sm ${state.hideAll ? 'cyan' : ''}" id="dock-hide-all">${state.hideAll ? '👁 Show All' : '🙈 Hide All'}</button>`;
     html += `<button class="pill-btn sm" id="dock-recenter" title="Recenter workspace">◎ Recenter</button>`;
 
@@ -1159,10 +1179,45 @@
     document.getElementById('dock-scale-dn').onclick = () => { applyGlobalZoom(Math.max(0.75, +(state.globalUIScale - 0.05).toFixed(2))); };
     document.getElementById('dock-scale-up').onclick = () => { applyGlobalZoom(Math.min(1.40, +(state.globalUIScale + 0.05).toFixed(2))); };
     document.getElementById('dock-scale-rst').onclick = () => { applyGlobalZoom(1.0); };
+    document.getElementById('dock-auto-tidy').onclick = () => { autoTidyVisibleWindows(); };
     document.getElementById('dock-hide-all').onclick = () => { state.hideAll = !state.hideAll; renderAll(); };
     document.getElementById('dock-recenter').onclick = () => {
       state.workspaceOffsetX = 0; state.workspaceOffsetY = 0; renderAll(); toast('Workspace recentered to view');
     };
+  }
+
+  function autoTidyVisibleWindows() {
+    const visible = state.windows
+      .filter(w => isVisibleFloat(w))
+      .sort((a, b) => a.x - b.x);
+    if (!visible.length) return;
+    for (const w of visible) w.dockedTo = null;
+
+    const placeRow = (row, yPos) => {
+      const totalW = row.reduce((acc, w) => acc + effW(w), 0) + DOCK_GAP_X * Math.max(0, row.length - 1);
+      let cursor = -totalW * 0.5;
+      for (const w of row) {
+        const ww = effW(w);
+        w.x = cursor + ww * 0.5;
+        w.y = yPos;
+        cursor += ww + DOCK_GAP_X;
+      }
+    };
+
+    if (visible.length <= 4) {
+      placeRow(visible, 0);
+    } else {
+      const topCount = Math.ceil(visible.length / 2);
+      const topRow = visible.slice(0, topCount);
+      const bottomRow = visible.slice(topCount);
+      const topMaxH = Math.max(...topRow.map(effH));
+      const botMaxH = Math.max(...bottomRow.map(effH));
+      const rowStep = (topMaxH + botMaxH) * 0.5 + DOCK_GAP_Y;
+      placeRow(topRow, -rowStep * 0.5);
+      placeRow(bottomRow, rowStep * 0.5);
+    }
+    toast(`Auto-Tidied ${visible.length} window${visible.length === 1 ? '' : 's'} into balanced arc`);
+    renderAll();
   }
 
   function applyGlobalZoom(nextScale) {
@@ -1231,7 +1286,7 @@
           : `<span style="color:${win.invalid ? 'var(--red)' : 'var(--cyan)'};font-size:14px;">${win.invalid ? '⚠' : (win.lockedBlockId ? '🔒' : '◈')}</span>
              <span class="win-title-text">${esc(win.customTitle || win.title)}</span>
              <button class="icon-btn" data-start-rename="${win.id}" title="Rename element">✎</button>
-             ${win.invalid ? '<span class="badge-pill badge-invalid">Invalid</span>' : (win.lockedBlockId ? '<span class="badge-pill badge-locked">Locked</span>' : (win.poppedDashboardId ? '<span class="badge-pill" style="background:rgba(129,140,248,0.88);color:#fff;">Custom</span>' : ''))}
+             ${win.invalid ? '<span class="badge-pill badge-invalid">Invalid</span>' : (win.lockedBlockId ? `<button class="badge-pill ${win.liveRefresh === false ? 'badge-frozen' : 'badge-live'}" data-toggle-live="${win.id}" title="Toggle Live Auto-Refresh vs. Frozen Snapshot">${win.liveRefresh === false ? '❄ Frozen' : '● Live'}</button>` : (win.poppedDashboardId ? '<span class="badge-pill" style="background:rgba(129,140,248,0.88);color:#fff;">Custom</span>' : ''))}
              ${win.dockedTo ? `<button class="icon-btn cyan" data-undock="${win.id}" title="Undock window">🔗</button>` : ''}`);
 
       const pinIcon = win.pinMode === 'floating' ? '📌' : (win.pinMode === 'worldObject' ? '📍' : '▬');
@@ -1314,7 +1369,8 @@
   }
 
   function renderInspectorBody(win) {
-    const b = MOCK_BLOCKS.find(mb => mb.id === win.lockedBlockId) || state.inspectedBlock;
+    const liveBlock = MOCK_BLOCKS.find(mb => mb.id === win.lockedBlockId) || state.inspectedBlock;
+    const b = (win.lockedBlockId && win.liveRefresh === false && win.frozenSnapshot) ? win.frozenSnapshot : liveBlock;
     if (win.invalid && win.lockedBlockId) {
       return `
         <div style="padding:14px;border-radius:16px;background:rgba(248,113,113,0.14);border:1.4px solid rgba(248,113,113,0.55);display:flex;flex-direction:column;gap:12px;">
@@ -1544,6 +1600,14 @@
 
   // ==================== Event Wiring (Drag, Snap, Resize, Configure Sheet) ====================
   function bindWindowEvents(el, win, activeTab) {
+    // Tap-to-Focus Z-Order anywhere on window body (matches visionOS SpatialWindowChrome onFocus)
+    el.addEventListener('mousedown', () => {
+      if (win.z < state.nextZ) {
+        win.z = ++state.nextZ;
+        el.style.zIndex = win.z;
+      }
+    });
+
     // Drag window (via bottom grab bar OR titlebar)
     el.querySelectorAll('[data-drag-win]').forEach(handle => {
       handle.onmousedown = e => {
@@ -1556,6 +1620,7 @@
         const starts = new Map([...cluster].map(id => { const cw = getWin(id); return [id, { x: cw.x, y: cw.y }]; }));
         const sx = e.clientX, sy = e.clientY;
         const snapEl = document.getElementById('snap-preview');
+        const ghostEl = document.getElementById('snap-ghost');
 
         const onMove = ev => {
           const dx = ev.clientX - sx, dy = ev.clientY - sy;
@@ -1584,8 +1649,16 @@
             snapEl.style.top = (cy0 + cand.seamY - cand.seamH * 0.5) + 'px';
             snapEl.style.width = cand.seamW + 'px';
             snapEl.style.height = cand.seamH + 'px';
+
+            const gw = effW(win), gh = effH(win);
+            ghostEl.style.display = 'block';
+            ghostEl.style.left = (cx0 + cand.cx - gw * 0.5) + 'px';
+            ghostEl.style.top = (cy0 + cand.cy - gh * 0.5) + 'px';
+            ghostEl.style.width = gw + 'px';
+            ghostEl.style.height = gh + 'px';
           } else {
             snapEl.style.display = 'none';
+            ghostEl.style.display = 'none';
           }
           renderWindows();
         };
@@ -1593,6 +1666,7 @@
           window.removeEventListener('mousemove', onMove);
           window.removeEventListener('mouseup', onUp);
           snapEl.style.display = 'none';
+          ghostEl.style.display = 'none';
           const cand = state.activeSnap;
           state.activeSnap = null;
           state.draggingWinId = null;
@@ -1667,6 +1741,20 @@
       toast(`Pin Mode: ${win.pinMode}`);
       renderAll();
     });
+    el.querySelectorAll('[data-toggle-live]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      const target = getWin(b.dataset.toggleLive);
+      if (!target) return;
+      target.liveRefresh = (target.liveRefresh === false);
+      if (!target.liveRefresh) {
+        const blk = MOCK_BLOCKS.find(mb => mb.id === target.lockedBlockId);
+        target.frozenSnapshot = blk ? { ...blk } : null;
+      } else {
+        target.frozenSnapshot = null;
+      }
+      toast(target.liveRefresh ? `Live auto-refresh enabled for "${target.customTitle || target.title}"` : `Frozen snapshot for "${target.customTitle || target.title}"`);
+      renderAll();
+    });
     el.querySelectorAll('[data-start-rename]').forEach(b => b.onclick = () => {
       state.renamingWinId = win.id; renderWindows();
       const inp = document.getElementById(`rename-input-${win.id}`);
@@ -1712,7 +1800,7 @@
         id, kind: 'inspector', title: blk.name, customTitle: null,
         w: 390, h: 256, scale: 0.90, x: -20 + (state.dupCounter % 3) * 40, y: -180,
         isOpen: true, isMinimized: false, pinMode: 'floating', dockedTo: null,
-        tabParentId: null, activeTabId: null, lockedBlockId: blk.id, invalid: state.simInvalidBlocks, z: ++state.nextZ
+        tabParentId: null, activeTabId: null, lockedBlockId: blk.id, liveRefresh: true, invalid: state.simInvalidBlocks, z: ++state.nextZ
       });
       resolveOverlaps(id);
       toast(`Duplicated & Locked "${blk.name}"`);
@@ -1727,7 +1815,7 @@
         id, kind: 'inspector', title: blk.name, customTitle: null,
         w: 350, h: 230, scale: 0.84, x: 0, y: -195,
         isOpen: true, isMinimized: false, pinMode: 'worldObject', dockedTo: null,
-        tabParentId: null, activeTabId: null, lockedBlockId: blk.id, invalid: false, z: ++state.nextZ
+        tabParentId: null, activeTabId: null, lockedBlockId: blk.id, liveRefresh: true, invalid: false, z: ++state.nextZ
       });
       toast(`Pinned "${blk.name}" in 3D space`);
       renderAll();

@@ -67,7 +67,9 @@ struct SpatialManagedWindowView: View {
             onClose: { windowManager.close(id: window.id) },
             onUndock: { windowManager.undock(id: window.id) },
             onCyclePin: { windowManager.cyclePinMode(id: window.id, worldBlock: worldPinBlockTarget) },
-            onRename: { newTitle in windowManager.renameWindow(id: window.id, customTitle: newTitle) }
+            onRename: { newTitle in windowManager.renameWindow(id: window.id, customTitle: newTitle) },
+            onToggleLiveRefresh: { windowManager.toggleLiveRefresh(id: window.id) },
+            onFocus: { windowManager.focus(id: window.id) }
         ) {
             compactStrip(for: activeTab)
         } content: {
@@ -262,7 +264,13 @@ private struct ControlsCompactHudStrip: View {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {
                     sceneManager.isImmersiveOpen = true
-                    bridge.sendCameraFocus(dim: sceneManager.currentDimension, x: 0, y: 8, z: 0, immersive: true, nearRadius: 8, dhEnabled: true)
+                    bridge.sendCameraFocus(
+                        dim: sceneManager.currentDimension,
+                        x: 0, y: 8, z: 0,
+                        immersive: true,
+                        nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                        dhEnabled: true
+                    )
                     dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false
                 }
