@@ -540,13 +540,13 @@ final class SceneManager: ObservableObject {
         }
         // Generate exact static mesh collision off the main thread; cancelled automatically if superseded or unloaded
         let meshForCollision = mesh
-        collisionTasks[key] = Task.detached(priority: .utility) { [weak targetEntity] in
-            guard !Task.isCancelled,
-                  let shape = try? await ShapeResource.generateStaticMesh(from: meshForCollision),
-                  !Task.isCancelled else { return }
-            await MainActor.run {
-                targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
-            }
+        collisionTasks[key] = Task { @MainActor [weak targetEntity] in
+            let shape = await Task.detached(priority: .utility) { () -> ShapeResource? in
+                guard !Task.isCancelled else { return nil }
+                return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
+            }.value
+            guard !Task.isCancelled, let shape else { return }
+            targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
         }
         let newTris = packet.indices.count / 3
         let oldTris = triangleCounts[key] ?? 0

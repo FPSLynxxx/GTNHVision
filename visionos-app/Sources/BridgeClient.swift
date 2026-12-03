@@ -127,25 +127,27 @@ final class BridgeClient: ObservableObject {
         switch msgType {
         case .helloAtlas:
             // Decode the 8192x8192 PNG off the main thread so connecting never stalls the 90 fps compositor!
-            Task.detached(priority: .userInitiated) { [weak self] in
-                guard let packet = WireDecoder.decodeHelloAtlas(payload),
-                      let uiImage = UIImage(data: packet.pngData),
-                      let cgImage = uiImage.cgImage else { return }
-                await MainActor.run {
-                    guard let self else { return }
-                    if self.worldName != packet.worldName {
-                        self.worldName = packet.worldName
-                    }
-                    self.sceneManager.installAtlas(cgImage: cgImage)
+            Task { @MainActor [weak self] in
+                let decoded: (String, CGImage)? = await Task.detached(priority: .userInitiated) {
+                    guard let packet = WireDecoder.decodeHelloAtlas(payload),
+                          let uiImage = UIImage(data: packet.pngData),
+                          let cgImage = uiImage.cgImage else { return nil }
+                    return (packet.worldName, cgImage)
+                }.value
+                guard let self, let (name, cgImage) = decoded else { return }
+                if self.worldName != name {
+                    self.worldName = name
                 }
+                self.sceneManager.installAtlas(cgImage: cgImage)
             }
         case .nearSubchunkMesh:
             // Decode binary mesh buffers off the main thread before enqueueing on @MainActor
-            Task.detached(priority: .userInitiated) { [weak self] in
-                guard let packet = WireDecoder.decodeNearSubchunk(payload) else { return }
-                await MainActor.run {
-                    self?.sceneManager.enqueueSubchunk(packet)
-                }
+            Task { @MainActor [weak self] in
+                let packet = await Task.detached(priority: .userInitiated) {
+                    WireDecoder.decodeNearSubchunk(payload)
+                }.value
+                guard let self, let packet else { return }
+                self.sceneManager.enqueueSubchunk(packet)
             }
         case .meshUnload:
             if let packet = WireDecoder.decodeMeshUnload(payload), packet.kind == 0 {

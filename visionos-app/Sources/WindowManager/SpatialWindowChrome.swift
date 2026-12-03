@@ -14,95 +14,12 @@ struct SpatialWindowChrome<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let scale = window.userScale
+        let corner = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
         // Render once at crisp fixed `baseSize` so corner resizing NEVER reallocates the SwiftUI backing texture!
         // Actual 3D proportional scaling is applied at 0.00 ms CPU cost via RealityKit `att.scale` in SpatialWindowRig.
         VStack(spacing: 0) {
-            // Sleek custom title bar (grabbing the RealityKit bar directly above moves this window in 3D)
-            HStack(spacing: 8) {
-                Image(systemName: window.kind.systemImage)
-                    .font(.caption.bold())
-                    .foregroundStyle(Color.cyan)
-
-                Text(window.title)
-                    .font(.subheadline.bold())
-                    .foregroundStyle(Color.white)
-                    .lineLimit(1)
-
-                if window.dockedTo != nil {
-                    Button(action: onUndock) {
-                        Image(systemName: "link")
-                            .font(.caption2.bold())
-                            .foregroundStyle(Color.cyan)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.cyan.opacity(0.18), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Undock window")
-                }
-
-                Spacer(minLength: 4)
-
-                if isResizing {
-                    Text("\(Int(round(scale * 100)))%")
-                        .font(.caption2.monospacedDigit().bold())
-                        .foregroundStyle(Color.cyan)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.45), in: Capsule())
-                }
-
-                // Pin Mode cycle button: Free <-> Status Bar HUD <-> 3D World Object
-                Button(action: onCyclePin) {
-                    HStack(spacing: 4) {
-                        Image(systemName: window.pinMode.systemImage)
-                            .font(.caption2.bold())
-                        if window.pinMode != .floating {
-                            Text(window.pinMode.label)
-                                .font(.caption2.bold())
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                    }
-                    .foregroundStyle(window.pinMode == .floating ? Color.white.opacity(0.85) : Color.black)
-                    .padding(.horizontal, window.pinMode == .floating ? 7 : 8)
-                    .frame(minWidth: 28, minHeight: 28)
-                    .background(
-                        window.pinMode == .floating ? Color.white.opacity(0.12) : Color.cyan,
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-                .help("Pin to Status Bar HUD or 3D World Object")
-
-                // Minimize button -> collapses to Spatial Dock pill
-                Button(action: onMinimize) {
-                    Image(systemName: "minus")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.white)
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-
-                // Close button
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.white)
-                        .frame(width: 28, height: 28)
-                        .background(Color.red.opacity(0.28), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-            }
-            .padding(.horizontal, 12)
-            .frame(width: window.baseSize.width, height: SpatialWindow.titleBarHeightPt)
-            .background(Color.white.opacity(0.06))
+            titleBar
 
             Divider()
                 .overlay(Color.white.opacity(0.14))
@@ -115,28 +32,121 @@ struct SpatialWindowChrome<Content: View>: View {
         .frame(width: window.baseSize.width, height: window.totalBaseHeightPt, alignment: .topLeading)
         .background(Color(red: 0.08, green: 0.10, blue: 0.16).opacity(0.72))
         .overlay(alignment: .bottomTrailing) {
-            // Visual corner cue aligned with the 3D RealityKit `SpatialWinResize` handle
-            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(isResizing ? Color.cyan : Color.white.opacity(0.55))
-                .padding(7)
-                .background(Color.black.opacity(0.32), in: Circle())
-                .padding(6)
+            resizeCornerCue
         }
         .overlay {
             if let edge = snapHighlightEdge {
                 snapEdgeBorder(edge: edge)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .clipShape(corner)
         .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(
-                    window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.18),
-                    lineWidth: window.dockedTo != nil ? 1.5 : 1.0
-                )
+            corner.strokeBorder(
+                window.dockedTo != nil ? Color.cyan.opacity(0.55) : Color.white.opacity(0.18),
+                lineWidth: window.dockedTo != nil ? 1.5 : 1.0
+            )
         )
-        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .glassBackgroundEffect(in: corner)
+    }
+
+    private var titleBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: window.kind.systemImage)
+                .font(.caption.bold())
+                .foregroundStyle(Color.cyan)
+
+            Text(window.title)
+                .font(.subheadline.bold())
+                .foregroundStyle(Color.white)
+                .lineLimit(1)
+
+            if window.dockedTo != nil {
+                Button(action: onUndock) {
+                    Image(systemName: "link")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.cyan.opacity(0.18), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Undock window")
+            }
+
+            Spacer(minLength: 4)
+
+            if isResizing {
+                Text("\(Int(round(window.userScale * 100)))%")
+                    .font(.caption2.monospacedDigit().bold())
+                    .foregroundStyle(Color.cyan)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.45), in: Capsule())
+            }
+
+            pinButton
+            minimizeButton
+            closeButton
+        }
+        .padding(.horizontal, 12)
+        .frame(width: window.baseSize.width, height: SpatialWindow.titleBarHeightPt)
+        .background(Color.white.opacity(0.06))
+    }
+
+    private var pinButton: some View {
+        let isFloating = window.pinMode == .floating
+        return Button(action: onCyclePin) {
+            HStack(spacing: 4) {
+                Image(systemName: window.pinMode.systemImage)
+                    .font(.caption2.bold())
+                if !isFloating {
+                    Text(window.pinMode.label)
+                        .font(.caption2.bold())
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(isFloating ? Color.white.opacity(0.85) : Color.black)
+            .padding(.horizontal, isFloating ? 7 : 8)
+            .frame(minWidth: 28, minHeight: 28)
+            .background(isFloating ? Color.white.opacity(0.12) : Color.cyan, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .help("Pin to Status Bar HUD or 3D World Object")
+    }
+
+    private var minimizeButton: some View {
+        Button(action: onMinimize) {
+            Image(systemName: "minus")
+                .font(.caption.bold())
+                .foregroundStyle(Color.white)
+                .frame(width: 28, height: 28)
+                .background(Color.white.opacity(0.12), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+    }
+
+    private var closeButton: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.caption.bold())
+                .foregroundStyle(Color.white)
+                .frame(width: 28, height: 28)
+                .background(Color.red.opacity(0.28), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+    }
+
+    private var resizeCornerCue: some View {
+        Image(systemName: "arrow.up.left.and.arrow.down.right")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(isResizing ? Color.cyan : Color.white.opacity(0.55))
+            .padding(7)
+            .background(Color.black.opacity(0.32), in: Circle())
+            .padding(6)
     }
 
     @ViewBuilder
