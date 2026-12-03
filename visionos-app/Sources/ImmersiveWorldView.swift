@@ -290,6 +290,8 @@ struct ImmersiveWorldView: View {
             }
             if bridge.isConnected {
                 windowManager.validatePersistedLockedElements(using: bridge)
+            } else {
+                bridge.connect()
             }
             windowManager.onRecenterWorkspace = {
                 recenterWorkspaceToHead(immediate: false)

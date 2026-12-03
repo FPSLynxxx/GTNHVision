@@ -372,7 +372,7 @@ struct ControlPanelView: View {
             if sceneManager.isImmersiveOpen {
                 if !sceneManager.isTabletopOpen {
                     sceneManager.isTabletopOpen = true
-                    openWindow(id: "TabletopVolume")
+                    openWindow(id: "LauncherWindow")
                 }
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
@@ -385,7 +385,7 @@ struct ControlPanelView: View {
                         dim: 0, x: 0, y: 8, z: 0,
                         immersive: true, nearRadius: 8, dhEnabled: true
                     )
-                    dismissWindow(id: "TabletopVolume")
+                    dismissWindow(id: "LauncherWindow")
                     sceneManager.isTabletopOpen = false
                 }
             }

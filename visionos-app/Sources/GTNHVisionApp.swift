@@ -8,9 +8,9 @@ struct GTNHVisionApp: App {
     @State private var immersionStyle: ImmersionStyle = .mixed
 
     var body: some Scene {
-        // 1. Lightweight Apple HIG Liquid Glass launcher window that immediately opens our
-        //    Unbounded Mixed-Reality Space (zero volume bounding-box culling & no under-feet grab bar!).
-        WindowGroup(id: "TabletopVolume") {
+        // 1. Lightweight Apple HIG Liquid Glass launcher window (`UIWindowSceneSessionRoleApplication`)
+        //    that immediately opens our Unbounded Mixed-Reality Space (zero volume bounding-box culling!).
+        WindowGroup(id: "LauncherWindow") {
             SpaceLauncherView()
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
@@ -34,8 +34,17 @@ struct GTNHVisionApp: App {
         }
         .immersionStyle(selection: $immersionStyle, in: .mixed, .progressive(0.0...1.0, initialAmount: 1.0))
 
-        // 3. Legacy 2D scene-restoration shims: prevents visionOS AppSceneDelegate.findSceneListItem crash
-        //    when upgrading in-place over an older build that had persisted ControlPanel / InspectorWindow scenes.
+        // 3. Legacy Volumetric Scene Restoration Shim (CRITICAL for in-place upgrades!):
+        //    Prevents visionOS `AppSceneDelegate.findSceneListItem(..., role: .volumetric)` crash
+        //    when restoring a persisted volumetric `TabletopVolume` session from older builds.
+        WindowGroup(id: "TabletopVolume") {
+            LegacyVolumetricRedirectView()
+                .environmentObject(bridge.sceneManager)
+        }
+        .windowStyle(.volumetric)
+        .defaultSize(width: 0.05, height: 0.05, depth: 0.05, in: .meters)
+
+        // 4. Legacy 2D scene-restoration shims: prevents crash over older ControlPanel / InspectorWindow scenes.
         WindowGroup(id: "ControlPanel") {
             LegacySceneRedirectView(sceneId: "ControlPanel")
                 .environmentObject(bridge.sceneManager)
@@ -127,9 +136,27 @@ private struct SpaceLauncherView: View {
             isOpening = false
             if case .opened = res {
                 sceneManager.isImmersiveOpen = true
-                dismissWindow(id: "TabletopVolume")
+                dismissWindow(id: "LauncherWindow")
             }
         }
+    }
+}
+
+private struct LegacyVolumetricRedirectView: View {
+    @EnvironmentObject private var sceneManager: SceneManager
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .task {
+                try? await Task.sleep(for: .milliseconds(120))
+                if !sceneManager.isTabletopOpen && !sceneManager.isImmersiveOpen {
+                    openWindow(id: "LauncherWindow")
+                }
+                dismissWindow(id: "TabletopVolume")
+            }
     }
 }
 
@@ -145,7 +172,7 @@ private struct LegacySceneRedirectView: View {
             .task {
                 try? await Task.sleep(for: .milliseconds(150))
                 if !sceneManager.isTabletopOpen && !sceneManager.isImmersiveOpen {
-                    openWindow(id: "TabletopVolume")
+                    openWindow(id: "LauncherWindow")
                 }
                 dismissWindow(id: sceneId)
             }
