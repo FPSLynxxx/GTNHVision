@@ -94,7 +94,7 @@ struct SpatialManagedWindowView: View {
                     isLockedCopy: target.isLockedCopy,
                     validationError: target.validationError,
                     onFlyHere: {
-                        sceneManager.flyImmersiveTo(x: result.x, y: result.y, z: result.z)
+                        sceneManager.teleportTo(x: result.x, y: result.y, z: result.z)
                     },
                     onDuplicateAndLock: {
                         windowManager.duplicateAndLockInspector(result: result)
@@ -244,15 +244,21 @@ private struct InspectorCompactHudStrip: View {
                     .foregroundStyle(validationError != nil ? Color.red : Color.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                if sceneManager.isImmersiveOpen {
-                    Button("Fly") {
-                        sceneManager.flyImmersiveTo(x: res.x, y: res.y, z: res.z)
+                if snapshot != nil || sceneManager.isImmersiveOpen {
+                    Button {
+                        sceneManager.teleportTo(x: res.x, y: res.y, z: res.z)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "location.fill")
+                            Text("Teleport")
+                        }
+                        .font(.subheadline.bold())
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 40)
                     }
-                    .font(.subheadline.bold())
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(Color.cyan)
-                    .frame(minHeight: 40)
                     .hoverEffect(.highlight)
                 }
             } else {

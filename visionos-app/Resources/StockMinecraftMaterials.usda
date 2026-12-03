@@ -1,0 +1,459 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "Root"
+{
+    # --------------------------------------------------------------------------
+    # 1. StockOpaque: Pure unlit stock Minecraft 1.7.10 solid block shader
+    #    - Exact GL_NEAREST texel-center UV snapping + filtertype = "closest"
+    #    - Hardware per-vertex 4-corner smooth AO & RGB via ND_geomcolor_color3
+    #    - NO opacity input -> guaranteed solid depth writes & zero specular shine
+    # --------------------------------------------------------------------------
+    def Material "StockOpaque"
+    {
+        asset inputs:atlasTex = @@ (
+            customData = {
+                dictionary realitykit = {
+                    float2 positionInSubgraph = (-900, 0)
+                }
+            }
+        )
+        color3f inputs:dayTint = (1, 1, 1)
+        token outputs:mtlx:surface.connect = </Root/StockOpaque/UnlitSurface.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            int inputs:index = 0
+            float2 outputs:out
+        }
+
+        def Shader "ScaleUV"
+        {
+            uniform token info:id = "ND_multiply_vector2"
+            float2 inputs:in1.connect = </Root/StockOpaque/TexCoord.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "FloorUV"
+        {
+            uniform token info:id = "ND_floor_vector2"
+            float2 inputs:in.connect = </Root/StockOpaque/ScaleUV.outputs:out>
+            float2 outputs:out
+        }
+
+        def Shader "CenterUV"
+        {
+            uniform token info:id = "ND_add_vector2"
+            float2 inputs:in1.connect = </Root/StockOpaque/FloorUV.outputs:out>
+            float2 inputs:in2 = (0.5, 0.5)
+            float2 outputs:out
+        }
+
+        def Shader "SnappedUV"
+        {
+            uniform token info:id = "ND_divide_vector2"
+            float2 inputs:in1.connect = </Root/StockOpaque/CenterUV.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "AtlasImage"
+        {
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/StockOpaque.inputs:atlasTex>
+            string inputs:filtertype = "closest"
+            float2 inputs:texcoord.connect = </Root/StockOpaque/SnappedUV.outputs:out>
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
+        }
+
+        def Shader "SplitRGBA"
+        {
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/StockOpaque/AtlasImage.outputs:out>
+            float outputs:outa
+            float outputs:outb
+            float outputs:outg
+            float outputs:outr
+        }
+
+        def Shader "TexRGB"
+        {
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/StockOpaque/SplitRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/StockOpaque/SplitRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/StockOpaque/SplitRGBA.outputs:outb>
+            color3f outputs:out
+        }
+
+        def Shader "VertexColor"
+        {
+            uniform token info:id = "ND_geomcolor_color3"
+            color3f outputs:out
+        }
+
+        def Shader "MulVertex"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockOpaque/TexRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/StockOpaque/VertexColor.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "MulDay"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockOpaque/MulVertex.outputs:out>
+            color3f inputs:in2.connect = </Root/StockOpaque.inputs:dayTint>
+            color3f outputs:out
+        }
+
+        def Shader "UnlitSurface"
+        {
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            color3f inputs:color.connect = </Root/StockOpaque/MulDay.outputs:out>
+            token outputs:out
+        }
+    }
+
+    # --------------------------------------------------------------------------
+    # 2. StockCutout: Alpha-tested nearest-neighbor shader (crops, leaves,
+    #    clear glass, GT cables/pipes/machines, AE2 cables, EnderIO conduits)
+    # --------------------------------------------------------------------------
+    def Material "StockCutout"
+    {
+        asset inputs:atlasTex = @@
+        color3f inputs:dayTint = (1, 1, 1)
+        token outputs:mtlx:surface.connect = </Root/StockCutout/UnlitSurface.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            int inputs:index = 0
+            float2 outputs:out
+        }
+
+        def Shader "ScaleUV"
+        {
+            uniform token info:id = "ND_multiply_vector2"
+            float2 inputs:in1.connect = </Root/StockCutout/TexCoord.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "FloorUV"
+        {
+            uniform token info:id = "ND_floor_vector2"
+            float2 inputs:in.connect = </Root/StockCutout/ScaleUV.outputs:out>
+            float2 outputs:out
+        }
+
+        def Shader "CenterUV"
+        {
+            uniform token info:id = "ND_add_vector2"
+            float2 inputs:in1.connect = </Root/StockCutout/FloorUV.outputs:out>
+            float2 inputs:in2 = (0.5, 0.5)
+            float2 outputs:out
+        }
+
+        def Shader "SnappedUV"
+        {
+            uniform token info:id = "ND_divide_vector2"
+            float2 inputs:in1.connect = </Root/StockCutout/CenterUV.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "AtlasImage"
+        {
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/StockCutout.inputs:atlasTex>
+            string inputs:filtertype = "closest"
+            float2 inputs:texcoord.connect = </Root/StockCutout/SnappedUV.outputs:out>
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
+        }
+
+        def Shader "SplitRGBA"
+        {
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/StockCutout/AtlasImage.outputs:out>
+            float outputs:outa
+            float outputs:outb
+            float outputs:outg
+            float outputs:outr
+        }
+
+        def Shader "TexRGB"
+        {
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/StockCutout/SplitRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/StockCutout/SplitRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/StockCutout/SplitRGBA.outputs:outb>
+            color3f outputs:out
+        }
+
+        def Shader "VertexColor"
+        {
+            uniform token info:id = "ND_geomcolor_color3"
+            color3f outputs:out
+        }
+
+        def Shader "MulVertex"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockCutout/TexRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/StockCutout/VertexColor.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "MulDay"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockCutout/MulVertex.outputs:out>
+            color3f inputs:in2.connect = </Root/StockCutout.inputs:dayTint>
+            color3f outputs:out
+        }
+
+        def Shader "UnlitSurface"
+        {
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            color3f inputs:color.connect = </Root/StockCutout/MulDay.outputs:out>
+            float inputs:opacity.connect = </Root/StockCutout/SplitRGBA.outputs:outa>
+            float inputs:opacityThreshold = 0.5
+            token outputs:out
+        }
+    }
+
+    # --------------------------------------------------------------------------
+    # 3. StockTranslucent: Nearest-neighbor unlit glass/water/ice shader
+    # --------------------------------------------------------------------------
+    def Material "StockTranslucent"
+    {
+        asset inputs:atlasTex = @@
+        color3f inputs:dayTint = (1, 1, 1)
+        token outputs:mtlx:surface.connect = </Root/StockTranslucent/UnlitSurface.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            int inputs:index = 0
+            float2 outputs:out
+        }
+
+        def Shader "ScaleUV"
+        {
+            uniform token info:id = "ND_multiply_vector2"
+            float2 inputs:in1.connect = </Root/StockTranslucent/TexCoord.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "FloorUV"
+        {
+            uniform token info:id = "ND_floor_vector2"
+            float2 inputs:in.connect = </Root/StockTranslucent/ScaleUV.outputs:out>
+            float2 outputs:out
+        }
+
+        def Shader "CenterUV"
+        {
+            uniform token info:id = "ND_add_vector2"
+            float2 inputs:in1.connect = </Root/StockTranslucent/FloorUV.outputs:out>
+            float2 inputs:in2 = (0.5, 0.5)
+            float2 outputs:out
+        }
+
+        def Shader "SnappedUV"
+        {
+            uniform token info:id = "ND_divide_vector2"
+            float2 inputs:in1.connect = </Root/StockTranslucent/CenterUV.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "AtlasImage"
+        {
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/StockTranslucent.inputs:atlasTex>
+            string inputs:filtertype = "closest"
+            float2 inputs:texcoord.connect = </Root/StockTranslucent/SnappedUV.outputs:out>
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
+        }
+
+        def Shader "SplitRGBA"
+        {
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/StockTranslucent/AtlasImage.outputs:out>
+            float outputs:outa
+            float outputs:outb
+            float outputs:outg
+            float outputs:outr
+        }
+
+        def Shader "TexRGB"
+        {
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/StockTranslucent/SplitRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/StockTranslucent/SplitRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/StockTranslucent/SplitRGBA.outputs:outb>
+            color3f outputs:out
+        }
+
+        def Shader "VertexColor"
+        {
+            uniform token info:id = "ND_geomcolor_color3"
+            color3f outputs:out
+        }
+
+        def Shader "MulVertex"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockTranslucent/TexRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/StockTranslucent/VertexColor.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "MulDay"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockTranslucent/MulVertex.outputs:out>
+            color3f inputs:in2.connect = </Root/StockTranslucent.inputs:dayTint>
+            color3f outputs:out
+        }
+
+        def Shader "MulAlpha"
+        {
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockTranslucent/SplitRGBA.outputs:outa>
+            float inputs:in2 = 0.72
+            float outputs:out
+        }
+
+        def Shader "UnlitSurface"
+        {
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            color3f inputs:color.connect = </Root/StockTranslucent/MulDay.outputs:out>
+            float inputs:opacity.connect = </Root/StockTranslucent/MulAlpha.outputs:out>
+            token outputs:out
+        }
+    }
+
+    # --------------------------------------------------------------------------
+    # 4. StockEmissive: Full-bright nearest-neighbor shader (torches, lava, lamps)
+    # --------------------------------------------------------------------------
+    def Material "StockEmissive"
+    {
+        asset inputs:atlasTex = @@
+        token outputs:mtlx:surface.connect = </Root/StockEmissive/UnlitSurface.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            int inputs:index = 0
+            float2 outputs:out
+        }
+
+        def Shader "ScaleUV"
+        {
+            uniform token info:id = "ND_multiply_vector2"
+            float2 inputs:in1.connect = </Root/StockEmissive/TexCoord.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "FloorUV"
+        {
+            uniform token info:id = "ND_floor_vector2"
+            float2 inputs:in.connect = </Root/StockEmissive/ScaleUV.outputs:out>
+            float2 outputs:out
+        }
+
+        def Shader "CenterUV"
+        {
+            uniform token info:id = "ND_add_vector2"
+            float2 inputs:in1.connect = </Root/StockEmissive/FloorUV.outputs:out>
+            float2 inputs:in2 = (0.5, 0.5)
+            float2 outputs:out
+        }
+
+        def Shader "SnappedUV"
+        {
+            uniform token info:id = "ND_divide_vector2"
+            float2 inputs:in1.connect = </Root/StockEmissive/CenterUV.outputs:out>
+            float2 inputs:in2 = (2048, 2048)
+            float2 outputs:out
+        }
+
+        def Shader "AtlasImage"
+        {
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/StockEmissive.inputs:atlasTex>
+            string inputs:filtertype = "closest"
+            float2 inputs:texcoord.connect = </Root/StockEmissive/SnappedUV.outputs:out>
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
+        }
+
+        def Shader "SplitRGBA"
+        {
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/StockEmissive/AtlasImage.outputs:out>
+            float outputs:outa
+            float outputs:outb
+            float outputs:outg
+            float outputs:outr
+        }
+
+        def Shader "TexRGB"
+        {
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/StockEmissive/SplitRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/StockEmissive/SplitRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/StockEmissive/SplitRGBA.outputs:outb>
+            color3f outputs:out
+        }
+
+        def Shader "VertexColor"
+        {
+            uniform token info:id = "ND_geomcolor_color3"
+            color3f outputs:out
+        }
+
+        def Shader "MulVertex"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockEmissive/TexRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/StockEmissive/VertexColor.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "UnlitSurface"
+        {
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            color3f inputs:color.connect = </Root/StockEmissive/MulVertex.outputs:out>
+            float inputs:opacity.connect = </Root/StockEmissive/SplitRGBA.outputs:outa>
+            float inputs:opacityThreshold = 0.5
+            token outputs:out
+        }
+    }
+}

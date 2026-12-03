@@ -1,7 +1,34 @@
 import Foundation
 import RealityKit
+import Metal
 import UIKit
 import simd
+
+/// Tightly packed 36-byte vertex layout for `LowLevelMesh` feeding our stock Minecraft 1.7.10
+/// MaterialX shader (`StockMinecraftMaterials.usda`) with hardware nearest-neighbor sampling &
+/// lossless 24-bit 4-corner per-vertex smooth Ambient Occlusion.
+private struct StockMinecraftVertex {
+    var px: Float
+    var py: Float
+    var pz: Float
+    var nx: Float
+    var ny: Float
+    var nz: Float
+    var u: Float
+    var v: Float
+    var colorRGBA: UInt32 // little-endian R,G,B,A -> .uchar4Normalized
+
+    static let vertexAttributes: [LowLevelMesh.Attribute] = [
+        .init(semantic: .position, format: .float3, offset: 0),
+        .init(semantic: .normal, format: .float3, offset: 12),
+        .init(semantic: .uv0, format: .float2, offset: 24),
+        .init(semantic: .color, format: .uchar4Normalized, offset: 32)
+    ]
+
+    static let vertexLayouts: [LowLevelMesh.Layout] = [
+        .init(bufferIndex: 0, bufferStride: MemoryLayout<StockMinecraftVertex>.stride)
+    ]
+}
 
 @MainActor
 final class SceneManager: ObservableObject {
@@ -86,7 +113,7 @@ final class SceneManager: ObservableObject {
     private let faultMaterial = UnlitMaterial(color: UIColor(red: 1.0, green: 0.22, blue: 0.18, alpha: 0.92))
     private let maintenanceMaterial = UnlitMaterial(color: UIColor(red: 1.0, green: 0.65, blue: 0.08, alpha: 0.92))
 
-    // Shared materials (reused across all subchunks for 90 fps performance)
+    // Shared fallback PBR materials (100% matte stock finish: roughness = 1.0, specular = 0.0)
     private var opaqueMaterial = PhysicallyBasedMaterial()
     private var cutoutMaterial = PhysicallyBasedMaterial()
     private var opaqueShadedMaterial = PhysicallyBasedMaterial()
@@ -96,6 +123,22 @@ final class SceneManager: ObservableObject {
     private var translucentMaterial = PhysicallyBasedMaterial()
     private var xrayDimmedMaterial = PhysicallyBasedMaterial()
     private var infraHighlightMaterial = UnlitMaterial(color: .white)
+
+    // Primary Stock Minecraft 1.7.10 MaterialX nearest-neighbor + per-vertex smooth AO unlit shaders
+    private var stockOpaqueShader: ShaderGraphMaterial?
+    private var stockCutoutShader: ShaderGraphMaterial?
+    private var stockTranslucentShader: ShaderGraphMaterial?
+    private var stockEmissiveShader: ShaderGraphMaterial?
+    private(set) var isStockShaderReady: Bool = false
+    private(set) var renderPipelineTag: String = "pbr-matte"
+    private var isDrainingMeshes: Bool = false
+    private var lowLevelMeshKeys: Set<SubchunkKey> = []
+
+    /// Precomputed 256-entry sRGB -> linear LUT so per-vertex Minecraft AO/tints display at 1:1 stock brightness.
+    private static let srgbToLinearByte: [UInt8] = (0..<256).map { i in
+        let s = Double(i) / 255.0
+        return UInt8(min(255, max(0, Int((pow(s, 2.0) * 255.0).rounded()))))
+    }
 
     private var worldOrigin: SIMD3<Float> = .zero
     private var hasLockedWorldOrigin: Bool = false
@@ -130,57 +173,95 @@ final class SceneManager: ObservableObject {
 
         configureBaseMaterials()
         applyTimeOfDayLighting()
+        Task { @MainActor [weak self] in
+            await self?.loadStockMinecraftShaders()
+        }
 
         // Drain up to 3 subchunk mesh uploads per tick (~60Hz) to avoid 90fps frame spikes during initial load
         drainTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.flushPendingMeshes(limit: 3)
+                self?.triggerFlushPendingMeshes(limit: 3)
             }
         }
     }
 
+    /// Loads our bundled `StockMinecraftMaterials.usda` MaterialX shaders (true nearest-neighbor texel snap +
+    /// per-vertex 4-corner smooth Minecraft AO + pure unlit zero-specular stock rendering). Falls back cleanly
+    /// to matte `PhysicallyBasedMaterial(roughness: 1.0, specular: 0.0)` if unavailable.
+    private func loadStockMinecraftShaders() async {
+        do {
+            var opq = try await ShaderGraphMaterial(named: "/Root/StockOpaque", from: "StockMinecraftMaterials.usda", in: .main)
+            var cut = try await ShaderGraphMaterial(named: "/Root/StockCutout", from: "StockMinecraftMaterials.usda", in: .main)
+            var trn = try await ShaderGraphMaterial(named: "/Root/StockTranslucent", from: "StockMinecraftMaterials.usda", in: .main)
+            var emi = try await ShaderGraphMaterial(named: "/Root/StockEmissive", from: "StockMinecraftMaterials.usda", in: .main)
+            opq.faceCulling = .back
+            cut.faceCulling = .none
+            trn.faceCulling = .back
+            emi.faceCulling = .none
+            stockOpaqueShader = opq
+            stockCutoutShader = cut
+            stockTranslucentShader = trn
+            stockEmissiveShader = emi
+            isStockShaderReady = true
+            renderPipelineTag = "stock-mtlx"
+            applyTimeOfDayLighting()
+        } catch {
+            isStockShaderReady = false
+            renderPipelineTag = "pbr-fallback"
+        }
+    }
+
     private func configureBaseMaterials() {
-        // Pure solid opaque blocks (stone, dirt, wood, casings): NO opacityThreshold -> guaranteed solid depth writes!
-        opaqueMaterial.roughness = .init(floatLiteral: 0.90)
+        // Stock Minecraft 1.7.10 matte finish: roughness = 1.0, metallic = 0.0, specular = 0.0 on ALL block layers
+        // (eliminates glossy PBR plastic sheen & unwanted reflections on pipes, chests, stone, machines & glass!)
+        opaqueMaterial.roughness = .init(floatLiteral: 1.0)
         opaqueMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueMaterial.specular = .init(floatLiteral: 0.0)
         opaqueMaterial.opacityThreshold = nil
         opaqueMaterial.faceCulling = .back
 
         // Double-sided alpha cutout for crops/seeds, plants, leaves, fences, pipes, Ender IO conduits & AE2 cables!
-        cutoutMaterial.roughness = .init(floatLiteral: 0.90)
+        cutoutMaterial.roughness = .init(floatLiteral: 1.0)
         cutoutMaterial.metallic = .init(floatLiteral: 0.0)
+        cutoutMaterial.specular = .init(floatLiteral: 0.0)
         cutoutMaterial.opacityThreshold = 0.5
         cutoutMaterial.faceCulling = .none
 
-        opaqueShadedMaterial.roughness = .init(floatLiteral: 0.94)
+        opaqueShadedMaterial.roughness = .init(floatLiteral: 1.0)
         opaqueShadedMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueShadedMaterial.specular = .init(floatLiteral: 0.0)
         opaqueShadedMaterial.opacityThreshold = nil
         opaqueShadedMaterial.faceCulling = .back
 
-        opaqueTorchlitMaterial.roughness = .init(floatLiteral: 0.88)
+        opaqueTorchlitMaterial.roughness = .init(floatLiteral: 1.0)
         opaqueTorchlitMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueTorchlitMaterial.specular = .init(floatLiteral: 0.0)
         opaqueTorchlitMaterial.opacityThreshold = nil
         opaqueTorchlitMaterial.faceCulling = .back
 
-        opaqueDarkMaterial.roughness = .init(floatLiteral: 0.96)
+        opaqueDarkMaterial.roughness = .init(floatLiteral: 1.0)
         opaqueDarkMaterial.metallic = .init(floatLiteral: 0.0)
+        opaqueDarkMaterial.specular = .init(floatLiteral: 0.0)
         opaqueDarkMaterial.opacityThreshold = nil
         opaqueDarkMaterial.faceCulling = .back
 
         emissiveMaterial.roughness = .init(floatLiteral: 1.0)
         emissiveMaterial.metallic = .init(floatLiteral: 0.0)
+        emissiveMaterial.specular = .init(floatLiteral: 0.0)
         emissiveMaterial.opacityThreshold = 0.5
         emissiveMaterial.emissiveIntensity = 0.22
         emissiveMaterial.faceCulling = .none
 
-        translucentMaterial.roughness = .init(floatLiteral: 0.22)
+        translucentMaterial.roughness = .init(floatLiteral: 1.0)
         translucentMaterial.metallic = .init(floatLiteral: 0.0)
+        translucentMaterial.specular = .init(floatLiteral: 0.0)
         translucentMaterial.blending = .transparent(opacity: .init(scale: 0.62))
         // Front-face culling matches Minecraft glass/water & prevents internal glass-on-glass Z-clipping!
         translucentMaterial.faceCulling = .back
 
-        xrayDimmedMaterial.roughness = .init(floatLiteral: 0.95)
+        xrayDimmedMaterial.roughness = .init(floatLiteral: 1.0)
         xrayDimmedMaterial.metallic = .init(floatLiteral: 0.0)
+        xrayDimmedMaterial.specular = .init(floatLiteral: 0.0)
         xrayDimmedMaterial.blending = .transparent(opacity: .init(scale: 0.12))
     }
 
@@ -214,6 +295,29 @@ final class SceneManager: ObservableObject {
         let local = SIMD3<Float>(Float(x), Float(y), Float(z)) - worldOrigin
         immersiveTargetYawRadians = 0.0
         immersiveTargetFlyOffset = SIMD3<Float>(-local.x - 0.5, -local.y - 1.6, -local.z - 3.0)
+    }
+
+    /// Centers the Tabletop hologram cleanly on `(x, y, z)` and zooms in comfortably so Teleport works in Tabletop too!
+    func focusTabletopOn(x: Int, y: Int, z: Int) {
+        let targetScale = max(dioramaScale, 0.024)
+        dioramaScale = min(targetScale, 0.14)
+        let local = localPositionInWorldRoot(x: x, y: y, z: z)
+        let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
+        let rotated = rotY.act(local * dioramaScale)
+        dioramaOffset = SIMD3<Float>(
+            min(max(-rotated.x, -0.92), 0.92),
+            min(max(-rotated.y - 0.04, -0.58), 0.58),
+            min(max(-rotated.z + 0.14, -0.88), 0.88)
+        )
+    }
+
+    /// Teleports the user's viewpoint directly to `(x, y, z)` in either 1:1 Immersive Space or Tabletop mode.
+    func teleportTo(x: Int, y: Int, z: Int) {
+        if isImmersiveOpen {
+            flyImmersiveTo(x: x, y: y, z: z)
+        } else {
+            focusTabletopOn(x: x, y: y, z: z)
+        }
     }
 
     func worldCoordinates(forWorldRootLocalPoint localPoint: SIMD3<Float>) -> SIMD3<Float> {
@@ -473,6 +577,7 @@ final class SceneManager: ObservableObject {
         }
         entities.removeAll()
         entityColorBuckets.removeAll()
+        lowLevelMeshKeys.removeAll()
         triangleCounts.removeAll()
         runningTriangleTotal = 0
         activeEntitiesCount = 0
@@ -534,34 +639,62 @@ final class SceneManager: ObservableObject {
             infraHighlightMaterial.color = .init(tint: .white, texture: texParam)
         }
 
+        // Update Stock Minecraft MaterialX shader parameters (atlas texture + TimeOfDay tint)
+        if isStockShaderReady {
+            if var opq = stockOpaqueShader {
+                if let tex = atlasTexture { try? opq.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? opq.setParameter(name: "dayTint", value: .color(dayTint))
+                stockOpaqueShader = opq
+            }
+            if var cut = stockCutoutShader {
+                if let tex = atlasTexture { try? cut.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? cut.setParameter(name: "dayTint", value: .color(dayTint))
+                stockCutoutShader = cut
+            }
+            if var trn = stockTranslucentShader {
+                if let tex = atlasTexture { try? trn.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? trn.setParameter(name: "dayTint", value: .color(dayTint))
+                stockTranslucentShader = trn
+            }
+            if var emi = stockEmissiveShader {
+                if let tex = atlasTexture { try? emi.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                stockEmissiveShader = emi
+            }
+        }
+
         tintedMaterialCache.removeAll()
         applyXRayMaterials()
     }
 
-    private func flushPendingMeshes(limit: Int) {
+    private func triggerFlushPendingMeshes(limit: Int) {
         if hasPendingNewTileFlush, let ctx = atlasContext, let tex = atlasTexture,
            (CFAbsoluteTimeGetCurrent() - lastAtlasFlushTime) >= 0.40 {
             flushAtlasContextToGPU(ctx: ctx, tex: tex)
             lastAtlasFlushTime = CFAbsoluteTimeGetCurrent()
             hasPendingNewTileFlush = false
         }
-        guard !pendingOrder.isEmpty else { return }
-        var processed = 0
-        var changed = false
-        while processed < limit && !pendingOrder.isEmpty {
-            let key = pendingOrder.removeFirst()
-            guard let packet = pendingByKey.removeValue(forKey: key) else { continue }
-            applySubchunkPacket(packet)
-            processed += 1
-            changed = true
-        }
-        if changed {
-            activeEntitiesCount = entities.count
-            activeTriangles = runningTriangleTotal
+        guard !isDrainingMeshes, !pendingOrder.isEmpty else { return }
+        isDrainingMeshes = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isDrainingMeshes = false }
+            var processed = 0
+            var changed = false
+            while processed < limit && !self.pendingOrder.isEmpty {
+                let key = self.pendingOrder.removeFirst()
+                guard let packet = self.pendingByKey.removeValue(forKey: key) else { continue }
+                await self.applySubchunkPacket(packet)
+                processed += 1
+                changed = true
+            }
+            if changed {
+                self.activeEntitiesCount = self.entities.count
+                self.activeTriangles = self.runningTriangleTotal
+            }
         }
     }
 
-    private func applySubchunkPacket(_ packet: NearSubchunkPacket) {
+    private func applySubchunkPacket(_ packet: NearSubchunkPacket) async {
         let key = packet.key
         collisionTasks.removeValue(forKey: key)?.cancel()
 
@@ -576,88 +709,106 @@ final class SceneManager: ObservableObject {
             return
         }
 
-        // Partition triangles by quantized Vertex36 RGB color so GregTech pipes, cables, wires, ores & grass
-        // render with their exact real textures + material colors in RealityKit!
-        var bucketIndices: [UInt32: [UInt32]] = [:]
-        var bucketOrder: [UInt32] = []
-        let triCount = packet.indices.count / 3
-        let hasColors = packet.colors.count == packet.positions.count
-        for t in 0..<triCount {
-            let i0 = packet.indices[t * 3]
-            let i1 = packet.indices[t * 3 + 1]
-            let i2 = packet.indices[t * 3 + 2]
-            let rgb: UInt32 = hasColors && Int(i0) < packet.colors.count ? packet.colors[Int(i0)] : 0xFFFFFF
-            if bucketIndices[rgb] == nil {
-                bucketOrder.append(rgb)
-                bucketIndices[rgb] = []
+        var generatedMesh: MeshResource? = nil
+        var mats: [RealityKit.Material] = []
+        var usedStockPath = false
+
+        // FAST PATH: Single-draw-call LowLevelMesh + Stock Minecraft MaterialX shader
+        // (hardware GL_NEAREST texel-center snap + lossless 4-corner per-vertex smooth AO!)
+        if isStockShaderReady, let stockMat = stockMaterial(for: key.layer) {
+            if let llmMesh = await buildLowLevelStockMesh(packet) {
+                generatedMesh = llmMesh
+                mats = [stockMat]
+                entityColorBuckets[key] = [0xFFFFFF]
+                lowLevelMeshKeys.insert(key)
+                usedStockPath = true
             }
-            bucketIndices[rgb]!.append(i0)
-            bucketIndices[rgb]!.append(i1)
-            bucketIndices[rgb]!.append(i2)
         }
 
-        var descriptors: [MeshDescriptor] = []
-        var mats: [RealityKit.Material] = []
-        descriptors.reserveCapacity(bucketOrder.count)
-        mats.reserveCapacity(bucketOrder.count)
-
-        if bucketOrder.count == 1, let rgb = bucketOrder.first {
-            // Fast path: single-color subchunk uses packet buffers directly with zero copying
-            var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_0")
-            desc.positions = MeshBuffer(packet.positions)
-            desc.normals = MeshBuffer(packet.normals)
-            desc.textureCoordinates = MeshBuffer(packet.uvs)
-            desc.primitives = .triangles(packet.indices)
-            descriptors.append(desc)
-            mats.append(material(for: key.layer, rgb: rgb))
-        } else {
-            // Multi-color path: compact ONLY referenced vertices per bucket so GPU VRAM & collision meshes
-            // never duplicate the entire subchunk's vertex arrays N times!
-            let totalVerts = packet.positions.count
-            var remap = [Int32](repeating: -1, count: totalVerts)
-            var usedOriginal: [Int] = []
-            usedOriginal.reserveCapacity(256)
-
-            for (idx, rgb) in bucketOrder.enumerated() {
-                guard let rawIdxs = bucketIndices[rgb], !rawIdxs.isEmpty else { continue }
-                var bPos: [SIMD3<Float>] = []
-                var bNorm: [SIMD3<Float>] = []
-                var bUv: [SIMD2<Float>] = []
-                var bIdx: [UInt32] = []
-                bIdx.reserveCapacity(rawIdxs.count)
-
-                for origIdx32 in rawIdxs {
-                    let orig = Int(origIdx32)
-                    var mapped = remap[orig]
-                    if mapped < 0 {
-                        mapped = Int32(bPos.count)
-                        remap[orig] = mapped
-                        usedOriginal.append(orig)
-                        bPos.append(packet.positions[orig])
-                        bNorm.append(packet.normals[orig])
-                        bUv.append(packet.uvs[orig])
-                    }
-                    bIdx.append(UInt32(mapped))
+        // FALLBACK PATH: Matte PhysicallyBasedMaterial (roughness=1.0, specular=0.0) + quantized buckets
+        var fallbackBucketCount = 1
+        if generatedMesh == nil {
+            lowLevelMeshKeys.remove(key)
+            var bucketIndices: [UInt32: [UInt32]] = [:]
+            var bucketOrder: [UInt32] = []
+            let triCount = packet.indices.count / 3
+            let hasColors = packet.colors.count == packet.positions.count
+            for t in 0..<triCount {
+                let i0 = packet.indices[t * 3]
+                let i1 = packet.indices[t * 3 + 1]
+                let i2 = packet.indices[t * 3 + 2]
+                let rgb: UInt32 = hasColors && Int(i0) < packet.colors.count ? packet.colors[Int(i0)] : 0xFFFFFF
+                if bucketIndices[rgb] == nil {
+                    bucketOrder.append(rgb)
+                    bucketIndices[rgb] = []
                 }
-                // Reset only touched entries in O(bucketVerts)
-                for orig in usedOriginal { remap[orig] = -1 }
-                usedOriginal.removeAll(keepingCapacity: true)
+                bucketIndices[rgb]!.append(i0)
+                bucketIndices[rgb]!.append(i1)
+                bucketIndices[rgb]!.append(i2)
+            }
+            fallbackBucketCount = bucketOrder.count
 
-                var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_\(idx)")
-                desc.positions = MeshBuffer(bPos)
-                desc.normals = MeshBuffer(bNorm)
-                desc.textureCoordinates = MeshBuffer(bUv)
-                desc.primitives = .triangles(bIdx)
+            var descriptors: [MeshDescriptor] = []
+            descriptors.reserveCapacity(bucketOrder.count)
+            mats.reserveCapacity(bucketOrder.count)
+
+            if bucketOrder.count == 1, let rgb = bucketOrder.first {
+                var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_0")
+                desc.positions = MeshBuffer(packet.positions)
+                desc.normals = MeshBuffer(packet.normals)
+                desc.textureCoordinates = MeshBuffer(packet.uvs)
+                desc.primitives = .triangles(packet.indices)
                 descriptors.append(desc)
                 mats.append(material(for: key.layer, rgb: rgb))
+            } else {
+                let totalVerts = packet.positions.count
+                var remap = [Int32](repeating: -1, count: totalVerts)
+                var usedOriginal: [Int] = []
+                usedOriginal.reserveCapacity(256)
+
+                for (idx, rgb) in bucketOrder.enumerated() {
+                    guard let rawIdxs = bucketIndices[rgb], !rawIdxs.isEmpty else { continue }
+                    var bPos: [SIMD3<Float>] = []
+                    var bNorm: [SIMD3<Float>] = []
+                    var bUv: [SIMD2<Float>] = []
+                    var bIdx: [UInt32] = []
+                    bIdx.reserveCapacity(rawIdxs.count)
+
+                    for origIdx32 in rawIdxs {
+                        let orig = Int(origIdx32)
+                        var mapped = remap[orig]
+                        if mapped < 0 {
+                            mapped = Int32(bPos.count)
+                            remap[orig] = mapped
+                            usedOriginal.append(orig)
+                            bPos.append(packet.positions[orig])
+                            bNorm.append(packet.normals[orig])
+                            bUv.append(packet.uvs[orig])
+                        }
+                        bIdx.append(UInt32(mapped))
+                    }
+                    for orig in usedOriginal { remap[orig] = -1 }
+                    usedOriginal.removeAll(keepingCapacity: true)
+
+                    var desc = MeshDescriptor(name: "sc_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)_\(idx)")
+                    desc.positions = MeshBuffer(bPos)
+                    desc.normals = MeshBuffer(bNorm)
+                    desc.textureCoordinates = MeshBuffer(bUv)
+                    desc.primitives = .triangles(bIdx)
+                    descriptors.append(desc)
+                    mats.append(material(for: key.layer, rgb: rgb))
+                }
             }
+
+            guard !descriptors.isEmpty, let m = try? MeshResource.generate(from: descriptors) else {
+                return
+            }
+            generatedMesh = m
+            entityColorBuckets[key] = bucketOrder
         }
 
-        guard !descriptors.isEmpty, let mesh = try? MeshResource.generate(from: descriptors) else {
-            return
-        }
+        guard let mesh = generatedMesh else { return }
 
-        entityColorBuckets[key] = bucketOrder
         let targetEntity: ModelEntity
         if let existing = entities[key] {
             existing.model?.mesh = mesh
@@ -672,21 +823,27 @@ final class SceneManager: ObservableObject {
             entities[key] = entity
             targetEntity = entity
         }
-        // Skip expensive static-mesh collision BVH generation on translucent/emissive layers (solid geometry
-        // underneath already captures Tap-to-Inspect) and throttle collision rebuilds to <=1 per 3s per subchunk!
-        let needsCollision = (key.layer != .translucent && key.layer != .emissive)
+        // Build a fast 1-part static-mesh collision BVH at `.utility` priority across ALL layers!
         let nowCol = CFAbsoluteTimeGetCurrent()
         let prevColTime = lastCollisionBuildTime[key] ?? 0
-        if needsCollision && (targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0) {
-            lastCollisionBuildTime[key] = nowCol
-            let meshForCollision = mesh
+        if targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0 {
+            let meshForCollision: MeshResource
+            if !usedStockPath && fallbackBucketCount > 1 {
+                var cDesc = MeshDescriptor(name: "col_\(key.cx)_\(key.cy)_\(key.cz)_\(key.layer.rawValue)")
+                cDesc.positions = MeshBuffer(packet.positions)
+                cDesc.primitives = .triangles(packet.indices)
+                meshForCollision = (try? MeshResource.generate(from: [cDesc])) ?? mesh
+            } else {
+                meshForCollision = mesh
+            }
             collisionTasks[key] = Task { @MainActor [weak self, weak targetEntity] in
-                let shape = await Task.detached(priority: .background) { () -> ShapeResource? in
+                let shape = await Task.detached(priority: .utility) { () -> ShapeResource? in
                     guard !Task.isCancelled else { return nil }
                     return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
                 }.value
                 guard !Task.isCancelled, let shape else { return }
                 self?.collisionTasks.removeValue(forKey: key)
+                self?.lastCollisionBuildTime[key] = CFAbsoluteTimeGetCurrent()
                 targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
             }
         }
@@ -694,6 +851,87 @@ final class SceneManager: ObservableObject {
         let oldTris = triangleCounts[key] ?? 0
         triangleCounts[key] = newTris
         runningTriangleTotal = max(0, runningTriangleTotal - oldTris + newTris)
+    }
+
+    private func buildLowLevelStockMesh(_ packet: NearSubchunkPacket) async -> MeshResource? {
+        let vCount = packet.positions.count
+        let iCount = packet.indices.count
+        guard vCount > 0, iCount > 0 else { return nil }
+
+        let desc = LowLevelMesh.Descriptor(
+            vertexCapacity: vCount,
+            vertexAttributes: StockMinecraftVertex.vertexAttributes,
+            vertexLayouts: StockMinecraftVertex.vertexLayouts,
+            indexCapacity: iCount,
+            indexType: .uint32
+        )
+        guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
+
+        var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+        let lut = Self.srgbToLinearByte
+        let hasRaw = packet.rawColors.count == vCount
+
+        llm.withUnsafeMutableBytes(bufferIndex: 0) { rawBytes in
+            let dst = rawBytes.bindMemory(to: StockMinecraftVertex.self)
+            for i in 0..<vCount {
+                let p = packet.positions[i]
+                let n = packet.normals[i]
+                let uv = packet.uvs[i]
+                minP = simd_min(minP, p)
+                maxP = simd_max(maxP, p)
+
+                let rgb = hasRaw ? packet.rawColors[i] : 0xFFFFFF
+                let rLin = UInt32(lut[Int((rgb >> 16) & 0xFF)])
+                let gLin = UInt32(lut[Int((rgb >> 8) & 0xFF)])
+                let bLin = UInt32(lut[Int(rgb & 0xFF)])
+                let packed = rLin | (gLin << 8) | (bLin << 16) | 0xFF000000
+
+                dst[i] = StockMinecraftVertex(
+                    px: p.x, py: p.y, pz: p.z,
+                    nx: n.x, ny: n.y, nz: n.z,
+                    u: uv.x, v: uv.y,
+                    colorRGBA: packed
+                )
+            }
+        }
+        llm.withUnsafeMutableIndices { rawIndices in
+            let dst = rawIndices.bindMemory(to: UInt32.self)
+            for i in 0..<iCount {
+                dst[i] = packet.indices[i]
+            }
+        }
+        llm.parts.replaceAll([
+            LowLevelMesh.Part(
+                indexCount: iCount,
+                topology: .triangle,
+                bounds: BoundingBox(min: minP, max: maxP)
+            )
+        ])
+        return try? await MeshResource(from: llm)
+    }
+
+    private func stockMaterial(for layer: RenderLayer) -> RealityKit.Material? {
+        guard isStockShaderReady else { return nil }
+        switch xrayFilter {
+        case .off:
+            switch layer {
+            case .cutout, .euPower, .gtPipe, .ae2Network:
+                return stockCutoutShader
+            case .translucent:
+                return stockTranslucentShader
+            case .emissive:
+                return stockEmissiveShader
+            default:
+                return stockOpaqueShader
+            }
+        case .euPower:
+            return layer == .euPower ? infraHighlightMaterial : xrayDimmedMaterial
+        case .gtPipes:
+            return layer == .gtPipe ? infraHighlightMaterial : xrayDimmedMaterial
+        case .ae2:
+            return layer == .ae2Network ? infraHighlightMaterial : xrayDimmedMaterial
+        }
     }
 
     private func subchunkPosition(for key: SubchunkKey) -> SIMD3<Float> {
@@ -769,8 +1007,12 @@ final class SceneManager: ObservableObject {
 
     private func applyXRayMaterials() {
         for (key, entity) in entities {
-            let buckets = entityColorBuckets[key] ?? [0xFFFFFF]
-            entity.model?.materials = buckets.map { material(for: key.layer, rgb: $0) }
+            if isStockShaderReady, lowLevelMeshKeys.contains(key), let stockMat = stockMaterial(for: key.layer) {
+                entity.model?.materials = [stockMat]
+            } else {
+                let buckets = entityColorBuckets[key] ?? [0xFFFFFF]
+                entity.model?.materials = buckets.map { material(for: key.layer, rgb: $0) }
+            }
         }
     }
 

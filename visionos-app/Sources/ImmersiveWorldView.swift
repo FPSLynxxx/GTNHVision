@@ -156,7 +156,7 @@ struct ImmersiveWorldView: View {
                     activeTriangles: sceneManager.activeTriangles,
                     pendingMeshes: sceneManager.pendingMeshCount,
                     isImmersive: true,
-                    xrayFilter: sceneManager.xrayFilter.rawValue,
+                    xrayFilter: "\(sceneManager.xrayFilter.rawValue)|\(sceneManager.renderPipelineTag)",
                     maxY: (sceneManager.maxSubchunkY + 1) * 16
                 )
             }
@@ -255,8 +255,14 @@ struct ImmersiveWorldView: View {
 
                     if isDraggingDockWorkspace, let startWs = dockDragStartWorkspacePos {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        let next = startWs + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
-                        windowRig.animateWorkspace(toPosition: next, orientation: windowRig.workspaceRoot.orientation, immediate: true)
+                        let proposed = startWs + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        var headPivot = SIMD3<Float>(0, 1.42, 0)
+                        if worldTracking.state == .running,
+                           let anchor = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) {
+                            let m = anchor.originFromAnchorTransform
+                            headPivot = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+                        }
+                        windowRig.orbitWorkspace(around: headPivot, to: proposed, minRadius: 0.95, maxRadius: 2.55)
                     } else if let winId = activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))

@@ -550,6 +550,13 @@ struct SpatialDockPillView: View {
     private var pinnedCountMenu: some View {
         Menu {
             ForEach(windowManager.pinnedCopies) { copy in
+                if let snap = copy.pinnedInspectSnapshot {
+                    Button {
+                        sceneManager.teleportTo(x: snap.x, y: snap.y, z: snap.z)
+                    } label: {
+                        Label("Teleport To \(copy.displayTitle)", systemImage: "location.fill")
+                    }
+                }
                 Button(role: .destructive) {
                     windowManager.close(id: copy.id)
                 } label: {

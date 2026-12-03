@@ -78,21 +78,24 @@ struct InspectorCardView: View {
                     }
                 }
 
-                if isImmersive {
+                if isLockedCopy || isImmersive {
                     Button(action: onFlyHere) {
                         HStack(spacing: 5) {
-                            Image(systemName: "scope")
-                            Text("Fly")
+                            Image(systemName: "location.fill")
+                            Text(isLockedCopy ? "Teleport To" : "Teleport")
                                 .font(.caption.bold())
+                                .lineLimit(1)
+                                .fixedSize()
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 13)
                         .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(Color.blue)
-                    .accessibilityLabel("Fly Here (1:1)")
+                    .accessibilityLabel("Teleport To Block")
                     .hoverEffect(.highlight)
+                    .help("Teleport camera directly to this block")
                 }
             }
         }

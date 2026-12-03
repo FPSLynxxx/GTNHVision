@@ -213,9 +213,17 @@
   .dock-dropdown button:hover { background: rgba(255, 255, 255, 0.14); }
   .dock-dropdown button.danger-item { color: #ff6961; }
 
+  #windows-layer {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    perspective: 1400px;
+    z-index: 30;
+  }
   /* Managed Liquid Glass Spatial Window Chrome (1:1 with SpatialWindowChrome.swift) */
   .spatial-window {
     position: fixed;
+    pointer-events: auto;
     border-radius: 22px;
     background: var(--glass-bg);
     backdrop-filter: var(--glass-blur);
@@ -223,7 +231,8 @@
     border: 1px solid var(--glass-border);
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48);
     overflow: hidden;
-    transform-origin: top left;
+    transform-origin: center center;
+    transition: transform 0.14s ease-out, border-color 0.12s ease;
     z-index: 30;
   }
   .spatial-window.docked {
@@ -810,16 +819,16 @@ function makeSkyTexture(tod) {
   return tex;
 }
 
-// Shared Materials (1:1 parity with SceneManager.swift solid PBR + double-sided cutout/translucent/emissive)
+// Shared Materials (1:1 parity with stock Minecraft 1.7.10 pure unlit GL_NEAREST + 4-corner smooth AO!)
 const mats = {
-  opaque: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, vertexColors: true }),
-  cutout: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
-  shaded: new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0.0, vertexColors: true }),
-  torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, vertexColors: true, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
-  dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, vertexColors: true }),
+  opaque: new THREE.MeshBasicMaterial({ vertexColors: true }),
+  cutout: new THREE.MeshBasicMaterial({ alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
+  shaded: new THREE.MeshBasicMaterial({ vertexColors: true }),
+  torchlit: new THREE.MeshBasicMaterial({ vertexColors: true }),
+  dark: new THREE.MeshBasicMaterial({ vertexColors: true }),
   emissive: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
-  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.62, depthWrite: false, vertexColors: true, side: THREE.FrontSide }),
-  xrayDimmed: new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0.0, transparent: true, opacity: 0.12, depthWrite: false, vertexColors: true }),
+  translucent: new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.72, depthWrite: false, vertexColors: true, side: THREE.FrontSide }),
+  xrayDimmed: new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.12, depthWrite: false, vertexColors: true }),
   infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
 };
 
@@ -890,9 +899,10 @@ function applyLighting() {
   const tod = state.timeOfDay;
   if (tod === 'Day') {
     mats.opaque.color.setRGB(1.0, 1.0, 1.0);
+    mats.cutout.color.setRGB(1.0, 1.0, 1.0);
+    mats.translucent.color.setRGB(1.0, 1.0, 1.0);
     mats.shaded.color.setRGB(0.68, 0.70, 0.76);
     mats.torchlit.color.setRGB(1.0, 0.90, 0.74);
-    mats.torchlit.emissiveIntensity = 0.22;
     mats.dark.color.setRGB(0.34, 0.36, 0.42);
     sunLight.color.setHex(0xffffff);
     sunLight.intensity = 2.2;
@@ -900,9 +910,10 @@ function applyLighting() {
     hemiLight.intensity = 0.85;
   } else if (tod === 'Sunset') {
     mats.opaque.color.setRGB(1.0, 0.84, 0.68);
+    mats.cutout.color.setRGB(1.0, 0.84, 0.68);
+    mats.translucent.color.setRGB(1.0, 0.84, 0.68);
     mats.shaded.color.setRGB(0.58, 0.50, 0.58);
     mats.torchlit.color.setRGB(1.0, 0.86, 0.64);
-    mats.torchlit.emissiveIntensity = 0.34;
     mats.dark.color.setRGB(0.26, 0.24, 0.34);
     sunLight.color.setHex(0xffad6b);
     sunLight.intensity = 1.6;
@@ -910,9 +921,10 @@ function applyLighting() {
     hemiLight.intensity = 0.6;
   } else {
     mats.opaque.color.setRGB(0.36, 0.42, 0.60);
+    mats.cutout.color.setRGB(0.36, 0.42, 0.60);
+    mats.translucent.color.setRGB(0.36, 0.42, 0.60);
     mats.shaded.color.setRGB(0.22, 0.26, 0.40);
     mats.torchlit.color.setRGB(1.0, 0.84, 0.58);
-    mats.torchlit.emissiveIntensity = 0.48;
     mats.dark.color.setRGB(0.14, 0.16, 0.24);
     sunLight.color.setHex(0x8ca8ff);
     sunLight.intensity = 0.55;
@@ -1371,33 +1383,54 @@ class PreviewWindowManager {
       const rightX = t.x + td.w + gap;
       if (yOverlap && Math.abs(px - rightX) < bestDist) {
         bestDist = Math.abs(px - rightX);
-        const ay = Math.abs(py - t.y) < 28 ? t.y : py;
+        const ay = this.alignCrossAxis(py, sd.h, t.y, td.h);
         best = { kind: 'edge', edge: 'right', sourceId: srcId, targetId: t.id, x: rightX, y: ay, alignOffset: ay - t.y,
-          bar: { x: t.x + td.w + 2, y: Math.min(t.y, ay) + 8, w: 6, h: Math.min(td.h, sd.h) - 16 } };
+          bar: { x: t.x + td.w + 2, y: Math.max(t.y, ay) + 8, w: 6, h: Math.max(32, Math.min(t.y + td.h, ay + sd.h) - Math.max(t.y, ay) - 16) } };
       }
       const leftX = t.x - sd.w - gap;
       if (yOverlap && Math.abs(px - leftX) < bestDist) {
         bestDist = Math.abs(px - leftX);
-        const ay = Math.abs(py - t.y) < 28 ? t.y : py;
+        const ay = this.alignCrossAxis(py, sd.h, t.y, td.h);
         best = { kind: 'edge', edge: 'left', sourceId: srcId, targetId: t.id, x: leftX, y: ay, alignOffset: ay - t.y,
-          bar: { x: t.x - 8, y: Math.min(t.y, ay) + 8, w: 6, h: Math.min(td.h, sd.h) - 16 } };
+          bar: { x: t.x - 8, y: Math.max(t.y, ay) + 8, w: 6, h: Math.max(32, Math.min(t.y + td.h, ay + sd.h) - Math.max(t.y, ay) - 16) } };
       }
       const bottomY = t.y + td.h + gap;
       if (xOverlap && Math.abs(py - bottomY) < bestDist) {
         bestDist = Math.abs(py - bottomY);
-        const ax = Math.abs(px - t.x) < 28 ? t.x : px;
+        const ax = this.alignCrossAxis(px, sd.w, t.x, td.w);
         best = { kind: 'edge', edge: 'bottom', sourceId: srcId, targetId: t.id, x: ax, y: bottomY, alignOffset: ax - t.x,
-          bar: { x: Math.min(t.x, ax) + 8, y: t.y + td.h + 2, w: Math.min(td.w, sd.w) - 16, h: 6 } };
+          bar: { x: Math.max(t.x, ax) + 8, y: t.y + td.h + 2, w: Math.max(32, Math.min(t.x + td.w, ax + sd.w) - Math.max(t.x, ax) - 16), h: 6 } };
       }
       const topY = t.y - sd.h - gap;
       if (xOverlap && Math.abs(py - topY) < bestDist) {
         bestDist = Math.abs(py - topY);
-        const ax = Math.abs(px - t.x) < 28 ? t.x : px;
+        const ax = this.alignCrossAxis(px, sd.w, t.x, td.w);
         best = { kind: 'edge', edge: 'top', sourceId: srcId, targetId: t.id, x: ax, y: topY, alignOffset: ax - t.x,
-          bar: { x: Math.min(t.x, ax) + 8, y: t.y - 8, w: Math.min(td.w, sd.w) - 16, h: 6 } };
+          bar: { x: Math.max(t.x, ax) + 8, y: t.y - 8, w: Math.max(32, Math.min(t.x + td.w, ax + sd.w) - Math.max(t.x, ax) - 16), h: 6 } };
       }
     }
     return best;
+  }
+
+  alignCrossAxis(srcPos, srcSize, dstPos, dstSize) {
+    const tol = 34;
+    if (Math.abs(srcPos - dstPos) < tol) return dstPos;
+    const endAligned = (dstPos + dstSize) - srcSize;
+    if (Math.abs(srcPos - endAligned) < tol) return endAligned;
+    const centerAligned = dstPos + (dstSize - srcSize) * 0.5;
+    if (Math.abs(srcPos - centerAligned) < tol) return centerAligned;
+    return srcPos;
+  }
+
+  orbitalTransformFor(w) {
+    const dim = this.dims(w);
+    const cx = w.x + dim.w * 0.5;
+    const cy = w.y + dim.h * 0.5;
+    const nx = Math.max(-1, Math.min(1, (cx / Math.max(1, window.innerWidth) - 0.5) * 2));
+    const ny = Math.max(-1, Math.min(1, (cy / Math.max(1, window.innerHeight) - 0.5) * 2));
+    const yawDeg = -nx * 5.5;
+    const pitchDeg = ny * 2.5;
+    return `rotateY(${yawDeg.toFixed(2)}deg) rotateX(${pitchDeg.toFixed(2)}deg)`;
   }
 
   wireGlobalPointer() {
@@ -1426,7 +1459,11 @@ class PreviewWindowManager {
           this.windows[cid].x = ds.starts[cid].x + adx;
           this.windows[cid].y = ds.starts[cid].y + ady;
           const el = this.domMap.get(cid);
-          if (el) { el.style.left = `${this.windows[cid].x}px`; el.style.top = `${this.windows[cid].y}px`; }
+          if (el) {
+            el.style.left = `${this.windows[cid].x}px`;
+            el.style.top = `${this.windows[cid].y}px`;
+            el.style.transform = this.orbitalTransformFor(this.windows[cid]);
+          }
         }
         this.snapCandidate = this.findSnapCandidate(ds.id, nx, ny, ds.cluster);
         for (const [id, el] of this.domMap.entries()) {
@@ -1556,9 +1593,14 @@ class PreviewWindowManager {
     const pinsMenu = document.getElementById('dock-pins-menu');
     pinsMenu.innerHTML = '';
     for (const [pid, item] of state.pinnedCopies.entries()) {
+      const lbl = item.customTitle || item.result.name;
+      const tp = document.createElement('button');
+      tp.textContent = `◎ Teleport To ${lbl}`;
+      tp.onclick = () => { flyToBlock(item.result.x, item.result.y, item.result.z); pinsMenu.classList.remove('open'); };
+      pinsMenu.appendChild(tp);
+
       const b = document.createElement('button');
       b.className = 'danger-item';
-      const lbl = item.customTitle || item.result.name;
       b.textContent = item.validationError ? `⚠ Remove Invalid: ${lbl}` : `✕ ${lbl}`;
       b.onclick = () => { removePinnedCopy(pid); pinsMenu.classList.remove('open'); };
       pinsMenu.appendChild(b);
@@ -1649,6 +1691,7 @@ class PreviewWindowManager {
       el.style.top = `${w.y}px`;
       el.style.width = `${dim.w}px`;
       el.style.height = `${dim.h}px`;
+      el.style.transform = this.orbitalTransformFor(w);
       el.style.zIndex = String(w.z);
       el.addEventListener('pointerdown', () => this.focus(w.id));
 
@@ -2136,6 +2179,7 @@ function renderPinnedCard(item) {
       <span style="color:${isInvalid ? 'var(--accent-red)' : 'var(--accent-cyan)'};">${isInvalid ? '⚠' : (item.floatingLocked ? '🔒' : '📍')}</span>
       ${headerTitleHtml}
       <span style="font-size:10px;color:var(--text-secondary);font-family:monospace;">${r.x},${r.y},${r.z}</span>
+      <button class="win-chrome-btn cyan-btn" data-act="teleport" style="height:22px;padding:0 7px;font-size:10px;" title="Teleport camera directly to this block">◎ Teleport</button>
       <button class="win-chrome-btn cyan-btn" data-act="toggle-tether" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;" title="Toggle 3D tether vs floating">${item.floatingLocked ? '📍' : '🔓'}</button>
       <button class="win-chrome-btn close-btn" data-act="close" style="width:22px;height:22px;min-width:22px;padding:0;font-size:10px;">✕</button>
     </div>
@@ -2170,6 +2214,8 @@ function renderPinnedCard(item) {
   const removeBtn = item.el.querySelector('[data-act="remove"]');
   if (removeBtn) removeBtn.onclick = () => removePinnedCopy(item.id);
 
+  const tpBtn = item.el.querySelector('[data-act="teleport"]');
+  if (tpBtn) tpBtn.onclick = () => flyToBlock(r.x, r.y, r.z);
   item.el.querySelector('[data-act="toggle-tether"]').onclick = () => {
     item.floatingLocked = !item.floatingLocked;
     renderPinnedCard(item);
@@ -2362,7 +2408,11 @@ document.getElementById('dock-btn-hide-all').onclick = () => wm.toggleHideAll();
         wm.windows[id].x = st.x + dx;
         wm.windows[id].y = st.y + dy;
         const el = wm.domMap.get(id);
-        if (el) { el.style.left = `${wm.windows[id].x}px`; el.style.top = `${wm.windows[id].y}px`; }
+        if (el) {
+          el.style.left = `${wm.windows[id].x}px`;
+          el.style.top = `${wm.windows[id].y}px`;
+          el.style.transform = wm.orbitalTransformFor(wm.windows[id]);
+        }
       }
       for (const [id, st] of Object.entries(cardStarts)) {
         const item = state.pinnedCopies.get(id);
@@ -2494,7 +2544,6 @@ function handleBinaryFrame(buf) {
       state.atlasTexture = tex;
       for (const m of Object.values(mats)) {
         m.map = tex;
-        if (m === mats.torchlit) m.emissiveMap = tex;
         m.needsUpdate = true;
       }
       URL.revokeObjectURL(objUrl);

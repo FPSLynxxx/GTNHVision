@@ -77,7 +77,10 @@ struct NearSubchunkPacket {
     let positions: [SIMD3<Float>]
     let normals: [SIMD3<Float>]
     let uvs: [SIMD2<Float>]
-    let colors: [UInt32] // Quantized 0xRRGGBB per vertex (0xFFFFFF = untinted)
+    /// Quantized 0xRRGGBB per vertex (used only by fallback MeshDescriptor path)
+    let colors: [UInt32]
+    /// Full lossless 24-bit per-vertex sRGB (0xRRGGBB) for LowLevelMesh 4-corner smooth Minecraft AO!
+    let rawColors: [UInt32]
     let indices: [UInt32]
 }
 
@@ -216,10 +219,12 @@ enum WireDecoder {
             var normals: [SIMD3<Float>] = []
             var uvs: [SIMD2<Float>] = []
             var colors: [UInt32] = []
+            var rawColors: [UInt32] = []
             positions.reserveCapacity(vCount)
             normals.reserveCapacity(vCount)
             uvs.reserveCapacity(vCount)
             colors.reserveCapacity(vCount)
+            rawColors.reserveCapacity(vCount)
 
             var off = 25
             for _ in 0..<vCount {
@@ -238,17 +243,28 @@ enum WireDecoder {
                     let r = UInt32(raw.load(fromByteOffset: off + 32, as: UInt8.self))
                     let g = UInt32(raw.load(fromByteOffset: off + 33, as: UInt8.self))
                     let b = UInt32(raw.load(fromByteOffset: off + 34, as: UInt8.self))
-                    if r >= 232 && g >= 232 && b >= 232 {
+                    rawColors.append((r << 16) | (g << 8) | b)
+                    if r >= 242 && g >= 242 && b >= 242 {
                         colors.append(0xFFFFFF)
                     } else {
-                        // Quantize to 8 crisp levels per channel (3-bit) so subchunks stay at 1-3 GPU draw calls
-                        // while preserving accurate GregTech pipe/wire/ore & biome grass/foliage tints!
-                        let qr = min(255, (r & 0xE0) | (r >> 3))
-                        let qg = min(255, (g & 0xE0) | (g >> 3))
-                        let qb = min(255, (b & 0xE0) | (b >> 3))
-                        colors.append((qr << 16) | (qg << 8) | qb)
+                        let maxC = max(r, max(g, b))
+                        let minC = min(r, min(g, b))
+                        if maxC - minC <= 12 {
+                            // Strictly neutral grayscale snapping -> mathematically prevents reddish/pinkish color drift!
+                            let avg = (r + g + b) / 3
+                            let step = min(7, (avg + 18) / 36)
+                            let q = min(255, step * 36 + (step == 7 ? 3 : 0))
+                            colors.append((q << 16) | (q << 8) | q)
+                        } else {
+                            // Centered rounding per channel preserves copper, grass, ore & dyed block hues cleanly
+                            let qr = min(255, ((r + 16) / 32) * 32)
+                            let qg = min(255, ((g + 16) / 32) * 32)
+                            let qb = min(255, ((b + 16) / 32) * 32)
+                            colors.append((qr << 16) | (qg << 8) | qb)
+                        }
                     }
                 } else {
+                    rawColors.append(0xFFFFFF)
                     colors.append(0xFFFFFF)
                 }
                 off += stride
@@ -268,6 +284,7 @@ enum WireDecoder {
                 normals: normals,
                 uvs: uvs,
                 colors: colors,
+                rawColors: rawColors,
                 indices: indices
             )
         }

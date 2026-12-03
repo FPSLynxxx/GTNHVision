@@ -18,6 +18,13 @@ final class SpatialWindowRig {
     static let resizeBLPrefix = "SpatialWinResizeBL:"
     static let dockAttachmentId = "SpatialDockPill"
 
+    /// Ergonomic Apple visionOS cockpit orbital radius (~1.48m around the viewer's eyes).
+    static let orbitRadiusMeters: Float = 1.48
+    /// Subtle upward comfort tilt (~9.2°) for the lower-field taskbar so it faces the user's gaze cleanly.
+    private static let dockComfortTilt = simd_quatf(angle: -0.16, axis: SIMD3<Float>(1, 0, 0))
+    /// Subtle downward comfort tilt (~7°) for upper-field `.statusBar` HUD strips.
+    private static let statusBarComfortTilt = simd_quatf(angle: 0.12, axis: SIMD3<Float>(1, 0, 0))
+
     let workspaceRoot = Entity()
     let statusBarRoot = Entity()
 
@@ -147,6 +154,43 @@ final class SpatialWindowRig {
         }
     }
 
+    /// Orbits the entire workspace (taskbar + ALL open windows, docked clusters & locked cards) smoothly
+    /// around the viewer's head in 360° 1:1 Space so dragging the taskbar anywhere keeps everything facing you.
+    func orbitWorkspace(
+        around pivotPos: SIMD3<Float>,
+        to proposedWorldPos: SIMD3<Float>,
+        minRadius: Float = 0.95,
+        maxRadius: Float = 2.55
+    ) {
+        let offset = proposedWorldPos - pivotPos
+        var horiz = SIMD2<Float>(offset.x, offset.z)
+        let horizLen = simd_length(horiz)
+        if horizLen > 0.001 {
+            let clampedR = min(max(horizLen, minRadius), maxRadius)
+            horiz = horiz * (clampedR / horizLen)
+        } else {
+            horiz = SIMD2<Float>(0, -1.42)
+        }
+        let clampedY = min(max(proposedWorldPos.y, pivotPos.y - 0.65), pivotPos.y + 0.65)
+        let finalPos = SIMD3<Float>(pivotPos.x + horiz.x, clampedY, pivotPos.z + horiz.y)
+        let yaw = atan2(-horiz.x, -horiz.y)
+        let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
+    }
+
+    /// Gently orbits the Tabletop workspace around the front viewer position as you drag the taskbar left/right,
+    /// keeping the taskbar and all attached windows pleasantly angled toward your eyes inside the volume.
+    func orbitWorkspaceInTabletop(to proposedPos: SIMD3<Float>) {
+        let clampedX = min(max(proposedPos.x, -0.62), 0.62)
+        let clampedY = min(max(proposedPos.y, -0.38), 0.42)
+        let clampedZ = min(max(proposedPos.z,  0.08), 0.76)
+        let yaw = min(max(-atan2(clampedX, 1.65), -0.36), 0.36)
+        let arcZCurve = 1.65 * (1.0 - cos(yaw)) * 0.45
+        let finalPos = SIMD3<Float>(clampedX, clampedY, min(clampedZ + arcZCurve, 0.80))
+        let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
+    }
+
     /// Room-anchored lazy-follow placement for the compact `.statusBar` HUD in 1:1 Space (Apple HIG comfort:
     /// stays peacefully fixed in space and only glides smoothly into your upper peripheral view when turning >38°).
     func updateLazyFollowStatusBar(headPos: SIMD3<Float>, headForwardXZ: SIMD3<Float>, headYaw: Float, force: Bool = false) {
@@ -186,12 +230,13 @@ final class SpatialWindowRig {
         isImmersive: Bool,
         force: Bool = false
     ) {
-        // 1. Always ensure Dock Pill + its native bottom grab bar are mounted cleanly
+        // 1. Always ensure Dock Pill + its native bottom grab bar are mounted cleanly with orbital comfort tilt
         if let dock = attachments.entity(for: Self.dockAttachmentId) {
             if dock.parent !== workspaceRoot {
                 workspaceRoot.addChild(dock)
             }
             dock.position = dockPosition
+            dock.orientation = Self.dockComfortTilt
             dock.isEnabled = true
         }
         let dockGrab: ModelEntity
@@ -210,7 +255,8 @@ final class SpatialWindowRig {
             workspaceRoot.addChild(dockGrab)
         }
         dockGrab.scale = SIMD3<Float>(0.28, 0.015, 0.015)
-        dockGrab.position = SIMD3<Float>(dockPosition.x, dockPosition.y - 0.044, dockPosition.z + 0.006)
+        dockGrab.orientation = Self.dockComfortTilt
+        dockGrab.position = dockPosition + Self.dockComfortTilt.act(SIMD3<Float>(0, -0.044, 0.006))
         dockGrab.isEnabled = true
 
         // Skip full window sync if nothing changed in SpatialWindowManager AND no tabletop world-pinned cards exist
@@ -237,19 +283,24 @@ final class SpatialWindowRig {
             removeWindowEntities(id: staleId)
         }
 
-        // Precompute horizontal side-by-side offsets for compact Status Bar HUD strips (honoring globalUIScale & Hide All)
+        // Precompute orbital-curved horizontal offsets for compact Status Bar HUD strips
         let statusWindows = manager.areAllElementsHidden
             ? []
             : manager.windows.filter { $0.isVisibleInSpace && $0.pinMode == .statusBar }
         let hudScale: Float = (isImmersive ? 0.90 : 0.76) * Float(manager.globalUIScale)
-        let hudGap: Float = 0.020
+        let hudGap: Float = 0.022
         let totalHudWidth = statusWindows.reduce(Float(0)) { $0 + $1.widthMeters * hudScale }
             + Float(max(0, statusWindows.count - 1)) * hudGap
         var hudCursorX = -totalHudWidth * 0.5
         var hudPositions: [String: SIMD3<Float>] = [:]
+        var hudOrientations: [String: simd_quatf] = [:]
         for sw in statusWindows {
             let w = sw.widthMeters * hudScale
-            hudPositions[sw.id] = SIMD3<Float>(hudCursorX + w * 0.5, 0, 0)
+            let cx = hudCursorX + w * 0.5
+            let yaw = min(max(-atan2(cx, Self.orbitRadiusMeters), -0.32), 0.32)
+            let arcZ = Self.orbitRadiusMeters * (1.0 - cos(yaw))
+            hudPositions[sw.id] = SIMD3<Float>(cx, 0, arcZ)
+            hudOrientations[sw.id] = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)) * Self.statusBarComfortTilt
             hudCursorX += w + hudGap
         }
 
@@ -325,6 +376,7 @@ final class SpatialWindowRig {
                 node.components.remove(BillboardComponent.self)
                 setTetherEnabled(id: win.id, enabled: false)
                 desiredPos = hudPositions[win.id] ?? .zero
+                desiredRot = hudOrientations[win.id] ?? Self.statusBarComfortTilt
                 desiredScale = SIMD3<Float>(repeating: hudScale)
 
             case .worldObject(let bx, let by, let bz):
@@ -397,7 +449,7 @@ final class SpatialWindowRig {
         lastDraggingId = manager.draggingWindowId
         lastResizingId = manager.resizingWindowId
 
-        updateSnapPreview(manager.liveSnapPreview ?? manager.activeSnapPreview)
+        updateSnapPreview(manager.liveSnapPreview ?? manager.activeSnapPreview, manager: manager)
     }
 
     /// Ultra-fast 90 Hz direct RealityKit transform update during Drag/Resize gestures (0.01 ms, ZERO SwiftUI re-renders!).
@@ -423,7 +475,7 @@ final class SpatialWindowRig {
                 positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, isCompactHud: false)
             }
         }
-        updateSnapPreview(manager.liveSnapPreview)
+        updateSnapPreview(manager.liveSnapPreview, manager: manager)
     }
 
     /// Auto-sleeping 90 fps spring animator + 1:1 distance-adaptive scaling for 3D world-pinned cards.
@@ -540,19 +592,24 @@ final class SpatialWindowRig {
         statusBarRoot.removeFromParent()
     }
 
-    // MARK: - Cockpit Arc Auto-Facing & Docked Hinges
+    // MARK: - Ergonomic Orbital Cockpit Arc & Tangent Docked Hinges
 
     private func cockpitTransform(for win: SpatialWindow, manager: SpatialWindowManager, depth: Int = 0) -> (SIMD3<Float>, simd_quatf) {
         let curPos = manager.currentPosition(for: win)
-        func baseArcYaw(x: Float) -> Float {
-            min(max(-atan2(x, 1.55), -0.34), 0.34)
-        }
+        let orbitR = Self.orbitRadiusMeters
 
+        // Root (un-docked) floating window: wraps cleanly on the cylindrical/spherical ergonomic orbit around the user
         guard depth < 6, let link = win.dockedTo, let parent = manager.window(id: link.targetId), parent.isVisibleInSpace else {
-            let yaw = baseArcYaw(x: curPos.x)
-            return (curPos, simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)))
+            let yaw = min(max(-atan2(curPos.x, orbitR), -0.52), 0.52)
+            let pitch = min(max(atan2(curPos.y, orbitR) * 0.42, -0.17), 0.17)
+            let arcZ = orbitR * (1.0 - cos(yaw)) + orbitR * (1.0 - cos(pitch)) * 0.40
+            let orbitalPos = SIMD3<Float>(curPos.x, curPos.y, curPos.z + arcZ)
+            let orbitalRot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+                * simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
+            return (orbitalPos, orbitalRot)
         }
 
+        // Docked child window: mathematically tangent orbital hinge so snapped panels form a seamless curved cockpit!
         let (parentPos, parentRot) = cockpitTransform(for: parent, manager: manager, depth: depth + 1)
         let pScale = manager.currentScale(for: parent)
         let sScale = manager.currentScale(for: win)
@@ -564,24 +621,32 @@ final class SpatialWindowRig {
 
         switch link.edge {
         case .right:
-            let hingeRot = parentRot * simd_quatf(angle: -0.12, axis: SIMD3<Float>(0, 1, 0))
+            let seamAngle = min(max((pHalfW + sHalfW + gap) / orbitR, 0.08), 0.28)
+            let hingeRot = parentRot * simd_quatf(angle: -seamAngle, axis: SIMD3<Float>(0, 1, 0))
             let parentSeam = parentPos + parentRot.act(SIMD3<Float>(pHalfW + gap * 0.5, link.alignOffset, 0))
             let childPos = parentSeam + hingeRot.act(SIMD3<Float>(sHalfW + gap * 0.5, 0, 0))
             return (childPos, hingeRot)
 
         case .left:
-            let hingeRot = parentRot * simd_quatf(angle: 0.12, axis: SIMD3<Float>(0, 1, 0))
+            let seamAngle = min(max((pHalfW + sHalfW + gap) / orbitR, 0.08), 0.28)
+            let hingeRot = parentRot * simd_quatf(angle: seamAngle, axis: SIMD3<Float>(0, 1, 0))
             let parentSeam = parentPos + parentRot.act(SIMD3<Float>(-(pHalfW + gap * 0.5), link.alignOffset, 0))
             let childPos = parentSeam + hingeRot.act(SIMD3<Float>(-(sHalfW + gap * 0.5), 0, 0))
             return (childPos, hingeRot)
 
         case .top:
-            let childPos = parentPos + parentRot.act(SIMD3<Float>(link.alignOffset, pHalfH + sHalfH + gap, 0))
-            return (childPos, parentRot)
+            let vAngle = min((pHalfH + sHalfH + gap) / (orbitR * 2.2), 0.11)
+            let hingeRot = parentRot * simd_quatf(angle: vAngle, axis: SIMD3<Float>(1, 0, 0))
+            let parentSeam = parentPos + parentRot.act(SIMD3<Float>(link.alignOffset, pHalfH + gap * 0.5, 0))
+            let childPos = parentSeam + hingeRot.act(SIMD3<Float>(0, sHalfH + gap * 0.5, 0))
+            return (childPos, hingeRot)
 
         case .bottom:
-            let childPos = parentPos + parentRot.act(SIMD3<Float>(link.alignOffset, -(pHalfH + sHalfH + gap), 0))
-            return (childPos, parentRot)
+            let vAngle = min((pHalfH + sHalfH + gap) / (orbitR * 2.2), 0.11)
+            let hingeRot = parentRot * simd_quatf(angle: -vAngle, axis: SIMD3<Float>(1, 0, 0))
+            let parentSeam = parentPos + parentRot.act(SIMD3<Float>(link.alignOffset, -(pHalfH + gap * 0.5), 0))
+            let childPos = parentSeam + hingeRot.act(SIMD3<Float>(0, -(sHalfH + gap * 0.5), 0))
+            return (childPos, hingeRot)
         }
     }
 
@@ -729,13 +794,39 @@ final class SpatialWindowRig {
         }
     }
 
-    private func updateSnapPreview(_ snap: SnapCandidate?) {
-        if let snap {
-            snapPreviewEntity.position = SIMD3<Float>(snap.highlightCenter.x, snap.highlightCenter.y, snap.highlightCenter.z + 0.008)
+    /// Places and orients the glowing cyan magnetic snap preview bar flush on the target window's orbital plane!
+    private func updateSnapPreview(_ snap: SnapCandidate?, manager: SpatialWindowManager) {
+        guard let snap else {
+            snapPreviewEntity.isEnabled = false
+            return
+        }
+        if let target = manager.window(id: snap.targetId) {
+            let (tPos, tRot) = cockpitTransform(for: target, manager: manager)
+            let tHalfW = manager.effectiveHalfWidthMeters(for: target)
+            let tHalfH = manager.effectiveHalfHeightMeters(for: target)
+            let gap: Float = 0.016
+            let localOffset: SIMD3<Float>
+            switch snap.kind {
+            case .tabMerge:
+                localOffset = SIMD3<Float>(0, tHalfH - 0.025, 0.012)
+            case .edge(.right):
+                localOffset = SIMD3<Float>(tHalfW + gap * 0.5, snap.alignOffset * 0.5, 0.008)
+            case .edge(.left):
+                localOffset = SIMD3<Float>(-(tHalfW + gap * 0.5), snap.alignOffset * 0.5, 0.008)
+            case .edge(.top):
+                localOffset = SIMD3<Float>(snap.alignOffset * 0.5, tHalfH + gap * 0.5, 0.008)
+            case .edge(.bottom):
+                localOffset = SIMD3<Float>(snap.alignOffset * 0.5, -(tHalfH + gap * 0.5), 0.008)
+            }
+            snapPreviewEntity.position = tPos + tRot.act(localOffset)
+            snapPreviewEntity.orientation = tRot
             snapPreviewEntity.scale = snap.highlightSize
             snapPreviewEntity.isEnabled = true
         } else {
-            snapPreviewEntity.isEnabled = false
+            snapPreviewEntity.position = SIMD3<Float>(snap.highlightCenter.x, snap.highlightCenter.y, snap.highlightCenter.z + 0.008)
+            snapPreviewEntity.orientation = simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
+            snapPreviewEntity.scale = snap.highlightSize
+            snapPreviewEntity.isEnabled = true
         }
     }
 

@@ -1004,7 +1004,8 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     private func alignCrossAxis(srcPos: Float, srcHalf: Float, dstPos: Float, dstHalf: Float) -> Float {
-        let alignTol: Float = 0.048
+        // Generous flush-edge & center alignment tolerance (~5.8 cm) so snapped panels line up cleanly
+        let alignTol: Float = 0.058
         if abs(srcPos - dstPos) < alignTol { return dstPos }
         let highAligned = (dstPos + dstHalf) - srcHalf
         if abs(srcPos - highAligned) < alignTol { return highAligned }

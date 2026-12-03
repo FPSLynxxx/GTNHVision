@@ -92,7 +92,7 @@ struct DioramaView: View {
                         activeTriangles: sceneManager.activeTriangles,
                         pendingMeshes: sceneManager.pendingMeshCount,
                         isImmersive: false,
-                        xrayFilter: sceneManager.xrayFilter.rawValue,
+                        xrayFilter: "\(sceneManager.xrayFilter.rawValue)|\(sceneManager.renderPipelineTag)",
                         maxY: (sceneManager.maxSubchunkY + 1) * 16
                     )
                 }
@@ -203,12 +203,8 @@ struct DioramaView: View {
 
                     if isDraggingDockWorkspace, let startWs = dockDragStartWorkspacePos {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        let next = SIMD3<Float>(
-                            min(max(startWs.x + Float(d.x), -0.65), 0.65),
-                            min(max(startWs.y + Float(d.y), -0.40), 0.45),
-                            min(max(startWs.z + Float(d.z),  0.05), 0.78)
-                        )
-                        windowRig.animateWorkspace(toPosition: next, orientation: windowRig.workspaceRoot.orientation, immediate: true)
+                        let proposed = startWs + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        windowRig.orbitWorkspaceInTabletop(to: proposed)
                     } else if let winId = activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
