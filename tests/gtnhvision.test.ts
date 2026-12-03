@@ -685,6 +685,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(smSwift).not.toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind");
     expect(immSwift).not.toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind");
     expect(smSwift).toContain("commitMirroredAtlasBlit");
+    expect(smSwift).toContain("guard hasFinishedShaderLoad, !isDrainingMeshes");
+    expect(dhJava).toContain("boolean roundOuterCorners");
 
     // 2. Phase 3 DH shader, 0x03 wire decoder, LRU renderer & Java multi-ring engine
     expect(usda).toContain('def Material "StockDhLod"');

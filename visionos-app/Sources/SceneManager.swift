@@ -408,6 +408,7 @@ final class SceneManager: ObservableObject {
     private let maxActiveDhTiles: Int = 80
     private var stockDhLodShader: ShaderGraphMaterial?
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
+    private var hasFinishedShaderLoad: Bool = false
     private var lastDhFogCenter: SIMD3<Float> = .zero
     private var lastAtlasBlitSubmitTime: CFTimeInterval = 0
     private var pendingAtlasBlitWorkItem: DispatchWorkItem? = nil
@@ -500,10 +501,10 @@ final class SceneManager: ObservableObject {
         )
     }
 
-    /// Precomputed 256-entry sRGB -> linear LUT so per-vertex Minecraft AO/tints display at 1:1 stock brightness.
+    /// Precomputed 256-entry sRGB -> display-balanced linear LUT (gamma 1.45 keeps 4-corner AO crisp without crushing GT machines/walls).
     private static let srgbToLinearByte: [UInt8] = (0..<256).map { i in
         let s = Double(i) / 255.0
-        return UInt8(min(255, max(0, Int((pow(s, 2.0) * 255.0).rounded()))))
+        return UInt8(min(255, max(0, Int((pow(s, 1.45) * 255.0).rounded()))))
     }
 
     private var worldOrigin: SIMD3<Float> = .zero
@@ -607,6 +608,10 @@ final class SceneManager: ObservableObject {
     /// per-vertex 4-corner smooth Minecraft AO + pure unlit zero-specular stock rendering). Falls back cleanly
     /// to matte `PhysicallyBasedMaterial(roughness: 1.0, specular: 0.0)` if unavailable.
     private func loadStockMinecraftShaders() async {
+        defer {
+            hasFinishedShaderLoad = true
+            triggerFlushPendingMeshes(limit: 4)
+        }
         do {
             var opq = try await ShaderGraphMaterial(named: "/Root/StockOpaque", from: "StockMinecraftMaterials.usda", in: .main)
             var cut = try await ShaderGraphMaterial(named: "/Root/StockCutout", from: "StockMinecraftMaterials.usda", in: .main)
@@ -1660,7 +1665,9 @@ final class SceneManager: ObservableObject {
             lastAtlasFlushTime = CACurrentMediaTime()
             hasPendingNewTileFlush = false
         }
-        guard !isDrainingMeshes, (!pendingOrder.isEmpty || !pendingDhOrder.isEmpty) else { return }
+        // Wait ~150 ms for async StockMinecraftMaterials load before draining queued chunks so NO near-field
+        // chunks ever get stranded on the PBR fallback (which renders pitch black when directional sun is down at night!).
+        guard hasFinishedShaderLoad, !isDrainingMeshes, (!pendingOrder.isEmpty || !pendingDhOrder.isEmpty) else { return }
         isDrainingMeshes = true
         Task { @MainActor [weak self] in
             guard let self else { return }

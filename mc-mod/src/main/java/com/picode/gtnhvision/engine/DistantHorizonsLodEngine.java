@@ -318,9 +318,9 @@ public final class DistantHorizonsLodEngine {
         Set<Long> desiredKeys = new HashSet<>(192);
         List<int[]> pendingWork = new ArrayList<>(192);
 
-        collectRingTiles(dim, 1, t1Cx, t1Cz, TIER1_RADIUS, desiredKeys, pendingWork, occVer);
-        collectRingTiles(dim, 2, t2Cx, t2Cz, TIER2_RADIUS, desiredKeys, pendingWork, occVer);
-        collectRingTiles(dim, 3, t3Cx, t3Cz, TIER3_RADIUS, desiredKeys, pendingWork, occVer);
+        collectRingTiles(dim, 1, t1Cx, t1Cz, TIER1_RADIUS, false, desiredKeys, pendingWork, occVer);
+        collectRingTiles(dim, 2, t2Cx, t2Cz, TIER2_RADIUS, false, desiredKeys, pendingWork, occVer);
+        collectRingTiles(dim, 3, t3Cx, t3Cz, TIER3_RADIUS, true, desiredKeys, pendingWork, occVer);
 
         // Evict out-of-range or old-dimension tiles immediately (`0x04` kind=1)
         Iterator<Map.Entry<Long, int[]>> it = emittedTileCoords.entrySet().iterator();
@@ -387,6 +387,7 @@ public final class DistantHorizonsLodEngine {
             int centerRx,
             int centerRz,
             int radius,
+            boolean roundOuterCorners,
             Set<Long> desiredKeys,
             List<int[]> pendingWork,
             int occVer) {
@@ -394,7 +395,8 @@ public final class DistantHorizonsLodEngine {
         for (int drx = -radius; drx <= radius; drx++) {
             for (int drz = -radius; drz <= radius; drz++) {
                 int d2 = drx * drx + drz * drz;
-                if (d2 > maxDistSq) continue;
+                // Keep inner rings (Tier 1 & Tier 2) strictly rectangular so they tile 100% flush with Tier 2 & 3 inner boxes (ZERO corner holes!)
+                if (roundOuterCorners && d2 > maxDistSq) continue;
                 int rx = centerRx + drx;
                 int rz = centerRz + drz;
                 long key = packTileKey(dim, tier, rx, rz);
@@ -450,29 +452,18 @@ public final class DistantHorizonsLodEngine {
         int validCount = 0;
 
         for (int gz = 0; gz < GRID_RES; gz++) {
-            int wz0 = baseZ + gz * cell;
-            int wz1 = wz0 + cell - 1;
-            int wz = wz0 + (cell >> 1);
-            int cz0 = wz0 >> 4;
-            int cz1 = wz1 >> 4;
+            int wz = baseZ + gz * cell + (cell >> 1);
+            int cz = wz >> 4;
             for (int gx = 0; gx < GRID_RES; gx++) {
-                int wx0 = baseX + gx * cell;
-                int wx1 = wx0 + cell - 1;
-                int wx = wx0 + (cell >> 1);
-                // 1. Inner-ring seam cull (Tier 2 culls Tier 1 interior; Tier 3 culls Tier 2 interior)
+                int wx = baseX + gx * cell + (cell >> 1);
+                // 1. Inner-ring seam cull (Tier 2 culls exact rectangular Tier 1 interior; Tier 3 culls exact Tier 2 interior)
                 if (wx >= innerMinX && wx < innerMaxX && wz >= innerMinZ && wz < innerMaxZ) {
                     continue;
                 }
-                // 2. Strict 4-corner Tier-0 Near-Chunk Occupancy Bitmask + safety margin cull (ZERO stereo Z-fighting!)
-                int cx0 = wx0 >> 4;
-                int cx1 = wx1 >> 4;
-                if (tier == 1) {
-                    if (nearOcc.contains(packChunkCol(cx0, cz0)) || nearOcc.contains(packChunkCol(cx1, cz0))
-                            || nearOcc.contains(packChunkCol(cx0, cz1)) || nearOcc.contains(packChunkCol(cx1, cz1))
-                            || isChunkInsideNearRadius(cx0, cz0) || isChunkInsideNearRadius(cx1, cz0)
-                            || isChunkInsideNearRadius(cx0, cz1) || isChunkInsideNearRadius(cx1, cz1)) {
-                        continue;
-                    }
+                // 2. Exact Tier-0 Near-Chunk Occupancy Bitmask cull (flush seam, zero black moat around base!)
+                int cx = wx >> 4;
+                if (tier == 1 && (nearOcc.contains(packChunkCol(cx, cz)) || isChunkInsideNearRadius(cx, cz))) {
+                    continue;
                 }
 
                 Object res = mGetColumnDataAtBlockPos.invoke(terrainRepo, level, wx, wz, softCache);
@@ -618,8 +609,8 @@ public final class DistantHorizonsLodEngine {
         int pcz = centerBlockZ >> 4;
         int dx = cx - pcx;
         int dz = cz - pcz;
-        // +1 chunk radial margin guarantees DH Tier 1 never overlaps or Z-clips outer Tier 0 base walls!
-        int r = Math.max(1, nearChunkRadius) + 1;
+        // Exact match to ClientCaptureEngine's circular near-chunk mask (no +1 chunk black moat!)
+        int r = Math.max(1, nearChunkRadius);
         return (dx * dx + dz * dz) <= (r * r + 1);
     }
 
