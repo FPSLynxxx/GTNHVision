@@ -23,6 +23,8 @@ final class BridgeClient: ObservableObject {
     var onInspectResult: ((InspectResult) -> Void)?
     var onValidateResult: ((InspectResult) -> Void)?
     var onConnected: (() -> Void)?
+    /// Tier C: Triggered when a test/soak bridge sends `0x09 {"runSelfTest":true}`.
+    var onSelfTestRequested: (() -> Void)?
 
     init() {
         profiler.configure { [weak self] snap in
@@ -112,6 +114,18 @@ final class BridgeClient: ObservableObject {
         guard let json = try? JSONSerialization.data(withJSONObject: ["pollBlocks": arrays]) else { return }
         var frame = Data(capacity: 5 + json.count)
         frame.append(WireMsgType.inspectRequest.rawValue)
+        var len = UInt32(json.count).littleEndian
+        withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
+        frame.append(json)
+        wsTask.send(.data(frame)) { _ in }
+    }
+
+    /// Tier C: Sends structured on-device M2 self-test pass/fail report back over `0x0A`.
+    func sendSelfTestReport(_ report: SelfTestReport) {
+        guard let wsTask, isConnected,
+              let json = try? JSONEncoder().encode(report) else { return }
+        var frame = Data(capacity: 5 + json.count)
+        frame.append(WireMsgType.clientPerf.rawValue)
         var len = UInt32(json.count).littleEndian
         withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
         frame.append(json)
@@ -222,6 +236,11 @@ final class BridgeClient: ObservableObject {
                 sceneManager.updateAlertBeacons(batch.alerts)
             }
         case .inspectResponse:
+            if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+               (obj["runSelfTest"] as? Bool) == true {
+                onSelfTestRequested?()
+                break
+            }
             if let pollBatch = try? JSONDecoder().decode(WidgetPollBatch.self, from: payload),
                pollBatch.widgetPoll == true {
                 onWidgetPollResult?(pollBatch.blocks)

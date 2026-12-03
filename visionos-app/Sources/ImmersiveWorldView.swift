@@ -282,6 +282,14 @@ struct ImmersiveWorldView: View {
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
             }
+            bridge.onSelfTestRequested = {
+                OnDeviceSelfTest.run(
+                    bridge: bridge,
+                    sceneManager: sceneManager,
+                    windowManager: windowManager,
+                    dashboardStore: dashboardStore
+                )
+            }
             bridge.onValidateResult = { result in
                 windowManager.applyValidationResult(result)
             }

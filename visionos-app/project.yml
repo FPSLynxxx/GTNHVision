@@ -41,3 +41,27 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.picode.avp.GTNHVision
         PRODUCT_NAME: GTNHVision
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+
+  GTNHVisionTests:
+    type: bundle.unit-test
+    platform: visionOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: GTNHVision
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.picode.avp.GTNHVisionTests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/GTNHVision.app/GTNHVision"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  GTNHVision:
+    build:
+      targets:
+        GTNHVision: all
+        GTNHVisionTests: [test]
+    test:
+      targets:
+        - GTNHVisionTests

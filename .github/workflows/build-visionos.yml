@@ -1,8 +1,11 @@
-name: Build Unsigned visionOS IPA
+name: Build & Test visionOS App
 
 on:
   push:
     branches: [main, master]
+    paths:
+      - "visionos-app/**"
+      - ".github/workflows/build-visionos.yml"
   workflow_dispatch:
     inputs:
       runner:
@@ -14,8 +17,13 @@ on:
           - macos-15
           - macos-26
 
+concurrency:
+  group: visionos-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build Unsigned IPA (xros)
     runs-on: ${{ inputs.runner || 'macos-15' }}
 
     steps:
@@ -66,4 +74,61 @@ jobs:
         with:
           name: GTNHVision-unsigned-ipa
           path: visionos-app/GTNHVision-unsigned.ipa
-          retention-days: 14
+          retention-days: 5
+
+  test-simulator:
+    name: Unit & Launch Tests (xrsimulator)
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: visionos-app
+        run: xcodegen generate
+
+      - name: Run visionOS Simulator XCTest Suite (Tier A)
+        working-directory: visionos-app
+        run: |
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          for rt, devs in data.get('devices', {}).items():
+              if 'xrOS' in rt or 'visionOS' in rt:
+                  for d in devs:
+                      if d.get('isAvailable'):
+                          print(d['udid'])
+                          sys.exit(0)
+          " || true)
+
+          if [ -n "$SIM_ID" ]; then
+            echo "Found visionOS Simulator device: $SIM_ID — running full XCTest + host launch suite!"
+            xcodebuild test \
+              -project GTNHVision.xcodeproj \
+              -scheme GTNHVision \
+              -sdk xrsimulator \
+              -destination "platform=visionOS Simulator,id=$SIM_ID" \
+              -derivedDataPath build-sim \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+          else
+            echo "No visionOS Simulator runtime mounted on runner — compiling GTNHVisionTests for xrsimulator instead."
+            xcodebuild build-for-testing \
+              -project GTNHVision.xcodeproj \
+              -scheme GTNHVision \
+              -sdk xrsimulator \
+              -destination 'generic/platform=visionOS Simulator' \
+              -derivedDataPath build-sim \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+          fi
