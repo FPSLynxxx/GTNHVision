@@ -11,6 +11,7 @@ struct ControlPanelView: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+    @State private var newLayoutName: String = ""
 
     var body: some View {
         ScrollView {
@@ -26,6 +27,8 @@ struct ControlPanelView: View {
                 lightingSection
                 Divider().overlay(Color.white.opacity(0.14))
                 xraySection
+                Divider().overlay(Color.white.opacity(0.14))
+                savedLayoutsSection
                 Divider().overlay(Color.white.opacity(0.14))
                 ySliceSection
                 footerRow
@@ -89,15 +92,11 @@ struct ControlPanelView: View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
-                    if let toggle = sceneManager.onToggleTabletopFullScale {
-                        toggle()
-                    } else {
-                        toggleSpace()
-                    }
+                    toggleSpace()
                 } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: sceneManager.isMixedTabletopMode ? "visionpro" : "arrow.down.right.and.arrow.up.left")
-                        Text(sceneManager.isMixedTabletopMode ? "1:1 Inside" : "Tabletop")
+                        Image(systemName: sceneManager.isImmersiveOpen ? "arrow.down.right.and.arrow.up.left" : "visionpro")
+                        Text(sceneManager.isImmersiveOpen ? "Exit to Tabletop" : "1:1 Immersive")
                             .font(.subheadline.bold())
                             .lineLimit(1)
                             .fixedSize()
@@ -107,28 +106,30 @@ struct ControlPanelView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .tint(sceneManager.isMixedTabletopMode ? Color.indigo : Color.orange)
+                .tint(sceneManager.isImmersiveOpen ? Color.orange : Color.indigo)
                 .hoverEffect(.highlight)
 
-                Button {
-                    sceneManager.usePassthrough.toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: sceneManager.usePassthrough ? "camera.viewfinder" : "sun.horizon.fill")
-                        Text(sceneManager.usePassthrough ? "Passthrough" : "Sky Dome")
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                            .fixedSize()
+                if sceneManager.isImmersiveOpen {
+                    Button {
+                        sceneManager.usePassthrough.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: sceneManager.usePassthrough ? "camera.viewfinder" : "sun.horizon.fill")
+                            Text(sceneManager.usePassthrough ? "Passthrough" : "Sky Dome")
+                                .font(.caption.bold())
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 46)
                     }
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 46)
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.usePassthrough ? Color.teal : Color.blue)
+                    .hoverEffect(.highlight)
+                    .help("Toggle real-world Mixed Reality Passthrough vs. Minecraft Sky Dome")
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .tint(sceneManager.usePassthrough ? Color.teal : Color.blue)
-                .hoverEffect(.highlight)
-                .help("Toggle real-world Mixed Reality Passthrough vs. Minecraft Sky Dome")
 
                 Button {
                     windowManager.toggle(.alerts)
@@ -252,9 +253,27 @@ struct ControlPanelView: View {
 
     private var xraySection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("X-Ray Filter")
-                .font(.caption.bold())
-                .foregroundStyle(Color.secondary)
+            HStack {
+                Text("X-Ray Filter")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                if sceneManager.xrayFilter != .off {
+                    Button {
+                        sceneManager.xrayGhostShell.toggle()
+                    } label: {
+                        Text(sceneManager.xrayGhostShell ? "Ghost Walls: On" : "Ghost Walls: Off")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.xrayGhostShell ? Color.cyan : Color.gray.opacity(0.35))
+                    .hoverEffect(.highlight)
+                }
+            }
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 ForEach(XRayFilter.allCases) { filter in
@@ -273,6 +292,89 @@ struct ControlPanelView: View {
                     .buttonBorderShape(.capsule)
                     .tint(isSelected ? Color.blue : Color.gray.opacity(0.35))
                     .hoverEffect(.highlight)
+                }
+            }
+        }
+    }
+
+    private var savedLayoutsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Custom HUD Layouts")
+                .font(.caption.bold())
+                .foregroundStyle(Color.secondary)
+
+            HStack(spacing: 8) {
+                TextField("Layout name…", text: $newLayoutName)
+                    .textFieldStyle(.roundedBorder)
+                Button {
+                    _ = windowManager.saveCurrentLayout(named: newLayoutName)
+                    newLayoutName = ""
+                } label: {
+                    Text("Save")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.black)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.cyan)
+                .hoverEffect(.highlight)
+            }
+
+            if !windowManager.savedLayouts.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(windowManager.savedLayouts) { layout in
+                        HStack(spacing: 8) {
+                            Button {
+                                windowManager.loadSavedLayout(id: layout.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "rectangle.3.group")
+                                        .font(.caption)
+                                    Text(layout.name)
+                                        .font(.caption.bold())
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text("\(Int(round(layout.globalUIScale * 100)))%")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(Color.secondary)
+                                }
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .hoverEffect(.highlight)
+
+                            Button {
+                                _ = windowManager.saveCurrentLayout(named: layout.name)
+                            } label: {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(Color.cyan)
+                                    .frame(width: 38, height: 38)
+                                    .background(Color.cyan.opacity(0.16), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .help("Overwrite saved layout with current workspace")
+
+                            Button {
+                                windowManager.deleteSavedLayout(id: layout.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(Color.red)
+                                    .frame(width: 38, height: 38)
+                                    .background(Color.red.opacity(0.16), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .help("Delete saved layout")
+                        }
+                    }
                 }
             }
         }
@@ -372,7 +474,7 @@ struct ControlPanelView: View {
             if sceneManager.isImmersiveOpen {
                 if !sceneManager.isTabletopOpen {
                     sceneManager.isTabletopOpen = true
-                    openWindow(id: "LauncherWindow")
+                    openWindow(id: "TabletopVolume")
                 }
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
@@ -382,10 +484,10 @@ struct ControlPanelView: View {
                 if case .opened = res {
                     sceneManager.isImmersiveOpen = true
                     bridge.sendCameraFocus(
-                        dim: 0, x: 0, y: 8, z: 0,
+                        dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
                         immersive: true, nearRadius: 8, dhEnabled: true
                     )
-                    dismissWindow(id: "LauncherWindow")
+                    dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false
                 }
             }

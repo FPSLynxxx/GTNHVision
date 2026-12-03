@@ -532,23 +532,34 @@ struct ImmersiveWorldView: View {
         let baseCenter = sceneManager.immersiveFlyOffset
         let toHeadXZ = SIMD2<Float>(headPos.x - baseCenter.x, headPos.z - baseCenter.z)
         let horizDist = simd_length(toHeadXZ)
-        let footprintRadius = min(max(scale * 22.0, 0.34), 0.72)
+
+        // Compute the ACTUAL rendered world bounding box so the pill NEVER gets buried inside tall/wide bases!
+        let bounds = sceneManager.worldRoot.visualBounds(relativeTo: nil)
+        let ext = bounds.extents
+        let realHalfX = max(ext.x * 0.5, 0.25)
+        let realHalfZ = max(ext.z * 0.5, 0.25)
+        let dirXZ = horizDist > 0.05 ? (toHeadXZ / horizDist) : SIMD2<Float>(0, 1)
+        // Exact ray-projected extent of the bounding box toward the user's head + generous 16cm exterior clearance!
+        let projectedBoxExtent = abs(dirXZ.x) * realHalfX + abs(dirXZ.y) * realHalfZ
+        let boundsCenterXZ = SIMD2<Float>(bounds.center.x, bounds.center.z)
+        let distFromBoundsCenter = simd_length(SIMD2<Float>(headPos.x - boundsCenterXZ.x, headPos.z - boundsCenterXZ.y))
 
         // Auto-hide cleanly whenever zoomed in past tabletop (>0.32x) OR head enters/leans into the base!
-        let shouldShow = (scale <= 0.32) && (horizDist > footprintRadius + 0.24)
+        let shouldShow = (scale <= 0.32) && (distFromBoundsCenter > projectedBoxExtent + 0.22)
         frontPillRoot.isEnabled = shouldShow
         guard shouldShow, horizDist > 0.05 else { return }
 
-        let dirXZ = toHeadXZ / horizDist
-        let rimDist = min(footprintRadius + 0.10, max(0.28, horizDist - 0.52))
-        let pillX = baseCenter.x + dirXZ.x * rimDist
-        let pillZ = baseCenter.z + dirXZ.y * rimDist
-        // Always stay comfortably at waist/chest height in front of the user — NEVER underneath feet!
-        let pillY = min(max(baseCenter.y - 0.03, headPos.y - 0.48), headPos.y - 0.14)
+        // Always place strictly OUTSIDE the outermost block facing the user, never clamped inside the model!
+        let rimDist = min(projectedBoxExtent + 0.16, max(projectedBoxExtent + 0.08, distFromBoundsCenter - 0.42))
+        let pillX = boundsCenterXZ.x + dirXZ.x * rimDist
+        let pillZ = boundsCenterXZ.y + dirXZ.y * rimDist
+        // Position cleanly just below the tabletop front rim (clamped to comfortable chest/waist reach)
+        let preferredY = bounds.min.y - 0.05
+        let pillY = min(max(preferredY, headPos.y - 0.52), headPos.y - 0.14)
 
         frontPillRoot.position = SIMD3<Float>(pillX, pillY, pillZ)
         let yaw = atan2(dirXZ.x, dirXZ.y)
-        let tiltUp = simd_quatf(angle: -0.18, axis: SIMD3<Float>(1, 0, 0))
+        let tiltUp = simd_quatf(angle: -0.22, axis: SIMD3<Float>(1, 0, 0))
         frontPillRoot.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)) * tiltUp
     }
 
@@ -599,7 +610,11 @@ struct ImmersiveWorldView: View {
                 if worldTracking.state == .running, recenterWorkspaceToHead(immediate: true) {
                     if !hasInitializedTablePose {
                         hasInitializedTablePose = true
-                        resetTabletopInFrontOfUser(immediate: true)
+                        // Enter 1:1 Walk-Inside right away when FullScaleSpace opens (Shared-Space Tabletop is TabletopVolume!)
+                        sceneManager.mixedSpaceScale = 1.0
+                        sceneManager.mixedSpaceTargetScale = 1.0
+                        sceneManager.isMixedTabletopMode = false
+                        sceneManager.snapImmersiveToPlayer()
                     }
                     return
                 }

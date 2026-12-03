@@ -1156,13 +1156,32 @@
         if (w) { w.isMinimized = false; w.z = ++state.nextZ; renderAll(); }
       };
     });
-    document.getElementById('dock-scale-dn').onclick = () => { state.globalUIScale = Math.max(0.75, +(state.globalUIScale - 0.05).toFixed(2)); renderAll(); };
-    document.getElementById('dock-scale-up').onclick = () => { state.globalUIScale = Math.min(1.40, +(state.globalUIScale + 0.05).toFixed(2)); renderAll(); };
-    document.getElementById('dock-scale-rst').onclick = () => { state.globalUIScale = 1.0; renderAll(); };
+    document.getElementById('dock-scale-dn').onclick = () => { applyGlobalZoom(Math.max(0.75, +(state.globalUIScale - 0.05).toFixed(2))); };
+    document.getElementById('dock-scale-up').onclick = () => { applyGlobalZoom(Math.min(1.40, +(state.globalUIScale + 0.05).toFixed(2))); };
+    document.getElementById('dock-scale-rst').onclick = () => { applyGlobalZoom(1.0); };
     document.getElementById('dock-hide-all').onclick = () => { state.hideAll = !state.hideAll; renderAll(); };
     document.getElementById('dock-recenter').onclick = () => {
       state.workspaceOffsetX = 0; state.workspaceOffsetY = 0; renderAll(); toast('Workspace recentered to view');
     };
+  }
+
+  function applyGlobalZoom(nextScale) {
+    const oldScale = state.globalUIScale || 1.0;
+    const ratio = nextScale / oldScale;
+    state.globalUIScale = nextScale;
+    for (const w of state.windows) {
+      if (w.dockedTo) {
+        w.dockedTo.alignOffset *= ratio;
+      } else if (w.pinMode === 'floating' && !w.tabParentId) {
+        w.x *= ratio;
+        w.y *= ratio;
+      }
+    }
+    recomputeDocked();
+    for (const w of state.windows) {
+      if (isVisibleFloat(w) && !w.dockedTo) resolveOverlaps(w.id);
+    }
+    renderAll();
   }
 
   function renderWindows() {

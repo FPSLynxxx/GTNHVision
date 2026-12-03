@@ -30,7 +30,7 @@ targets:
         CFBundleVersion: "1"
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
-          UIApplicationPreferredDefaultSceneSessionRole: UIWindowSceneSessionRoleApplication
+          UIApplicationPreferredDefaultSceneSessionRole: UIWindowSceneSessionRoleVolumetricApplication
           UISceneConfigurations: {}
         NSLocalNetworkUsageDescription: "GTNH Vision connects over your local Wi-Fi network to stream real-time 3D world meshes from your GTNH 2.9.0 bridge."
         NSAppTransportSecurity:

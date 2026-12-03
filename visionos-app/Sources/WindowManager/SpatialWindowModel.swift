@@ -233,6 +233,18 @@ struct PersistedPoppedDashboard: Equatable, Codable {
     }
 }
 
+/// Named user-saved HUD/UI workspace layout (persisted in `UserDefaults` so users can switch
+/// between custom layouts such as "Power Ops", "Mining", or "Compact Desk" with 1 tap).
+struct SavedSpatialLayout: Identifiable, Equatable, Codable {
+    let id: String
+    var name: String
+    var createdAt: Date
+    var globalUIScale: Double
+    var placements: [String: SpatialWindowPlacement]
+    var lockedElements: [PersistedLockedElement]
+    var poppedDashboards: [PersistedPoppedDashboard]
+}
+
 /// How a spatial window is anchored in 3D space.
 enum SpatialPinMode: Equatable, Codable {
     /// Free-floating in the 3D workspace (can be grabbed, resized, tabbed, and snapped/docked edge-to-edge).

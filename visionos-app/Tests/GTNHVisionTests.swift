@@ -205,4 +205,51 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertEqual(hist.first, 1600.0)
         XCTAssertEqual(hist.last, 7500.0)
     }
+
+    // MARK: - 4. Zoom-Aware Snap Repositioning & Named Custom HUD Layouts
+
+    @MainActor
+    func testGlobalZoomScalesDockedPositionsWithoutOverlapOrDrift() {
+        let mgr = SpatialWindowManager()
+        mgr.setActiveMode(.immersive)
+        mgr.open(.controls)
+        mgr.open(.inspector)
+        guard let cIdx = mgr.windows.firstIndex(where: { $0.kind == .controls }),
+              let iIdx = mgr.windows.firstIndex(where: { $0.kind == .inspector }) else {
+            return XCTFail("Missing core windows")
+        }
+        mgr.windows[cIdx].position = SIMD3<Float>(-0.30, 0.0, 0.0)
+        mgr.windows[iIdx].dockedTo = DockLink(targetId: mgr.windows[cIdx].id, edge: .right, alignOffset: 0.04)
+        mgr.adjustGlobalScale(delta: 0.35) // 1.0 -> 1.35x
+
+        let cWin = mgr.window(kind: .controls)!
+        let iWin = mgr.window(kind: .inspector)!
+        let minNonOverlapDist = mgr.effectiveHalfWidthMeters(for: cWin) + mgr.effectiveHalfWidthMeters(for: iWin)
+        XCTAssertGreaterThan(abs(iWin.position.x - cWin.position.x), minNonOverlapDist)
+        XCTAssertEqual(iWin.dockedTo?.alignOffset ?? 0, 0.04 * 1.35, accuracy: 0.002)
+    }
+
+    @MainActor
+    func testSaveLoadAndDeleteNamedCustomHudLayout() {
+        let mgr = SpatialWindowManager()
+        mgr.open(.controls)
+        mgr.open(.dashboards)
+        mgr.adjustGlobalScale(delta: 0.20) // 1.20x
+        let saved = mgr.saveCurrentLayout(named: "Factory Power Ops")
+
+        // Mutate workspace and zoom
+        mgr.resetGlobalScale()
+        mgr.close(.dashboards)
+        XCTAssertEqual(mgr.globalUIScale, 1.0, accuracy: 0.001)
+        XCTAssertFalse(mgr.window(kind: .dashboards)?.isOpen ?? true)
+
+        // Restore named layout
+        mgr.loadSavedLayout(id: saved.id)
+        XCTAssertEqual(mgr.globalUIScale, 1.20, accuracy: 0.01)
+        XCTAssertTrue(mgr.window(kind: .dashboards)?.isOpen ?? false)
+
+        // Clean up test layout
+        mgr.deleteSavedLayout(id: saved.id)
+        XCTAssertFalse(mgr.savedLayouts.contains { $0.id == saved.id })
+    }
 }

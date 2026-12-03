@@ -173,15 +173,11 @@ private struct ControlsCompactHudStrip: View {
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                if let toggle = sceneManager.onToggleTabletopFullScale {
-                    toggle()
-                } else {
-                    toggleSpace()
-                }
+                toggleSpace()
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: sceneManager.isMixedTabletopMode ? "visionpro" : "arrow.down.right.and.arrow.up.left")
-                    Text(sceneManager.isMixedTabletopMode ? "1:1" : "Tabletop")
+                    Image(systemName: sceneManager.isImmersiveOpen ? "arrow.down.right.and.arrow.up.left" : "visionpro")
+                    Text(sceneManager.isImmersiveOpen ? "Tabletop" : "1:1")
                         .font(.subheadline.bold())
                 }
                 .foregroundStyle(Color.white)
@@ -190,7 +186,7 @@ private struct ControlsCompactHudStrip: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
-            .tint(sceneManager.isMixedTabletopMode ? Color.indigo : Color.orange)
+            .tint(sceneManager.isImmersiveOpen ? Color.orange : Color.indigo)
             .hoverEffect(.highlight)
 
             Button {
@@ -242,7 +238,7 @@ private struct ControlsCompactHudStrip: View {
             if sceneManager.isImmersiveOpen {
                 if !sceneManager.isTabletopOpen {
                     sceneManager.isTabletopOpen = true
-                    openWindow(id: "LauncherWindow")
+                    openWindow(id: "TabletopVolume")
                 }
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
@@ -251,8 +247,8 @@ private struct ControlsCompactHudStrip: View {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {
                     sceneManager.isImmersiveOpen = true
-                    bridge.sendCameraFocus(dim: 0, x: 0, y: 8, z: 0, immersive: true, nearRadius: 8, dhEnabled: true)
-                    dismissWindow(id: "LauncherWindow")
+                    bridge.sendCameraFocus(dim: sceneManager.currentDimension, x: 0, y: 8, z: 0, immersive: true, nearRadius: 8, dhEnabled: true)
+                    dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false
                 }
             }

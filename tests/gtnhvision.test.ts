@@ -26,23 +26,27 @@ describe("Static Safety & Regression Guardrails", () => {
   test("project.yml scene role matches primary WindowGroup style (prevents AppSceneDelegate crash)", () => {
     const projectYml = readFileSync(join(VISION_DIR, "project.yml"), "utf8");
     const appSwift = readFileSync(join(VISION_DIR, "Sources", "GTNHVisionApp.swift"), "utf8");
+    const sceneMgr = readFileSync(join(VISION_DIR, "Sources", "SceneManager.swift"), "utf8");
 
     expect(projectYml).toContain('visionOS: "2.0"');
     expect(projectYml).toContain("UIApplicationSupportsMultipleScenes: true");
-    expect(projectYml).toContain("UIApplicationPreferredDefaultSceneSessionRole: UIWindowSceneSessionRoleApplication");
-    expect(projectYml).not.toContain("UIWindowSceneSessionRoleVolumetricApplication");
+    // Shared-Space multi-app Tabletop requires UIWindowSceneSessionRoleVolumetricApplication matching TabletopVolume!
+    expect(projectYml).toContain("UIApplicationPreferredDefaultSceneSessionRole: UIWindowSceneSessionRoleVolumetricApplication");
 
-    // Primary launcher window must be 2D `.plain`, while legacy `TabletopVolume` MUST stay `.volumetric`
-    // so in-place upgrades over old persisted volumetric sessions never hit findSceneListItem assertionFailure!
+    const volMatch = appSwift.match(/WindowGroup\(id:\s*"TabletopVolume"\)[\s\S]*?\.windowStyle\(\.(\w+)\)/);
+    expect(volMatch?.[1]).toBe("volumetric");
+    expect(appSwift).toContain(".volumeBaseplateVisibility(.hidden)");
+
+    // Legacy 2D shims MUST stay `.plain` so in-place upgrades never hit AppSceneDelegate.findSceneListItem!
     const launcherMatch = appSwift.match(/WindowGroup\(id:\s*"LauncherWindow"\)[\s\S]*?\.windowStyle\(\.(\w+)\)/);
     expect(launcherMatch?.[1]).toBe("plain");
-
-    const legacyVolMatch = appSwift.match(/WindowGroup\(id:\s*"TabletopVolume"\)[\s\S]*?\.windowStyle\(\.(\w+)\)/);
-    expect(legacyVolMatch?.[1]).toBe("volumetric");
-
     expect(appSwift).toContain('WindowGroup(id: "ControlPanel")');
     expect(appSwift).toContain('WindowGroup(id: "InspectorWindow")');
     expect(appSwift).toContain('ImmersiveSpace(id: "FullScaleSpace")');
+
+    // Zero-lag 5-layer parent X-Ray check
+    expect(sceneMgr).toContain("layerOpaqueRoot");
+    expect(sceneMgr).toContain("layerEuPowerRoot");
   });
 
   test("hot-reload engine.* Java classes contain ZERO native OpenGL / LWJGL calls", () => {

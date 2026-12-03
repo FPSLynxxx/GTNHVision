@@ -14,6 +14,8 @@ final class SpatialWindowManager: ObservableObject {
     @Published var globalUIScale: CGFloat = 1.0
     /// Temporarily hides ALL floating windows, HUD strips, and locked/pinned cards while keeping the taskbar visible.
     @Published var areAllElementsHidden: Bool = false
+    /// User-saved custom named HUD/UI workspace layouts (persisted across restarts).
+    @Published var savedLayouts: [SavedSpatialLayout] = []
 
     /// Monotonically incremented only when window structure/placement actually changes,
     /// allowing `SpatialWindowRig.sync(...)` to run in 0.00 ms when the user simply pans/rotates the world.
@@ -35,6 +37,7 @@ final class SpatialWindowManager: ObservableObject {
     private static let persistenceKey = "gtnhvision.spatialLayouts.v3"
     private static let lockedPersistenceKey = "gtnhvision.lockedElements.v1"
     private static let poppedDashboardsPersistenceKey = "gtnhvision.poppedDashboards.v1"
+    private static let namedLayoutsPersistenceKey = "gtnhvision.namedLayouts.v1"
     private static let globalScaleKey = "gtnhvision.globalUIScale.v1"
 
     /// Horizontal gap between left/right docked windows (~2.4 cm: crisp breathing room, zero corner overlap).
@@ -86,23 +89,56 @@ final class SpatialWindowManager: ObservableObject {
         applySavedLayoutIfPresent(for: .tabletop)
         loadPersistedLockedElements()
         loadPersistedPoppedDashboards()
+        loadNamedLayouts()
     }
 
-    // MARK: - Global UI Scale & Custom Renaming
+    // MARK: - Global UI Scale (Zoom-Aware Snap Repositioning) & Custom Renaming
 
     func adjustGlobalScale(delta: CGFloat) {
+        let oldScale = globalUIScale
         let next = (globalUIScale + delta).roundedToStep(0.05)
-        globalUIScale = min(max(next, 0.75), 1.60)
-        UserDefaults.standard.set(Double(globalUIScale), forKey: Self.globalScaleKey)
-        recomputeDockedLayout()
-        markLayoutDirty()
+        let clamped = min(max(next, 0.75), 1.60)
+        guard abs(clamped - oldScale) > 0.001 else { return }
+        applyGlobalScaleChange(from: oldScale, to: clamped)
     }
 
     func resetGlobalScale() {
-        globalUIScale = 1.0
-        UserDefaults.standard.set(1.0, forKey: Self.globalScaleKey)
+        let oldScale = globalUIScale
+        guard abs(1.0 - oldScale) > 0.001 else { return }
+        applyGlobalScaleChange(from: oldScale, to: 1.0)
+    }
+
+    /// Scales floating window spacing & docked `alignOffset`s proportionally with zoom so windows NEVER
+    /// grow into each other on zoom-in and NEVER drift apart on zoom-out!
+    private func applyGlobalScaleChange(from oldScale: CGFloat, to newScale: CGFloat) {
+        let ratio = Float(newScale / max(oldScale, 0.01))
+        globalUIScale = newScale
+        UserDefaults.standard.set(Double(globalUIScale), forKey: Self.globalScaleKey)
+
+        // 1. Scale floating root positions proportionally around workspace center AND scale docked alignOffsets
+        for i in windows.indices {
+            if var link = windows[i].dockedTo {
+                link.alignOffset *= ratio
+                windows[i].dockedTo = link
+            } else if windows[i].pinMode == .floating && windows[i].tabParentId == nil {
+                var p = windows[i].position
+                p.x *= ratio
+                p.y *= ratio
+                windows[i].position = clampPositionIfTabletop(
+                    p,
+                    halfW: effectiveHalfWidthMeters(for: windows[i]),
+                    halfH: effectiveHalfHeightMeters(for: windows[i])
+                )
+            }
+        }
+        // 2. Recompute exact edge-to-edge docked positions with the new window sizes
         recomputeDockedLayout()
+        // 3. Separate any non-docked windows that would still touch at extreme zoom
+        for win in windows where win.isVisibleInSpace && win.pinMode == .floating && win.dockedTo == nil {
+            resolveNonDockedOverlaps(movingId: win.id)
+        }
         markLayoutDirty()
+        persistLayouts()
     }
 
     func toggleHideAllElements() {
@@ -735,6 +771,159 @@ final class SpatialWindowManager: ObservableObject {
         applyPreset(.defaultLayout)
     }
 
+    // MARK: - Named Custom HUD/UI Layouts (Save, Rename, Load, Delete)
+
+    @discardableResult
+    func saveCurrentLayout(named rawName: String) -> SavedSpatialLayout {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.isEmpty ? "Layout \(savedLayouts.count + 1)" : trimmed
+
+        var placements: [String: SpatialWindowPlacement] = [:]
+        for win in windows where !win.isDynamicInstance {
+            placements[win.id] = SpatialWindowPlacement(
+                position: win.position,
+                userScale: win.userScale,
+                dockedTo: win.dockedTo,
+                pinMode: win.pinMode,
+                isOpen: win.isOpen,
+                isMinimized: win.isMinimized,
+                tabParentId: win.tabParentId,
+                customTitle: win.customTitle
+            )
+        }
+        let lockedToSave: [PersistedLockedElement] = windows.compactMap { win in
+            guard win.isLockedCopy, let snap = win.pinnedInspectSnapshot else { return nil }
+            return PersistedLockedElement(
+                id: win.id, title: win.title, customTitle: win.customTitle,
+                posX: win.position.x, posY: win.position.y, posZ: win.position.z,
+                userScale: Double(win.userScale), pinMode: win.pinMode, dockedTo: win.dockedTo,
+                snapshot: snap
+            )
+        }
+        let poppedToSave: [PersistedPoppedDashboard] = windows.compactMap { win in
+            guard let dashId = win.poppedDashboardId else { return nil }
+            return PersistedPoppedDashboard(
+                id: win.id, dashboardId: dashId, title: win.title, customTitle: win.customTitle,
+                posX: win.position.x, posY: win.position.y, posZ: win.position.z,
+                userScale: Double(win.userScale), pinMode: win.pinMode, dockedTo: win.dockedTo,
+                isMinimized: win.isMinimized
+            )
+        }
+
+        if let existingIdx = savedLayouts.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            let updated = SavedSpatialLayout(
+                id: savedLayouts[existingIdx].id,
+                name: name,
+                createdAt: Date(),
+                globalUIScale: Double(globalUIScale),
+                placements: placements,
+                lockedElements: lockedToSave,
+                poppedDashboards: poppedToSave
+            )
+            savedLayouts[existingIdx] = updated
+            persistNamedLayouts()
+            return updated
+        } else {
+            let created = SavedSpatialLayout(
+                id: "layout-\(UUID().uuidString.prefix(8))",
+                name: name,
+                createdAt: Date(),
+                globalUIScale: Double(globalUIScale),
+                placements: placements,
+                lockedElements: lockedToSave,
+                poppedDashboards: poppedToSave
+            )
+            savedLayouts.append(created)
+            persistNamedLayouts()
+            return created
+        }
+    }
+
+    func loadSavedLayout(id: String) {
+        guard let layout = savedLayouts.first(where: { $0.id == id }) else { return }
+        areAllElementsHidden = false
+        globalUIScale = min(max(CGFloat(layout.globalUIScale), 0.75), 1.60)
+        UserDefaults.standard.set(Double(globalUIScale), forKey: Self.globalScaleKey)
+
+        // Restore static core windows
+        windows.removeAll { $0.isDynamicInstance }
+        for i in windows.indices {
+            if let p = layout.placements[windows[i].id] {
+                windows[i].position = clampPositionIfTabletop(
+                    p.position,
+                    halfW: windows[i].halfWidthMeters,
+                    halfH: windows[i].halfHeightMeters
+                )
+                windows[i].userScale = min(max(CGFloat(p.userScale), SpatialWindow.minScale), SpatialWindow.maxScale)
+                windows[i].dockedTo = p.dockedTo
+                windows[i].pinMode = p.pinMode
+                windows[i].isOpen = p.isOpen
+                windows[i].isMinimized = p.isMinimized
+                windows[i].tabParentId = p.tabParentId
+                windows[i].activeTabId = nil
+                windows[i].customTitle = p.customTitle
+            }
+        }
+        // Restore locked WAILA cards
+        for item in layout.lockedElements {
+            windows.append(SpatialWindow(
+                id: item.id, kind: .inspector, title: item.title, customTitle: item.customTitle,
+                baseSize: SpatialWindowKind.inspector.baseSize,
+                userScale: min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale),
+                position: item.position, isOpen: true, isMinimized: false,
+                pinMode: item.pinMode, dockedTo: item.dockedTo,
+                tabParentId: nil, activeTabId: nil, pinnedInspectSnapshot: item.snapshot,
+                poppedDashboardId: nil, validationError: nil, zOrder: bumpZ()
+            ))
+        }
+        // Restore popped-out Custom GUIs
+        for item in layout.poppedDashboards {
+            windows.append(SpatialWindow(
+                id: item.id, kind: .dashboards, title: item.title, customTitle: item.customTitle,
+                baseSize: SpatialWindowKind.dashboards.baseSize,
+                userScale: min(max(CGFloat(item.userScale), SpatialWindow.minScale), SpatialWindow.maxScale),
+                position: item.position, isOpen: true, isMinimized: item.isMinimized,
+                pinMode: item.pinMode, dockedTo: item.dockedTo,
+                tabParentId: nil, activeTabId: nil, pinnedInspectSnapshot: nil,
+                poppedDashboardId: item.dashboardId, validationError: nil, zOrder: bumpZ()
+            ))
+        }
+
+        livePositions.removeAll()
+        liveScales.removeAll()
+        liveSnapPreview = nil
+        activeSnapPreview = nil
+        recomputeDockedLayout()
+        markLayoutDirty()
+        persistLayouts()
+    }
+
+    func renameSavedLayout(id: String, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = savedLayouts.firstIndex(where: { $0.id == id }) else { return }
+        savedLayouts[idx].name = trimmed
+        persistNamedLayouts()
+    }
+
+    func deleteSavedLayout(id: String) {
+        savedLayouts.removeAll { $0.id == id }
+        persistNamedLayouts()
+    }
+
+    private func persistNamedLayouts() {
+        if let data = try? JSONEncoder().encode(savedLayouts) {
+            UserDefaults.standard.set(data, forKey: Self.namedLayoutsPersistenceKey)
+        }
+    }
+
+    private func loadNamedLayouts() {
+        guard let data = UserDefaults.standard.data(forKey: Self.namedLayoutsPersistenceKey),
+              let decoded = try? JSONDecoder().decode([SavedSpatialLayout].self, from: data) else {
+            return
+        }
+        savedLayouts = decoded
+    }
+
     // MARK: - 3D Grab & Edge-to-Edge Magnetic Snap / Tab Stacking
 
     func currentPosition(for win: SpatialWindow) -> SIMD3<Float> {
@@ -934,13 +1123,36 @@ final class SpatialWindowManager: ObservableObject {
             let anchorRightX = resizeStartPos.x + resizeStartHalfSize.x
             nextCenterX = anchorRightX - newHalfW
         }
-        livePositions[id] = SIMD3<Float>(nextCenterX, topY - newHalfH, resizeStartPos.z)
+        let nextPos = SIMD3<Float>(nextCenterX, topY - newHalfH, resizeStartPos.z)
+        livePositions[id] = nextPos
+
+        // Live-reflow any docked children while resizing so they NEVER overlap or drift during drag!
+        let oldCenter = resizeStartPos
+        let resizeRatio = Float(nextScale / max(resizeStartScale, 0.01))
+        for child in windows where child.isVisibleInSpace && child.dockedTo?.targetId == id {
+            guard let link = child.dockedTo else { continue }
+            let sumW = newHalfW + effectiveHalfWidthMeters(for: child) + dockGapX
+            let sumH = newHalfH + effectiveHalfHeightMeters(for: child) + dockGapY
+            let scaledAlign = link.alignOffset * resizeRatio
+            let expected: SIMD3<Float>
+            switch link.edge {
+            case .right: expected = SIMD3<Float>(nextPos.x + sumW, nextPos.y + scaledAlign, nextPos.z)
+            case .left: expected = SIMD3<Float>(nextPos.x - sumW, nextPos.y + scaledAlign, nextPos.z)
+            case .top: expected = SIMD3<Float>(nextPos.x + scaledAlign, nextPos.y + sumH, nextPos.z)
+            case .bottom: expected = SIMD3<Float>(nextPos.x + scaledAlign, nextPos.y - sumH, nextPos.z)
+            }
+            livePositions[child.id] = expected
+            _ = oldCenter
+        }
     }
 
     func endResize(id: String) {
         guard resizingWindowId == id else { return }
+        let ratio: Float
         if let idx = index(of: id) {
-            if let s = liveScales[id] { windows[idx].userScale = s }
+            let finalScale = liveScales[id] ?? windows[idx].userScale
+            ratio = Float(finalScale / max(resizeStartScale, 0.01))
+            windows[idx].userScale = finalScale
             if let p = livePositions[id] {
                 windows[idx].position = clampPositionIfTabletop(
                     p,
@@ -948,7 +1160,13 @@ final class SpatialWindowManager: ObservableObject {
                     halfH: effectiveHalfHeightMeters(for: windows[idx])
                 )
             }
+            for i in windows.indices where windows[i].dockedTo?.targetId == id {
+                windows[i].dockedTo?.alignOffset *= ratio
+            }
+        } else {
+            ratio = 1.0
         }
+        _ = ratio
         livePositions.removeAll()
         liveScales.removeAll()
         resizingWindowId = nil

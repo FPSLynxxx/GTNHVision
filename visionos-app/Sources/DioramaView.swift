@@ -7,6 +7,8 @@ struct DioramaView: View {
     @EnvironmentObject private var sceneManager: SceneManager
     @EnvironmentObject private var windowManager: SpatialWindowManager
     @EnvironmentObject private var dashboardStore: CustomDashboardStore
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissWindow) private var dismissWindow
 
     @State private var windowRig = SpatialWindowRig()
     @State private var activeWindowDragId: String? = nil
@@ -29,29 +31,14 @@ struct DioramaView: View {
             content.add(sceneManager.dioramaContainer)
             updateDioramaTransform()
 
-            // Subtle 3D pedestal disc positioned cleanly at the bottom of the expanded 2.00m x 1.35m x 1.85m volume
-            var pedMat = PhysicallyBasedMaterial()
-            pedMat.baseColor = .init(tint: UIColor(red: 0.14, green: 0.17, blue: 0.24, alpha: 1.0))
-            pedMat.roughness = .init(floatLiteral: 0.45)
-            pedMat.blending = .transparent(opacity: .init(scale: 0.36))
-            let pedestal = ModelEntity(
-                mesh: .generateCylinder(height: 0.012, radius: 0.56),
-                materials: [pedMat]
-            )
-            pedestal.name = "TabletopPedestal"
-            pedestal.position = SIMD3<Float>(0, -0.52, 0.08)
-            pedestal.components.set(InputTargetComponent())
-            pedestal.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(1.12, 0.04, 1.12))]))
-            content.add(pedestal)
-
-            // Mount detached SpatialWindowManager workspace comfortably inside the expanded volume
+            // Mount detached SpatialWindowManager workspace comfortably inside the expanded 2.20m Shared-Space volume
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.02, 0.52)
+            windowRig.workspaceRoot.position = SIMD3<Float>(0, 0.04, 0.62)
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.78)
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.54, 0.52)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.58, 0.62)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
@@ -79,8 +66,10 @@ struct DioramaView: View {
             updateTabletopSun(sun)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
+                let dt = Float(event.deltaTime)
+                sceneManager.stepWorldAnimations(dt: dt)
                 windowRig.stepAnimations(
-                    dt: Float(event.deltaTime),
+                    dt: dt,
                     manager: windowManager,
                     sceneManager: sceneManager,
                     isImmersive: false,
@@ -135,6 +124,11 @@ struct DioramaView: View {
         }
         .onAppear {
             sceneManager.isTabletopOpen = true
+            sceneManager.isMixedTabletopMode = true
+            sceneManager.onToggleTabletopFullScale = nil
+            sceneManager.onResetMixedTabletop = {
+                sceneManager.resetDioramaView()
+            }
             windowManager.setActiveMode(.tabletop)
             windowManager.onRecenterWorkspace = nil
             windowManager.onWindowClosed = { kind in
@@ -144,6 +138,25 @@ struct DioramaView: View {
             }
             bridge.onInspectResult = { result in
                 windowManager.updatePinnedCopiesIfMatching(result)
+                dashboardStore.recordBlockInspect(result)
+            }
+            bridge.onTelemetryTick = { tick in
+                dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
+                let assigned = dashboardStore.allAssignedBlockCoords
+                if !assigned.isEmpty {
+                    bridge.sendWidgetPoll(coords: assigned)
+                }
+            }
+            bridge.onWidgetPollResult = { metrics in
+                dashboardStore.recordPolledBlockMetrics(metrics)
+            }
+            bridge.onSelfTestRequested = {
+                OnDeviceSelfTest.run(
+                    bridge: bridge,
+                    sceneManager: sceneManager,
+                    windowManager: windowManager,
+                    dashboardStore: dashboardStore
+                )
             }
             bridge.onValidateResult = { result in
                 windowManager.applyValidationResult(result)
@@ -153,6 +166,8 @@ struct DioramaView: View {
             }
             if bridge.isConnected {
                 windowManager.validatePersistedLockedElements(using: bridge)
+            } else {
+                bridge.connect()
             }
         }
         .onDisappear {
@@ -276,6 +291,65 @@ struct DioramaView: View {
                     pinchStartScale = nil
                 }
         )
+        // Native Apple visionOS HIG Bottom-Front Ornament: guaranteed OUTSIDE the 3D volume,
+        // NEVER buried inside your Minecraft base, and ALWAYS 100% gaze-pinch clickable!
+        .ornament(attachmentAnchor: .scene(.bottomFront), contentAlignment: .center) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(bridge.isConnected ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text("Tabletop (Multi-App)")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.white)
+                }
+                .padding(.leading, 6)
+
+                Button {
+                    sceneManager.resetDioramaView()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "scope")
+                        Text("Center")
+                            .font(.caption.bold())
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 40)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .hoverEffect(.highlight)
+
+                Button {
+                    Task {
+                        let res = await openImmersiveSpace(id: "FullScaleSpace")
+                        if case .opened = res {
+                            sceneManager.isImmersiveOpen = true
+                            bridge.sendCameraFocus(dim: sceneManager.currentDimension, x: 0, y: 8, z: 0, immersive: true, nearRadius: 8, dhEnabled: true)
+                            dismissWindow(id: "TabletopVolume")
+                            sceneManager.isTabletopOpen = false
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "visionpro")
+                        Text("1:1 Immersive")
+                            .font(.caption.bold())
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 40)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.indigo)
+                .hoverEffect(.highlight)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .glassBackgroundEffect(in: Capsule())
+        }
     }
 
     private func updateDioramaTransform() {
