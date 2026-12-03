@@ -178,15 +178,16 @@ final class SpatialWindowRig {
         animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
     }
 
-    /// Gently orbits the Tabletop workspace anywhere inside the enlarged 2.80m volume (including behind & above!)
-    /// while keeping the taskbar and all attached windows pleasantly angled toward your eyes.
+    /// Smoothly orbits the Tabletop workspace anywhere inside the enlarged 2.80m volume without ratcheting Z,
+    /// turning the taskbar and all attached windows cleanly toward the viewer's eyes.
     func orbitWorkspaceInTabletop(to proposedPos: SIMD3<Float>) {
-        let clampedX = min(max(proposedPos.x, -0.96), 0.96)
+        let clampedX = min(max(proposedPos.x, -1.05), 1.05)
         let clampedY = min(max(proposedPos.y, -0.52), 0.78)
-        let clampedZ = min(max(proposedPos.z, -0.92), 0.96)
-        let yaw = min(max(-atan2(clampedX, 1.85), -0.40), 0.40)
-        let arcZCurve = 1.85 * (1.0 - cos(yaw)) * 0.35
-        let finalPos = SIMD3<Float>(clampedX, clampedY, min(clampedZ + arcZCurve, 1.02))
+        let clampedZ = min(max(proposedPos.z, -0.82), 0.96)
+        // Viewer sits in front of the Tabletop volume (~z = +1.55m); rotate cleanly around Y to face the viewer
+        let viewerZ: Float = 1.55
+        let yaw = min(max(-atan2(clampedX, max(0.45, viewerZ - clampedZ)), -0.78), 0.78)
+        let finalPos = SIMD3<Float>(clampedX, clampedY, clampedZ)
         let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
         animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
     }
@@ -607,26 +608,38 @@ final class SpatialWindowRig {
         return sorted.firstIndex(where: { $0.id == id }) ?? 0
     }
 
-    // MARK: - Unified Cylindrical Cockpit Projection (Zero Multi-Window Drift or Overlap!)
+    // MARK: - Unified Cylindrical Cockpit Projection (True 150° Wraparound Orbit, Zero Clipping!)
 
-    /// Projects any workspace-local `(x, y, z)` point onto the smooth cylindrical cockpit surface (`R = 1.52m`).
-    /// Because BOTH root and docked windows share this exact isometric arc-length mapping, horizontal (`2.4cm`)
-    /// and vertical (`4.4cm`) gutters stay mathematically consistent across entire multi-window dashboards!
-    private func projectToCockpit(_ pos: SIMD3<Float>) -> (SIMD3<Float>, simd_quatf) {
+    /// Projects any workspace-local cylindrical coordinate `(arcX, y, radialOffset)` onto the viewer-centered
+    /// cylinder (`pivot = (0, 0, +orbitR)`).
+    /// - `pos.x`: signed arc length (`theta = pos.x / orbitR`, up to `±75°` = `150°` true wraparound orbit!)
+    /// - `pos.y`: straight vertical generator height (ZERO diagonal pitch twist between snapped rows/columns!)
+    /// - `pos.z`: radial depth offset (`0` on the `1.52m` shell, `+z` closer to viewer, `-z` farther)
+    static func projectToCockpit(_ pos: SIMD3<Float>) -> (SIMD3<Float>, simd_quatf) {
         let orbitR = Self.orbitRadiusMeters
-        let theta = min(max(pos.x / orbitR, -0.68), 0.68)
-        let arcX = orbitR * sin(theta)
-        let arcZ = orbitR * (1.0 - cos(theta))
-        let pitch = min(max(atan2(pos.y, orbitR) * 0.28, -0.13), 0.13)
-        let pitchZ = orbitR * (1.0 - cos(pitch)) * 0.30
-        let finalPos = SIMD3<Float>(arcX, pos.y, pos.z + arcZ + pitchZ)
+        let theta = min(max(pos.x / orbitR, -1.32), 1.32)
+        let radialR = min(max(orbitR - pos.z, 0.72), 2.35)
+        let worldX = radialR * sin(theta)
+        let worldZ = orbitR - radialR * cos(theta)
         let rot = simd_quatf(angle: -theta, axis: SIMD3<Float>(0, 1, 0))
-            * simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
-        return (finalPos, rot)
+        return (SIMD3<Float>(worldX, pos.y, worldZ), rot)
+    }
+
+    /// Inverse cylindrical projection: converts a 3D point in `workspaceRoot` back into `(arcX, y, radialOffset)`
+    /// so dragging any window around your sides orbits smoothly at steady eye distance with ZERO double-Z drift!
+    static func unprojectFromCockpit(_ worldPos: SIMD3<Float>) -> SIMD3<Float> {
+        let orbitR = Self.orbitRadiusMeters
+        let vx = worldPos.x
+        let vz = worldPos.z - orbitR
+        let rawTheta = atan2(vx, max(0.25, -vz))
+        let clampedTheta = min(max(rawTheta, -1.28), 1.28)
+        let rawRadial = hypot(vx, vz)
+        let clampedRadial = min(max(rawRadial, 0.78), 2.25)
+        return SIMD3<Float>(clampedTheta * orbitR, worldPos.y, orbitR - clampedRadial)
     }
 
     private func cockpitTransform(for win: SpatialWindow, manager: SpatialWindowManager, depth: Int = 0) -> (SIMD3<Float>, simd_quatf) {
-        return projectToCockpit(manager.currentPosition(for: win))
+        return Self.projectToCockpit(manager.currentPosition(for: win))
     }
 
     // MARK: - Apple visionOS HIG Slim Bottom Window Bar & Single Bottom-Right Resize Arc
@@ -757,8 +770,10 @@ final class SpatialWindowRig {
             snapPreviewEntity.isEnabled = false
             return
         }
-        let (arcPos, arcRot) = projectToCockpit(snap.highlightCenter)
-        snapPreviewEntity.position = SIMD3<Float>(arcPos.x, arcPos.y, arcPos.z + 0.008)
+        let (arcPos, arcRot) = Self.projectToCockpit(snap.highlightCenter)
+        // Offset preview slightly toward viewer along the panel's local +Z normal so it never Z-fights with glass!
+        let normalOut = arcRot.act(SIMD3<Float>(0, 0, 0.010))
+        snapPreviewEntity.position = arcPos + normalOut
         snapPreviewEntity.orientation = arcRot
         snapPreviewEntity.scale = snap.highlightSize
         snapPreviewEntity.isEnabled = true

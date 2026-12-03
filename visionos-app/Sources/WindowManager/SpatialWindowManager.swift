@@ -52,10 +52,10 @@ final class SpatialWindowManager: ObservableObject {
     /// Default Immersive workspace root offset relative to head gaze `(right, up, forwardMeters)`.
     static let defaultImmersiveWorkspaceAnchor = SIMD3<Float>(0, -0.05, 1.48)
 
-    /// Horizontal gap between left/right docked windows (~2.4 cm: crisp breathing room, zero corner overlap).
-    private let dockGapX: Float = 0.024
-    /// Vertical gap between top/bottom docked windows (~4.4 cm: cleanly clears the slim bottom window bar!).
-    private let dockGapY: Float = 0.044
+    /// Horizontal gap between left/right docked windows (~3.6 cm: cleanly clears bottom-right resize arc & glass bevel).
+    private let dockGapX: Float = 0.036
+    /// Vertical gap between top/bottom docked windows (~5.6 cm: cleanly clears slim bottom window grab bar + resize arc).
+    private let dockGapY: Float = 0.056
     /// Calm magnetic edge-snap radius (~6.2 cm) so nearby windows don't snap unexpectedly.
     private let snapThresholdMeters: Float = 0.062
     /// Intentional center-drop Tab Merge radius (~7.8 cm).
@@ -73,6 +73,7 @@ final class SpatialWindowManager: ObservableObject {
 
     // Active drag & resize snapshots
     private var dragStartPositions: [String: SIMD3<Float>] = [:]
+    private var dragStartWorldPos: SIMD3<Float> = .zero
     private var dragMovedClusterIds: Set<String> = []
     private var dragWasDockedChild: Bool = false
     private var resizeCorner: ResizeCorner = .bottomRight
@@ -1164,6 +1165,9 @@ final class SpatialWindowManager: ObservableObject {
                 livePositions[cid] = w.position
             }
         }
+        if let startPos = dragStartPositions[id] {
+            dragStartWorldPos = SpatialWindowRig.projectToCockpit(startPos).0
+        }
         markLayoutDirty()
     }
 
@@ -1182,13 +1186,16 @@ final class SpatialWindowManager: ObservableObject {
                     }
                 }
             } else {
-                livePositions[id] = startPos + deltaWorkspace * 0.25
+                let nudgedWorld = dragStartWorldPos + deltaWorkspace * 0.25
+                livePositions[id] = SpatialWindowRig.unprojectFromCockpit(nudgedWorld)
                 return
             }
         }
 
         let win = windows[idx]
-        let unclamped = startPos + deltaWorkspace
+        // Map true 3D hand drag point back onto cylindrical orbit `(arcX, y, radialOffset)` — ZERO double-Z drift!
+        let draggedWorld = dragStartWorldPos + deltaWorkspace
+        let unclamped = SpatialWindowRig.unprojectFromCockpit(draggedWorld)
         let proposedPos = clampPositionIfTabletop(
             unclamped,
             halfW: effectiveHalfWidthMeters(for: win),
@@ -1231,12 +1238,17 @@ final class SpatialWindowManager: ObservableObject {
                 mergeIntoTab(sourceId: id, targetId: snap.targetId)
 
             case .edge(let edge):
+                var finalAlignOffset = snap.alignOffset
                 if (edge == .left || edge == .right), let target = window(id: snap.targetId) {
                     let srcH = max(0.05, windows[idx].heightMeters)
                     let ratio = target.heightMeters / srcH
                     if ratio >= 0.78 && ratio <= 1.28 {
                         let matched = windows[idx].userScale * CGFloat(ratio)
                         windows[idx].userScale = min(max(matched, SpatialWindow.minScale), SpatialWindow.maxScale)
+                        // When heights match, keep vertical centers flush instead of carrying a stale pre-scale offset
+                        if abs(finalAlignOffset) < 0.08 {
+                            finalAlignOffset = 0.0
+                        }
                     }
                 }
                 let moveDelta = snap.snappedPosition - windows[idx].position
@@ -1244,7 +1256,7 @@ final class SpatialWindowManager: ObservableObject {
                 windows[idx].dockedTo = DockLink(
                     targetId: snap.targetId,
                     edge: edge,
-                    alignOffset: snap.alignOffset
+                    alignOffset: finalAlignOffset
                 )
                 for cid in dragMovedClusterIds where cid != id {
                     if let cIdx = index(of: cid) {
@@ -1367,18 +1379,37 @@ final class SpatialWindowManager: ObservableObject {
         persistLayouts()
     }
 
-    // MARK: - Tabletop Bounds Soft-Clamp (Expanded 2.80m x 1.90m x 2.80m Volume)
+    // MARK: - Tabletop Bounds Soft-Clamp (Expanded 2.80m x 1.90m x 2.80m Volume + 150° Cylindrical Orbit)
 
     private func clampPositionIfTabletop(_ pos: SIMD3<Float>, halfW: Float, halfH: Float) -> SIMD3<Float> {
         guard activeMode == .tabletop else { return pos }
-        let maxX = max(0.55, 1.32 - halfW)
+        // Allow full cylindrical wraparound arc (`±1.85m` arc length ≈ `±70°`) so snapped wings never collide at the edges!
+        let maxX = max(1.10, 1.88 - halfW)
         let maxY = max(0.42, 0.86 - halfH)
         let minY = min(-0.36, -0.78 + halfH)
         return SIMD3<Float>(
             min(max(pos.x, -maxX), maxX),
             min(max(pos.y, minY), maxY),
-            min(max(pos.z, -0.68), 0.72)
+            min(max(pos.z, -0.58), 0.58)
         )
+    }
+
+    /// Exact cylindrical tangent-chord arc spacing (in `pos.x` arc-length meters) between two flat panels
+    /// of half-widths `halfW1` and `halfW2` at radial depth offset `z` so curved snapped edges NEVER clip!
+    private func horizontalArcSpacing(halfW1: Float, halfW2: Float, radialOffset z: Float, gap: Float? = nil) -> Float {
+        let orbitR = SpatialWindowRig.orbitRadiusMeters
+        let radialR = min(max(orbitR - z, 0.72), 2.35)
+        let g = gap ?? dockGapX
+        let theta1 = atan((halfW1 + g * 0.5) / radialR)
+        let theta2 = atan((halfW2 + g * 0.5) / radialR)
+        return orbitR * (theta1 + theta2)
+    }
+
+    /// Exact cylindrical arc-length distance from a panel's center to its outer edge + half-gap at depth `z`.
+    private func halfWidthArcSpan(_ halfW: Float, radialOffset z: Float, halfGap: Float = 0) -> Float {
+        let orbitR = SpatialWindowRig.orbitRadiusMeters
+        let radialR = min(max(orbitR - z, 0.72), 2.35)
+        return orbitR * atan((halfW + halfGap) / radialR)
     }
 
     // MARK: - Magnetic Edge Snap & Center-Drop Tab Merge
@@ -1434,8 +1465,9 @@ final class SpatialWindowManager: ObservableObject {
             let tgtH = effectiveHeightMeters(for: target)
             let tgtHalfW = tgtW * 0.5
             let tgtHalfH = tgtH * 0.5
-            let sumHalfW = srcHalfW + tgtHalfW + dockGapX
+            let sumHalfW = horizontalArcSpacing(halfW1: srcHalfW, halfW2: tgtHalfW, radialOffset: target.position.z)
             let sumHalfH = srcHalfH + tgtHalfH + dockGapY
+            let tgtEdgeArc = halfWidthArcSpan(tgtHalfW, radialOffset: target.position.z, halfGap: dockGapX * 0.5)
 
             let rightX = target.position.x + sumHalfW
             let rightDist = abs(proposedPos.x - rightX)
@@ -1445,7 +1477,7 @@ final class SpatialWindowManager: ObservableObject {
                 let candPos = SIMD3<Float>(rightX, alignedY, target.position.z)
                 if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
                     bestDist = rightDist
-                    let seamX = target.position.x + tgtHalfW + dockGapX * 0.5
+                    let seamX = target.position.x + tgtEdgeArc
                     let seamH = min(srcH, tgtH) * 0.86
                     best = SnapCandidate(
                         sourceId: sourceId, targetId: target.id, kind: .edge(.right),
@@ -1464,7 +1496,7 @@ final class SpatialWindowManager: ObservableObject {
                 let candPos = SIMD3<Float>(leftX, alignedY, target.position.z)
                 if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
                     bestDist = leftDist
-                    let seamX = target.position.x - tgtHalfW - dockGapX * 0.5
+                    let seamX = target.position.x - tgtEdgeArc
                     let seamH = min(srcH, tgtH) * 0.86
                     best = SnapCandidate(
                         sourceId: sourceId, targetId: target.id, kind: .edge(.left),
@@ -1478,9 +1510,14 @@ final class SpatialWindowManager: ObservableObject {
 
             let topY = target.position.y + sumHalfH
             let topDist = abs(proposedPos.y - topY)
-            let xOverlap = abs(proposedPos.x - target.position.x) <= (srcHalfW + tgtHalfW + 0.04)
+            let xOverlap = abs(proposedPos.x - target.position.x) <= (sumHalfW + 0.04)
             if xOverlap && topDist < bestDist {
-                let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: srcHalfW, dstPos: target.position.x, dstHalf: tgtHalfW)
+                let alignedX = alignCrossAxis(
+                    srcPos: proposedPos.x,
+                    srcHalf: halfWidthArcSpan(srcHalfW, radialOffset: target.position.z),
+                    dstPos: target.position.x,
+                    dstHalf: halfWidthArcSpan(tgtHalfW, radialOffset: target.position.z)
+                )
                 let candPos = SIMD3<Float>(alignedX, topY, target.position.z)
                 if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
                     bestDist = topDist
@@ -1499,7 +1536,12 @@ final class SpatialWindowManager: ObservableObject {
             let bottomY = target.position.y - sumHalfH
             let bottomDist = abs(proposedPos.y - bottomY)
             if xOverlap && bottomDist < bestDist {
-                let alignedX = alignCrossAxis(srcPos: proposedPos.x, srcHalf: srcHalfW, dstPos: target.position.x, dstHalf: tgtHalfW)
+                let alignedX = alignCrossAxis(
+                    srcPos: proposedPos.x,
+                    srcHalf: halfWidthArcSpan(srcHalfW, radialOffset: target.position.z),
+                    dstPos: target.position.x,
+                    dstHalf: halfWidthArcSpan(tgtHalfW, radialOffset: target.position.z)
+                )
                 let candPos = SIMD3<Float>(alignedX, bottomY, target.position.z)
                 if !wouldOverlapAnyWindow(center: candPos, halfW: srcHalfW, halfH: srcHalfH, excluding: excluding.union([target.id])) {
                     bestDist = bottomDist
@@ -1531,7 +1573,8 @@ final class SpatialWindowManager: ObservableObject {
             if abs(center.z - other.position.z) > 0.22 { continue }
             let oHalfW = effectiveHalfWidthMeters(for: other)
             let oHalfH = effectiveHalfHeightMeters(for: other)
-            let overlapX = (halfW + oHalfW + padX) - abs(center.x - other.position.x)
+            let minArcX = horizontalArcSpacing(halfW1: halfW, halfW2: oHalfW, radialOffset: (center.z + other.position.z) * 0.5, gap: padX)
+            let overlapX = minArcX - abs(center.x - other.position.x)
             let overlapY = (halfH + oHalfH + padY) - abs(center.y - other.position.y)
             if overlapX > 0.005 && overlapY > 0.005 {
                 return true
@@ -1561,7 +1604,8 @@ final class SpatialWindowManager: ObservableObject {
                 let ohh = effectiveHalfHeightMeters(for: other)
                 let dx = win.position.x - other.position.x
                 let dy = win.position.y - other.position.y
-                let penX = (hw + ohw + dockGapX) - abs(dx)
+                let minArcX = horizontalArcSpacing(halfW1: hw, halfW2: ohw, radialOffset: (win.position.z + other.position.z) * 0.5)
+                let penX = minArcX - abs(dx)
                 let penY = (hh + ohh + dockGapY) - abs(dy)
                 if penX > 0.004 && penY > 0.004 {
                     if penX <= penY {
@@ -1631,7 +1675,11 @@ final class SpatialWindowManager: ObservableObject {
                     continue
                 }
                 let src = windows[i]
-                let sumW = effectiveHalfWidthMeters(for: src) + effectiveHalfWidthMeters(for: parent) + dockGapX
+                let sumW = horizontalArcSpacing(
+                    halfW1: effectiveHalfWidthMeters(for: src),
+                    halfW2: effectiveHalfWidthMeters(for: parent),
+                    radialOffset: parent.position.z
+                )
                 let sumH = effectiveHalfHeightMeters(for: src) + effectiveHalfHeightMeters(for: parent) + dockGapY
                 let expected: SIMD3<Float>
                 switch link.edge {
