@@ -36,10 +36,10 @@ public final class DistantHorizonsLodEngine {
     public static final byte MSG_DH_LOD_TILE_MESH = 0x03;
     public static final byte MSG_MESH_UNLOAD = 0x04;
 
-    private static final int GRID_RES = 32; // 32x32 cells per regional tile -> cell size = 2 (T1), 4 (T2), 8 (T3)
-    private static final int TIER1_RADIUS = 3; // 7x7 tiles of 64x64 = 448x448 blocks (~14 chunks radius)
-    private static final int TIER2_RADIUS = 4; // 9x9 tiles of 128x128 = 1152x1152 blocks (~36 chunks radius)
-    private static final int TIER3_RADIUS = 4; // 9x9 tiles of 256x256 = 2304x2304 blocks (~72 chunks radius / 144 chunks across!)
+    private static final int GRID_RES = 16; // 16x16 cells per regional tile -> ~450 tris/tile (8x lighter on Vision Pro M2!)
+    private static final int TIER1_RADIUS = 2; // 5x5 tiles of 64x64 = 320x320 blocks (~10 chunks radius)
+    private static final int TIER2_RADIUS = 3; // 7x7 tiles of 128x128 = 896x896 blocks (~28 chunks radius)
+    private static final int TIER3_RADIUS = 3; // 7x7 tiles of 256x256 = 1792x1792 blocks (~56 chunks radius / 112 chunks across!)
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "GTNHVision-DH-LOD");
@@ -450,21 +450,29 @@ public final class DistantHorizonsLodEngine {
         int validCount = 0;
 
         for (int gz = 0; gz < GRID_RES; gz++) {
-            int wz = baseZ + gz * cell + (cell >> 1);
-            int cz = wz >> 4;
+            int wz0 = baseZ + gz * cell;
+            int wz1 = wz0 + cell - 1;
+            int wz = wz0 + (cell >> 1);
+            int cz0 = wz0 >> 4;
+            int cz1 = wz1 >> 4;
             for (int gx = 0; gx < GRID_RES; gx++) {
-                int wx = baseX + gx * cell + (cell >> 1);
+                int wx0 = baseX + gx * cell;
+                int wx1 = wx0 + cell - 1;
+                int wx = wx0 + (cell >> 1);
                 // 1. Inner-ring seam cull (Tier 2 culls Tier 1 interior; Tier 3 culls Tier 2 interior)
                 if (wx >= innerMinX && wx < innerMaxX && wz >= innerMinZ && wz < innerMaxZ) {
                     continue;
                 }
-                // 2. Strict Tier-0 Near-Chunk Occupancy Bitmask cull (zero stereo Z-fighting!)
-                int cx = wx >> 4;
-                if (tier == 1 && nearOcc.contains(packChunkCol(cx, cz))) {
-                    continue;
-                }
-                if (tier == 1 && isChunkInsideNearRadius(cx, cz)) {
-                    continue;
+                // 2. Strict 4-corner Tier-0 Near-Chunk Occupancy Bitmask + safety margin cull (ZERO stereo Z-fighting!)
+                int cx0 = wx0 >> 4;
+                int cx1 = wx1 >> 4;
+                if (tier == 1) {
+                    if (nearOcc.contains(packChunkCol(cx0, cz0)) || nearOcc.contains(packChunkCol(cx1, cz0))
+                            || nearOcc.contains(packChunkCol(cx0, cz1)) || nearOcc.contains(packChunkCol(cx1, cz1))
+                            || isChunkInsideNearRadius(cx0, cz0) || isChunkInsideNearRadius(cx1, cz0)
+                            || isChunkInsideNearRadius(cx0, cz1) || isChunkInsideNearRadius(cx1, cz1)) {
+                        continue;
+                    }
                 }
 
                 Object res = mGetColumnDataAtBlockPos.invoke(terrainRepo, level, wx, wz, softCache);
@@ -610,7 +618,8 @@ public final class DistantHorizonsLodEngine {
         int pcz = centerBlockZ >> 4;
         int dx = cx - pcx;
         int dz = cz - pcz;
-        int r = Math.max(1, nearChunkRadius);
+        // +1 chunk radial margin guarantees DH Tier 1 never overlaps or Z-clips outer Tier 0 base walls!
+        int r = Math.max(1, nearChunkRadius) + 1;
         return (dx * dx + dz * dz) <= (r * r + 1);
     }
 

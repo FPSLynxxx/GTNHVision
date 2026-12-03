@@ -66,10 +66,10 @@ struct ImmersiveWorldView: View {
 
     var body: some View {
         RealityView { content, attachments in
-            // 1. 360-degree Procedural Sky Dome (defaults ON for Skybox + topmost Companion window compositing!)
+            // 1. 360-degree Procedural Sky Dome (defaults ON for Skybox + native visionOS topmost Companion compositing!)
+            // NOTE: NEVER attach ModelSortGroup(.planarUIAlwaysBehind) to world/sky meshes — it disables hardware Early-Z!
             let dome = SkyDomeBuilder.makeSkyDomeEntity()
             dome.isEnabled = !sceneManager.usePassthrough
-            dome.components.set(ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0))
             content.add(dome)
             rs.skyDome = dome
 

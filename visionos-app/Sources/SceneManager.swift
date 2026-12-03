@@ -405,10 +405,12 @@ final class SceneManager: ObservableObject {
     private var pendingDhOrder: [DhLodKey] = []
     private var unloadedDhWhileAwaiting: Set<DhLodKey> = []
     private var runningDhTriangleTotal: Int = 0
-    private let maxActiveDhTiles: Int = 140
+    private let maxActiveDhTiles: Int = 80
     private var stockDhLodShader: ShaderGraphMaterial?
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
     private var lastDhFogCenter: SIMD3<Float> = .zero
+    private var lastAtlasBlitSubmitTime: CFTimeInterval = 0
+    private var pendingAtlasBlitWorkItem: DispatchWorkItem? = nil
     private var entityColorBuckets: [SubchunkKey: [UInt32]] = [:]
     private var tintedMaterialCache: [String: RealityKit.Material] = [:]
     private var triangleCounts: [SubchunkKey: Int] = [:]
@@ -1262,6 +1264,38 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    private func commitMirroredAtlasBlit() {
+        guard !isAtlasBlitInFlight,
+              let llt = lowLevelAtlasTexture,
+              let mirror = mirrorAtlasTexture,
+              let queue = metalCommandQueue,
+              let cmdBuf = queue.makeCommandBuffer(),
+              let blit = cmdBuf.makeBlitCommandEncoder() else {
+            return
+        }
+        let dstTex = llt.replace(using: cmdBuf)
+        blit.copy(
+            from: mirror,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: atlasWidthPx, height: atlasHeightPx, depth: 1),
+            to: dstTex,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+        )
+        blit.endEncoding()
+        isAtlasBlitInFlight = true
+        lastAtlasBlitSubmitTime = CACurrentMediaTime()
+        cmdBuf.addCompletedHandler { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onAtlasBlitCompleted()
+            }
+        }
+        cmdBuf.commit()
+    }
+
     /// Blits incremental active-atlas tile patches (`0x0C ATLAS_TILE_PATCH`) onto the live atlas.
     /// FAST PATH (`LowLevelTexture` + `mirrorAtlasTexture`): synchronized non-racing GPU blit with
     /// un-premultiplied sRGB uploads & tiny reusable tile scratch buffer (zero full-atlas CPU copy!).
@@ -1316,29 +1350,25 @@ final class SceneManager: ObservableObject {
                 )
                 updatedAny = true
             }
-            if updatedAny,
-               let cmdBuf = queue.makeCommandBuffer(),
-               let blit = cmdBuf.makeBlitCommandEncoder() {
-                let dstTex = llt.replace(using: cmdBuf)
-                blit.copy(
-                    from: mirror,
-                    sourceSlice: 0,
-                    sourceLevel: 0,
-                    sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: atlasWidthPx, height: atlasHeightPx, depth: 1),
-                    to: dstTex,
-                    destinationSlice: 0,
-                    destinationLevel: 0,
-                    destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-                )
-                blit.endEncoding()
-                isAtlasBlitInFlight = true
-                cmdBuf.addCompletedHandler { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.onAtlasBlitCompleted()
+            if updatedAny {
+                let now = CACurrentMediaTime()
+                let elapsed = now - lastAtlasBlitSubmitTime
+                if elapsed < 0.35 {
+                    // Coalesce rapid animated tile blits so we never spam 16 MB full-atlas GPU copies at 7 Hz!
+                    if pendingAtlasBlitWorkItem == nil {
+                        let delay = max(0.05, 0.35 - elapsed)
+                        let work = DispatchWorkItem { [weak self] in
+                            Task { @MainActor [weak self] in
+                                self?.pendingAtlasBlitWorkItem = nil
+                                self?.commitMirroredAtlasBlit()
+                            }
+                        }
+                        pendingAtlasBlitWorkItem = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
                     }
+                    return
                 }
-                cmdBuf.commit()
+                commitMirroredAtlasBlit()
             }
             return
         }
@@ -1457,7 +1487,7 @@ final class SceneManager: ObservableObject {
     }
 
     func updateDhFogCenter(_ worldSpaceCenter: SIMD3<Float>) {
-        guard simd_distance(worldSpaceCenter, lastDhFogCenter) >= 6.0,
+        guard simd_distance(worldSpaceCenter, lastDhFogCenter) >= 24.0,
               var dhl = stockDhLodShader else { return }
         lastDhFogCenter = worldSpaceCenter
         try? dhl.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
@@ -1516,11 +1546,12 @@ final class SceneManager: ObservableObject {
             let sunElev = sin(angle)
             let dayF = CGFloat(min(max((sunElev + 0.12) / 0.42, 0.0), 1.0))
             let duskF = CGFloat(max(0.0, 1.0 - abs(sunElev) / 0.32))
-            let overcast: CGFloat = weather == .storm ? 0.24 : (weather == .rain || weather == .snow ? 0.14 : 0.0)
+            let overcast: CGFloat = weather == .storm ? 0.10 : (weather == .rain || weather == .snow ? 0.06 : 0.0)
 
-            let r = min(1.0, max(0.32, (0.44 + dayF * 0.56 + duskF * 0.14) * (1.0 - overcast)))
-            let g = min(1.0, max(0.36, (0.48 + dayF * 0.52 - duskF * 0.08) * (1.0 - overcast * 0.92)))
-            let b = min(1.0, max(0.42, (0.66 + dayF * 0.34 - duskF * 0.24) * (1.0 - overcast * 0.78)))
+            // Keep torch-lit indoor bases crisp & readable even at night/storm (0.72..1.00 floor instead of muddy 0.32!)
+            let r = min(1.0, max(0.68, (0.72 + dayF * 0.28 + duskF * 0.08) * (1.0 - overcast)))
+            let g = min(1.0, max(0.70, (0.75 + dayF * 0.25 - duskF * 0.04) * (1.0 - overcast * 0.90)))
+            let b = min(1.0, max(0.76, (0.84 + dayF * 0.16 - duskF * 0.12) * (1.0 - overcast * 0.75)))
             let shade = CGFloat(0.68)
             let dark = CGFloat(0.34)
             let torchEm: Float = Float(0.46 - dayF * 0.24)
@@ -1817,7 +1848,6 @@ final class SceneManager: ObservableObject {
             entity.position = subPos
             entity.isEnabled = Int(key.cy) <= maxSubchunkY
             entity.components.set(InputTargetComponent())
-            entity.components.set(ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0))
             layerParent(for: key.layer).addChild(entity)
             entities[key] = entity
             targetEntity = entity
@@ -2028,7 +2058,6 @@ final class SceneManager: ObservableObject {
         } else {
             let entity = ModelEntity(mesh: mesh, materials: [mat])
             entity.position = tilePos
-            entity.components.set(ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0))
             dhLodRoot.addChild(entity)
             dhEntities[key] = entity
         }

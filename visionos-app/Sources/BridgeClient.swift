@@ -356,7 +356,13 @@ final class BridgeClient: ObservableObject {
             }
         case .telemetryTick:
             if let tick = try? jsonDecoder.decode(TelemetryTick.self, from: payload) {
-                telemetry = tick
+                if telemetry?.world != tick.world
+                    || telemetry?.dimName != tick.dimName
+                    || telemetry?.nearSubchunks != tick.nearSubchunks
+                    || telemetry?.dhTiles != tick.dhTiles
+                    || abs((telemetry?.tps ?? -1) - tick.tps) >= 0.2 {
+                    telemetry = tick
+                }
                 if abs(tpsDisplay - tick.tps) >= 0.1 {
                     tpsDisplay = tick.tps
                 }

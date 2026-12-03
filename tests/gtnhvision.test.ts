@@ -678,12 +678,13 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
     const dhJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "DistantHorizonsLodEngine.java"), "utf8");
 
-    // 1. Immersive defaults to Skybox + topmost Companion compositing
+    // 1. Immersive defaults to Skybox + native topmost Companion compositing (NEVER planarUIAlwaysBehind on world/sky!)
     expect(appSwift).toContain("immersionStyle: ImmersionStyle = .progressive(0.0...1.0, initialAmount: 1.0)");
     expect(appSwift).toContain(".upperLimbVisibility(.visible)");
     expect(smSwift).toContain("@Published var usePassthrough: Bool = false");
-    expect(smSwift).toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0)");
-    expect(immSwift).toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0)");
+    expect(smSwift).not.toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind");
+    expect(immSwift).not.toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind");
+    expect(smSwift).toContain("commitMirroredAtlasBlit");
 
     // 2. Phase 3 DH shader, 0x03 wire decoder, LRU renderer & Java multi-ring engine
     expect(usda).toContain('def Material "StockDhLod"');

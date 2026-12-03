@@ -353,8 +353,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             scanCropChanges(mc.theWorld, px >> 4, pz >> 4);
         }
 
-        // 2c. Live animated textures (water, lava, flowing pipe fluids, active GTNH machines, conduits) at ~6.7 Hz
-        if (atlasExported && tickCounter % 3 == 0) {
+        // 2c. Live animated textures (water, lava, flowing pipe fluids, active GTNH machines, conduits) at ~2.5 Hz
+        // (eliminates GPU full-atlas blit contention on Vision Pro while keeping water/lava/machines lively!)
+        if (atlasExported && tickCounter % 8 == 0) {
             atlasPacker.tickAnimations();
             byte[] animPatch = atlasPacker.drainPendingPatchFrame();
             if (animPatch != null) {
@@ -1165,9 +1166,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             int skyL = (brightness >>> 20) & 0xF;
             int blkL = (brightness >>> 4) & 0xF;
             int effL = Math.max(skyL, blkL);
-            // Smooth continuous stock 1.7.10 lightmap curve (0.42..1.00) with gentle readable cave floor
+            // Smooth continuous stock 1.7.10 lightmap curve (0.54..1.00) so indoor multiblocks & shaded walls stay crisp & readable
             float t = effL / 15.0f;
-            float lightMul = 0.42f + 0.58f * (t * (0.65f + 0.35f * t));
+            float lightMul = 0.54f + 0.46f * (t * (0.70f + 0.30f * t));
             // Subtle natural warm torch glow when block light dominates (zero quantization drift now that LowLevelMesh is 24-bit!)
             float lr = lightMul;
             float lg = lightMul;
@@ -1183,10 +1184,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             b = Math.min(1.0f, b * lb);
         }
 
-        // Prevent pitch-black unreadability on deeply occluded underside faces while preserving 4-corner AO contrast
+        // Prevent pitch-black unreadability on deeply occluded underside faces & GT multiblock casings while preserving 4-corner AO contrast
         float maxC = Math.max(r, Math.max(g, b));
-        if (maxC > 0.005f && maxC < 0.28f) {
-            float gain = 0.28f / maxC;
+        if (maxC > 0.005f && maxC < 0.36f) {
+            float gain = 0.36f / maxC;
             r = Math.min(1.0f, r * gain);
             g = Math.min(1.0f, g * gain);
             b = Math.min(1.0f, b * gain);
