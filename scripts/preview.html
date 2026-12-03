@@ -6,17 +6,19 @@
 <title>GTNH Vision — 1:1 visionOS Browser Preview</title>
 <style>
   :root {
-    --glass-bg: rgba(28, 30, 38, 0.62);
-    --glass-border: rgba(255, 255, 255, 0.16);
+    --glass-bg: rgba(20, 25, 38, 0.72);
+    --glass-border: rgba(255, 255, 255, 0.18);
     --glass-blur: blur(22px) saturate(165%);
     --text-primary: #f5f7fb;
     --text-secondary: rgba(235, 240, 250, 0.65);
+    --accent-cyan: #00e5ff;
     --accent-blue: #2f80ff;
     --accent-indigo: #5e5ce6;
     --accent-orange: #ff9f0a;
     --accent-purple: #bf5af2;
     --accent-teal: #30b0c7;
     --accent-red: #ff453a;
+    --accent-green: #30d158;
   }
   * { box-sizing: border-box; user-select: none; }
   html, body {
@@ -37,85 +39,317 @@
     height: 100%;
   }
 
-  /* Top-front Perf Pill (1:1 with DioramaView.swift topFront ornament) */
-  #perf-pill {
+  /* Glowing cyan 3D tether overlay for pinned 3D machine cards */
+  #tether-overlay {
     position: fixed;
-    top: 16px;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 15;
+  }
+
+  /* Glowing cyan magnetic snap preview bar */
+  #snap-preview {
+    position: fixed;
+    display: none;
+    background: rgba(0, 229, 255, 0.92);
+    border-radius: 999px;
+    box-shadow: 0 0 18px rgba(0, 229, 255, 0.85);
+    pointer-events: none;
+    z-index: 95;
+  }
+
+  /* Top-Center Compact HUD Status Bar (1:1 with SpatialWindowRig.statusBarRoot) */
+  #status-bar-root {
+    position: fixed;
+    top: 14px;
     left: 50%;
     transform: translateX(-50%);
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 8px 16px;
+    gap: 10px;
+    z-index: 55;
+    pointer-events: none;
+  }
+  .hud-strip {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 44px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: var(--glass-bg);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    border: 1.2px solid rgba(0, 229, 255, 0.48);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  /* Bottom-Center Spatial Dock Pill (1:1 with SpatialDockPillView) */
+  #spatial-dock-pill {
+    position: fixed;
+    bottom: 34px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
     border-radius: 999px;
     background: var(--glass-bg);
     backdrop-filter: var(--glass-blur);
     -webkit-backdrop-filter: var(--glass-blur);
     border: 1px solid var(--glass-border);
-    box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
     font-size: 12px;
     font-variant-numeric: tabular-nums;
-    z-index: 20;
+    z-index: 60;
     white-space: nowrap;
   }
   .status-dot {
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
-    background: #ff9f0a;
-    box-shadow: 0 0 8px rgba(255,159,10,0.8);
+    background: var(--accent-orange);
+    box-shadow: 0 0 8px rgba(255, 159, 10, 0.8);
+    flex-shrink: 0;
   }
   .status-dot.connected {
-    background: #30d158;
-    box-shadow: 0 0 8px rgba(48,209,88,0.8);
+    background: var(--accent-green);
+    box-shadow: 0 0 8px rgba(48, 209, 88, 0.8);
   }
   .pill-sep {
     width: 1px;
-    height: 14px;
-    background: rgba(255,255,255,0.2);
+    height: 18px;
+    background: rgba(255, 255, 255, 0.22);
   }
+  .dock-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.10);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease, transform 0.08s ease;
+  }
+  .dock-btn:hover { background: rgba(255, 255, 255, 0.20); }
+  .dock-btn.active { background: rgba(47, 128, 255, 0.82); border-color: rgba(120, 180, 255, 0.45); }
+  .dock-btn.minimized { background: rgba(0, 229, 255, 0.28); border-color: rgba(0, 229, 255, 0.55); }
+  .dock-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent-orange);
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  .dock-min-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-cyan);
+  }
+  .dock-menu-wrap {
+    position: relative;
+  }
+  .dock-dropdown {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    right: 0;
+    min-width: 170px;
+    padding: 6px;
+    border-radius: 14px;
+    background: rgba(18, 22, 34, 0.94);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    display: none;
+    flex-direction: column;
+    gap: 4px;
+    z-index: 80;
+  }
+  .dock-dropdown.open { display: flex; }
+  .dock-dropdown button {
+    width: 100%;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 9px;
+    font-size: 12px;
+    background: transparent;
+    border: none;
+  }
+  .dock-dropdown button:hover { background: rgba(255, 255, 255, 0.14); }
+  .dock-dropdown button.danger-item { color: #ff6961; }
 
-  /* Detached Liquid Glass ControlPanel (1:1 with ControlPanelView.swift + DiscordWrapper scaling) */
-  #control-panel-shell {
+  /* Managed Liquid Glass Spatial Window Chrome (1:1 with SpatialWindowChrome.swift) */
+  .spatial-window {
     position: fixed;
-    top: 68px;
-    left: 20px;
-    width: 310px;
-    min-width: 240px;
-    max-width: 540px;
-    resize: both;
-    overflow: hidden;
-    border-radius: 26px;
+    border-radius: 22px;
     background: var(--glass-bg);
     backdrop-filter: var(--glass-blur);
     -webkit-backdrop-filter: var(--glass-blur);
     border: 1px solid var(--glass-border);
-    box-shadow: 0 18px 48px rgba(0,0,0,0.45);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48);
+    overflow: hidden;
+    transform-origin: top left;
     z-index: 30;
   }
-  #control-panel {
-    width: 310px;
-    padding: 18px;
+  .spatial-window.docked {
+    border-color: rgba(0, 229, 255, 0.55);
+    border-width: 1.5px;
+  }
+  .spatial-window.tab-merge-target {
+    border-color: var(--accent-cyan);
+    border-width: 2.5px;
+    box-shadow: 0 0 26px rgba(0, 229, 255, 0.45);
+  }
+  .spatial-window-inner {
     display: flex;
     flex-direction: column;
-    gap: 12px;
     transform-origin: top left;
   }
-  .panel-header {
+  .win-titlebar {
+    height: 42px;
+    padding: 0 10px 0 12px;
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.06);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
     cursor: grab;
-    padding-bottom: 2px;
+    flex-shrink: 0;
   }
-  .panel-header:active { cursor: grabbing; }
-  .panel-title {
+  .win-titlebar:active { cursor: grabbing; }
+  .win-title-text {
+    font-size: 13px;
+    font-weight: 700;
+    color: #fff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .win-tab-strip {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-weight: 700;
-    font-size: 14px;
+    gap: 4px;
+    overflow: hidden;
   }
+  .win-tab-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.85);
+    cursor: pointer;
+    border: none;
+  }
+  .win-tab-pill.active {
+    background: var(--accent-cyan);
+    color: #061018;
+  }
+  .win-tab-pop {
+    font-size: 10px;
+    opacity: 0.8;
+    cursor: pointer;
+    padding: 0 2px;
+  }
+  .win-spacer { flex: 1; min-width: 4px; }
+  .win-chrome-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 26px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 999px;
+    border: none;
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .win-chrome-btn:hover { background: rgba(255, 255, 255, 0.24); }
+  .win-chrome-btn.close-btn { background: rgba(255, 69, 58, 0.30); }
+  .win-chrome-btn.close-btn:hover { background: rgba(255, 69, 58, 0.65); }
+  .win-chrome-btn.cyan-btn { background: rgba(0, 229, 255, 0.20); color: var(--accent-cyan); }
+  .win-body {
+    flex: 1;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .win-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .win-scroll::-webkit-scrollbar { width: 5px; }
+  .win-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 999px; }
+
+  /* Dual bottom-left & bottom-right curved corner resize handles */
+  .resize-handle {
+    position: absolute;
+    bottom: 3px;
+    width: 22px;
+    height: 22px;
+    z-index: 12;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.55;
+    transition: opacity 0.12s ease;
+  }
+  .resize-handle:hover { opacity: 1; }
+  .resize-handle.br { right: 3px; cursor: nwse-resize; }
+  .resize-handle.bl { left: 3px; cursor: nesw-resize; }
+  .resize-handle svg { width: 14px; height: 14px; stroke: #fff; stroke-width: 2.4; fill: none; stroke-linecap: round; }
+  .resize-handle:hover svg { stroke: var(--accent-cyan); }
+
+  .tab-merge-badge {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    background: rgba(0, 229, 255, 0.08);
+    z-index: 15;
+  }
+  .spatial-window.tab-merge-target .tab-merge-badge { display: flex; }
+  .tab-merge-badge span {
+    background: var(--accent-cyan);
+    color: #061018;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 6px 12px;
+    border-radius: 999px;
+    box-shadow: 0 4px 16px rgba(0, 229, 255, 0.5);
+  }
+
   .section-label {
     font-size: 11px;
     font-weight: 700;
@@ -125,57 +359,40 @@
   }
   .divider {
     height: 1px;
-    background: rgba(255,255,255,0.12);
+    background: rgba(255, 255, 255, 0.12);
     width: 100%;
+    flex-shrink: 0;
   }
   input[type="text"] {
     width: 100%;
     padding: 8px 10px;
     border-radius: 10px;
-    border: 1px solid rgba(255,255,255,0.18);
-    background: rgba(0,0,0,0.32);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(0, 0, 0, 0.34);
     color: #fff;
     font-size: 13px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     outline: none;
     user-select: text;
   }
-  input[type="text"]:focus {
-    border-color: var(--accent-blue);
-  }
-  .row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-  .grid-2 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  .grid-3 {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 6px;
-  }
-  .grid-4 {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 6px;
-  }
+  input[type="text"]:focus { border-color: var(--accent-blue); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
   button {
-    border: 1px solid rgba(255,255,255,0.12);
-    border-radius: 12px;
-    padding: 9px 10px;
-    background: rgba(255,255,255,0.12);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 11px;
+    padding: 8px 10px;
+    background: rgba(255, 255, 255, 0.12);
     color: #fff;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     transition: background 0.12s ease, transform 0.08s ease;
     white-space: nowrap;
   }
-  button:hover { background: rgba(255,255,255,0.22); }
+  button:hover { background: rgba(255, 255, 255, 0.22); }
   button:active { transform: scale(0.97); }
   button.primary { background: var(--accent-blue); border-color: transparent; }
   button.danger { background: var(--accent-red); border-color: transparent; }
@@ -183,7 +400,8 @@
   button.orange { background: var(--accent-orange); border-color: transparent; }
   button.purple { background: var(--accent-purple); border-color: transparent; }
   button.teal { background: var(--accent-teal); border-color: transparent; }
-  button.small { padding: 6px 8px; font-size: 11.5px; border-radius: 9px; }
+  button.cyan { background: rgba(0, 229, 255, 0.24); border-color: rgba(0, 229, 255, 0.55); color: #e8fcff; }
+  button.small { padding: 5px 8px; font-size: 11px; border-radius: 8px; }
 
   .footer-stats {
     display: flex;
@@ -193,11 +411,102 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* WAILA Inspector Body (scale-to-fit with zero scrolling) */
+  .inspector-body {
+    flex: 1;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    height: 100%;
+  }
+  .inspector-stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    min-height: 0;
+  }
+  .inspector-stage img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    image-rendering: crisp-edges;
+    image-rendering: pixelated;
+  }
+  .inspector-status {
+    font-size: 12px;
+    color: var(--text-secondary);
+    text-align: center;
+    padding: 10px;
+  }
+
+  /* Machine Alerts List (1:1 with AlertsWindowView.swift) */
+  .alert-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .alert-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .alert-dot.fault { background: var(--accent-red); box-shadow: 0 0 8px rgba(255, 69, 58, 0.7); }
+  .alert-dot.maintenance { background: var(--accent-orange); box-shadow: 0 0 8px rgba(255, 159, 10, 0.7); }
+  .alert-meta { flex: 1; min-width: 0; }
+  .alert-label { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .alert-detail { font-size: 10.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+
+  /* 3D World-Pinned Machine Monitor Cards */
+  .pinned-3d-card {
+    position: fixed;
+    width: 300px;
+    border-radius: 18px;
+    background: rgba(16, 22, 34, 0.84);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    border: 1.5px solid rgba(0, 229, 255, 0.62);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    overflow: hidden;
+    transform: translate(-50%, -100%);
+    z-index: 25;
+  }
+  .pinned-3d-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    background: rgba(0, 229, 255, 0.12);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11.5px;
+    font-weight: 700;
+  }
+  .pinned-3d-body {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: center;
+  }
+  .pinned-3d-body img {
+    max-width: 280px;
+    max-height: 155px;
+    object-fit: contain;
+    image-rendering: crisp-edges;
+    image-rendering: pixelated;
+  }
+
   /* Optional Atlas Inspector Drawer */
   #atlas-modal {
     position: fixed;
     right: 20px;
-    bottom: 20px;
+    bottom: 92px;
     width: 340px;
     padding: 12px;
     border-radius: 18px;
@@ -207,7 +516,7 @@
     display: none;
     flex-direction: column;
     gap: 8px;
-    z-index: 40;
+    z-index: 70;
   }
   #atlas-modal img {
     width: 100%;
@@ -219,134 +528,68 @@
   }
   #help-hint {
     position: fixed;
-    bottom: 14px;
+    bottom: 8px;
     left: 50%;
     transform: translateX(-50%);
-    font-size: 11.5px;
-    color: rgba(255,255,255,0.55);
-    background: rgba(0,0,0,0.35);
-    padding: 5px 12px;
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.52);
+    background: rgba(0, 0, 0, 0.36);
+    padding: 3px 12px;
     border-radius: 999px;
     pointer-events: none;
     z-index: 10;
+    white-space: nowrap;
   }
 </style>
 </head>
 <body>
 
 <div id="viewport"></div>
+<svg id="tether-overlay"></svg>
+<div id="pinned-3d-layer"></div>
+<div id="snap-preview"></div>
+<div id="status-bar-root"></div>
+<div id="windows-layer"></div>
 
-<!-- Top-Front Perf Pill -->
-<div id="perf-pill">
-  <span class="status-dot" id="pill-dot"></span>
-  <span id="pill-world">GTNH Vision</span>
+<!-- Bottom-Center Spatial Dock Pill (1:1 with SpatialDockPillView.swift) -->
+<div id="spatial-dock-pill">
+  <span class="status-dot" id="dock-dot"></span>
+  <span id="dock-fps" style="font-weight:700;color:rgba(255,255,255,0.88);">0 fps</span>
   <span class="pill-sep"></span>
-  <span id="pill-fps">0 fps · 0.0ms</span>
-  <span class="pill-sep"></span>
-  <span id="pill-meshes">0 meshes · 0k tris</span>
-  <span class="pill-sep"></span>
-  <span id="pill-scale">Scale: 100% (310x0)</span>
-</div>
+  <button class="dock-btn" id="dock-btn-controls">⚙ Controls</button>
+  <button class="dock-btn" id="dock-btn-inspector">⬡ WAILA</button>
+  <button class="dock-btn" id="dock-btn-alerts">
+    <span>⚠ Alerts</span>
+    <span class="dock-badge" id="dock-alert-badge" style="display:none;">0</span>
+  </button>
 
-<!-- Detached Liquid Glass ControlPanel -->
-<div id="control-panel-shell">
-  <div id="control-panel">
-    <div class="panel-header" id="panel-drag-handle">
-      <div class="panel-title">
-        <span class="status-dot" id="panel-dot"></span>
-        <span id="panel-world">GTNH Vision</span>
-      </div>
-      <span id="panel-fps" style="font-size:11.5px;color:var(--text-secondary);">0 fps</span>
-    </div>
+  <div class="dock-menu-wrap" id="dock-pins-wrap" style="display:none;">
+    <button class="dock-btn" id="dock-btn-pins" style="color:var(--accent-cyan);">
+      📍 <span id="dock-pins-count">0</span>
+    </button>
+    <div class="dock-dropdown" id="dock-pins-menu"></div>
+  </div>
 
-    <!-- Section 1: Bridge Connection -->
-    <div class="section-label">GTNH Bridge</div>
-    <input id="host-input" type="text" value="127.0.0.1:8765" placeholder="Host:Port" />
-    <div class="row">
-      <button id="btn-connect" class="primary" style="flex:1">⚡ Connect</button>
-      <button id="btn-atlas" class="small" title="Inspect stitched TextureMap PNG">Atlas</button>
-    </div>
-
-    <div class="divider"></div>
-
-    <!-- Section 2: 1:1 Space Toggle -->
-    <div class="row">
-      <button id="btn-mode" class="indigo" style="flex:1">🥽 1:1 Space</button>
-      <button id="btn-reset" style="width:90px">Reset</button>
-    </div>
-
-    <div class="divider"></div>
-
-    <!-- Section 3: Lighting & Sky -->
-    <div class="row" style="justify-content:space-between">
-      <span class="section-label">Lighting &amp; Sky</span>
-      <button id="btn-shadows" class="small teal">Shadows: On</button>
-    </div>
-    <div class="grid-3">
-      <button class="tod-btn orange" data-tod="Day">Day</button>
-      <button class="tod-btn" data-tod="Sunset">Sunset</button>
-      <button class="tod-btn" data-tod="Night">Night</button>
-    </div>
-
-    <div class="divider"></div>
-
-    <!-- Section 4: X-Ray Filters -->
-    <div class="section-label">X-Ray Filter</div>
-    <div class="grid-2">
-      <button class="xray-btn primary" data-xray="All">All</button>
-      <button class="xray-btn" data-xray="EU Power">EU Power</button>
-      <button class="xray-btn" data-xray="GT Pipes">GT Pipes</button>
-      <button class="xray-btn" data-xray="AE2">AE2</button>
-    </div>
-
-    <div class="divider"></div>
-
-    <!-- Section 5: Y-Slice -->
-    <div class="row" style="justify-content:space-between">
-      <span class="section-label">Y-Slice</span>
-      <span id="yslice-label" style="font-size:12.5px;font-weight:700;font-variant-numeric:tabular-nums;">Y ≤ 256</span>
-    </div>
-    <div class="grid-2">
-      <button id="btn-yminus">−16</button>
-      <button id="btn-yplus">+16</button>
-    </div>
-    <div class="grid-4">
-      <button class="ypreset-btn small" data-y="3">64</button>
-      <button class="ypreset-btn small" data-y="4">80</button>
-      <button class="ypreset-btn small" data-y="6">112</button>
-      <button class="ypreset-btn small purple" data-y="15">All</button>
-    </div>
-
-    <div class="footer-stats">
-      <span id="footer-meshes">0 meshes · 0k tris</span>
-      <span id="footer-tps">20.0 TPS</span>
+  <div class="dock-menu-wrap">
+    <button class="dock-btn" id="dock-btn-presets" title="Layout presets">▦</button>
+    <div class="dock-dropdown" id="dock-presets-menu">
+      <button data-preset="default">◫ Default Layout</button>
+      <button data-preset="factory">▦ Factory Monitor</button>
+      <button data-preset="minimal">▬ Minimal HUD</button>
     </div>
   </div>
 </div>
 
-<!-- Captured WAILA tooltip PNG; viewer controls stay outside the image. -->
-<div id="inspector-card" style="display:none; position:fixed; top:20px; right:20px; max-width:calc(100vw - 40px); z-index:45; color:white;">
-  <div id="insp-viewport" style="max-width:calc(100vw - 40px); max-height:calc(100vh - 120px); overflow:auto;">
-    <img id="insp-image" alt="WAILA tooltip" draggable="false" style="display:none; max-width:none; image-rendering:crisp-edges; image-rendering:pixelated;" />
-    <div id="insp-status" style="display:none; padding:10px 12px; font:13px/18px monospace; background:#1a1a1a; border:1px solid #333; border-radius:6px;"></div>
-  </div>
-  <div style="display:flex; align-items:center; justify-content:flex-end; gap:12px; margin-top:12px;">
-    <span id="insp-coordinates" style="flex:1; font:12px monospace;"></span>
-    <button id="insp-fly" style="min-width:48px; min-height:48px;">Fly Here (1:1)</button>
-    <button id="insp-close" aria-label="Close inspector" style="width:48px; height:48px;">✕</button>
-  </div>
-</div>
-
-<!-- Raw Atlas Inspector -->
+<!-- Raw Active Atlas Inspector -->
 <div id="atlas-modal">
   <div class="row" style="justify-content:space-between">
-    <span class="section-label" id="atlas-info">Stitched Atlas (waiting...)</span>
+    <span class="section-label" id="atlas-info">Active Atlas (waiting...)</span>
     <button id="btn-atlas-close" class="small">Close</button>
   </div>
   <img id="atlas-preview-img" alt="Atlas preview" />
 </div>
 
-<div id="help-hint">Tabletop: Left-drag orbit · Right-drag pan · Scroll zoom &nbsp;|&nbsp; 1:1 Space: WASD + Space/Shift fly · Drag look</div>
+<div id="help-hint">Tabletop: Drag orbit · Right-drag pan · Scroll zoom · Click block = WAILA &nbsp;|&nbsp; 1:1 Space: WASD + Space/Shift fly · Drag title to snap/tab windows</div>
 
 <script type="importmap">
 {
@@ -368,7 +611,7 @@ const container = document.getElementById('viewport');
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.shadowMap.enabled = true;
+renderer.shadowMap.enabled = false;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 container.appendChild(renderer.domElement);
@@ -382,21 +625,15 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.target.set(0, 0, 0);
 
-// Tabletop pedestal baseplate (matches .volumeBaseplateVisibility(.visible))
-const baseplateGeo = new THREE.CylinderGeometry(0.68, 0.70, 0.015, 48);
-const baseplateMat = new THREE.MeshStandardMaterial({
-  color: 0x222836,
-  roughness: 0.5,
-  metalness: 0.1,
-  transparent: true,
-  opacity: 0.45
-});
-const baseplate = new THREE.Mesh(baseplateGeo, baseplateMat);
+// Tabletop pedestal baseplate
+const baseplate = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.68, 0.70, 0.015, 48),
+  new THREE.MeshStandardMaterial({ color: 0x222836, roughness: 0.5, metalness: 0.1, transparent: true, opacity: 0.45 })
+);
 baseplate.position.y = -0.35;
 baseplate.receiveShadow = true;
 scene.add(baseplate);
 
-// World Root & Containers
 const worldRoot = new THREE.Group();
 scene.add(worldRoot);
 
@@ -407,147 +644,14 @@ const alertBeamGeo = new THREE.BoxGeometry(0.24, 6.0, 0.24);
 const alertDiamondGeo = new THREE.OctahedronGeometry(0.55, 0);
 const alertFaultMat = new THREE.MeshBasicMaterial({ color: 0xff3b30, transparent: true, opacity: 0.9 });
 const alertMaintMat = new THREE.MeshBasicMaterial({ color: 0xff9f0a, transparent: true, opacity: 0.9 });
-let currentAlerts = [];
 
-// Glowing cyan 3D selection highlight cube for Click-to-Inspect
+// Glowing cyan 3D selection highlight cube
 const selectionBox = new THREE.Mesh(
   new THREE.BoxGeometry(1.06, 1.06, 1.06),
   new THREE.MeshBasicMaterial({ color: 0x00e0ff, transparent: true, opacity: 0.32, depthWrite: false })
 );
 selectionBox.visible = false;
 worldRoot.add(selectionBox);
-let currentInspected = null;
-let inspectStreamActive = false;
-const inspectorCard = document.getElementById('inspector-card');
-const inspectorImage = document.getElementById('insp-image');
-const inspectorStatus = document.getElementById('insp-status');
-
-function sendInspectMessage(message) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const payload = new TextEncoder().encode(JSON.stringify(message));
-  const frame = new Uint8Array(5 + payload.length);
-  const dv = new DataView(frame.buffer);
-  dv.setUint8(0, 0x08);
-  dv.setUint32(1, payload.length, true);
-  frame.set(payload, 5);
-  ws.send(frame.buffer);
-}
-
-function sendInspectRequest(fx, fy, fz) {
-  // A new target replaces the active tooltip stream; no cancel is sent.
-  inspectStreamActive = true;
-  sendInspectMessage({ dim: 0, fx, fy, fz });
-}
-
-function dismissInspector() {
-  if (inspectStreamActive) sendInspectMessage({ cancel: true });
-  inspectStreamActive = false;
-  showInspectorCard(null);
-}
-
-// Scale-to-fit with crisp pixel-art rendering and zero scrolling (1:1 with InspectorCardView.swift)
-function layoutInspectorImage() {
-  const w = Number(inspectorImage.dataset.width), h = Number(inspectorImage.dataset.height);
-  if (!(w > 0 && h > 0)) return;
-  const maxW = Math.min(480, window.innerWidth - 48);
-  const maxH = Math.min(280, window.innerHeight - 140);
-  const scale = Math.min(maxW / w, maxH / h, 3.0);
-  inspectorImage.style.width = `${Math.max(1, Math.round(w * scale))}px`;
-  inspectorImage.style.height = `${Math.max(1, Math.round(h * scale))}px`;
-}
-window.addEventListener('resize', layoutInspectorImage);
-
-function showInspectorCard(r) {
-  currentInspected = r;
-  if (!r) {
-    inspectorCard.style.display = 'none';
-    inspectorImage.style.display = 'none';
-    inspectorImage.removeAttribute('src');
-    selectionBox.visible = false;
-    return;
-  }
-  selectionBox.position.set(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z);
-  selectionBox.visible = true;
-  document.getElementById('insp-coordinates').textContent = `${r.x}, ${r.y}, ${r.z}`;
-  const w = r.wailaImageWidth, h = r.wailaImageHeight;
-  const hasImage = typeof r.wailaImage === 'string' && r.wailaImage.length > 0
-    && Number.isInteger(w) && w > 0 && Number.isInteger(h) && h > 0;
-  if (hasImage) {
-    const src = `data:image/png;base64,${r.wailaImage}`;
-    if (inspectorImage.getAttribute('src') !== src) inspectorImage.src = src;
-    inspectorImage.dataset.width = w;
-    inspectorImage.dataset.height = h;
-    layoutInspectorImage();
-    inspectorImage.style.display = 'block';
-    inspectorStatus.style.display = 'none';
-  } else {
-    inspectorImage.style.display = 'none';
-    inspectorImage.removeAttribute('src');
-    inspectorStatus.textContent = r.wailaError
-      ? `WAILA tooltip unavailable: ${r.wailaError}`
-      : (r.wailaImage ? 'WAILA tooltip unavailable: image dimensions missing' : 'Waiting for WAILA tooltip…');
-    inspectorStatus.style.display = 'block';
-  }
-  document.getElementById('insp-fly').style.display = state.isImmersive ? 'block' : 'none';
-  inspectorCard.style.display = 'block';
-}
-document.getElementById('insp-fly').onclick = () => {
-  if (!currentInspected || !state.isImmersive) return;
-  const r = currentInspected;
-  const target = worldRoot.localToWorld(new THREE.Vector3(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z));
-  controls.target.copy(target);
-  camera.position.copy(target).add(new THREE.Vector3(0, 1.5, 3));
-  controls.update();
-};
-document.getElementById('insp-close').onclick = dismissInspector;
-window.addEventListener('pagehide', () => {
-  if (inspectStreamActive) sendInspectMessage({ cancel: true });
-});
-
-const raycaster = new THREE.Raycaster();
-let downPos = null;
-renderer.domElement.addEventListener('pointerdown', (e) => {
-  if (e.button === 0) downPos = { x: e.clientX, y: e.clientY };
-});
-renderer.domElement.addEventListener('pointerup', (e) => {
-  if (!downPos || e.button !== 0) return;
-  const dist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
-  downPos = null;
-  if (dist > 5) return; // Ignore orbit drags
-  const rect = renderer.domElement.getBoundingClientRect();
-  const ndc = new THREE.Vector2(
-    ((e.clientX - rect.left) / rect.width) * 2 - 1,
-    -((e.clientY - rect.top) / rect.height) * 2 + 1
-  );
-  raycaster.setFromCamera(ndc, camera);
-  const targets = Array.from(state.meshes.values()).map(m => m.mesh).filter(m => m.visible);
-  const hits = raycaster.intersectObjects(targets, false);
-  if (hits.length > 0) {
-    const localPt = worldRoot.worldToLocal(hits[0].point.clone());
-    sendInspectRequest(localPt.x + state.origin.x, localPt.y + state.origin.y, localPt.z + state.origin.z);
-  } else {
-    dismissInspector();
-  }
-});
-
-function updateAlertBeacons(alerts) {
-  currentAlerts = Array.isArray(alerts) ? alerts : [];
-  while (alertBeaconsGroup.children.length > 0) {
-    alertBeaconsGroup.remove(alertBeaconsGroup.children[0]);
-  }
-  for (const a of currentAlerts) {
-    const mat = a.severity === 'fault' ? alertFaultMat : alertMaintMat;
-    const g = new THREE.Group();
-    g.position.set(a.x + 0.5 - state.origin.x, a.y + 1.0 - state.origin.y, a.z + 0.5 - state.origin.z);
-    const beam = new THREE.Mesh(alertBeamGeo, mat);
-    beam.position.y = 3.0;
-    g.add(beam);
-    const diamond = new THREE.Mesh(alertDiamondGeo, mat);
-    diamond.position.y = 6.6;
-    g.add(diamond);
-    alertBeaconsGroup.add(g);
-  }
-}
 
 // Lighting (Day / Sunset / Night + Shadows)
 const hemiLight = new THREE.HemisphereLight(0xdbe8ff, 0x2a2d36, 0.85);
@@ -555,22 +659,21 @@ scene.add(hemiLight);
 
 const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
 sunLight.position.set(12, 22, 10);
-sunLight.castShadow = true;
+sunLight.castShadow = false;
 sunLight.shadow.mapSize.set(2048, 2048);
 sunLight.shadow.camera.near = 0.5;
 sunLight.shadow.camera.far = 120;
-const d = 32;
-sunLight.shadow.camera.left = -d;
-sunLight.shadow.camera.right = d;
-sunLight.shadow.camera.top = d;
-sunLight.shadow.camera.bottom = -d;
+const sd = 32;
+sunLight.shadow.camera.left = -sd;
+sunLight.shadow.camera.right = sd;
+sunLight.shadow.camera.top = sd;
+sunLight.shadow.camera.bottom = -sd;
 sunLight.shadow.bias = -0.0005;
 scene.add(sunLight);
 
-// 360-degree Procedural Sky Dome (1:1 with SkyDomeBuilder.swift)
-const skyGeo = new THREE.SphereGeometry(450, 32, 16);
+// 360-degree Procedural Sky Dome
 const skyMat = new THREE.MeshBasicMaterial({ side: THREE.BackSide, depthWrite: false });
-const skyDome = new THREE.Mesh(skyGeo, skyMat);
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(450, 32, 16), skyMat);
 skyDome.visible = false;
 scene.add(skyDome);
 
@@ -594,7 +697,7 @@ function makeSkyTexture(tod) {
           r = mix(0.74, 0.30, t); g = mix(0.86, 0.58, t); b = mix(0.98, 0.98, t);
           const du = Math.min(Math.abs(u - 0.25), 1 - Math.abs(u - 0.25));
           const dist = Math.hypot(du * 2, elev - 0.45);
-          if (dist < 0.08) { const s = 1 - dist / 0.08; r = Math.min(1, r + s*0.65); g = Math.min(1, g + s*0.58); b = Math.min(1, b + s*0.35); }
+          if (dist < 0.08) { const s = 1 - dist / 0.08; r = Math.min(1, r + s * 0.65); g = Math.min(1, g + s * 0.58); b = Math.min(1, b + s * 0.35); }
         } else {
           const t = Math.pow(down, 0.6);
           r = mix(0.68, 0.22, t); g = mix(0.78, 0.28, t); b = mix(0.90, 0.36, t);
@@ -619,7 +722,7 @@ function makeSkyTexture(tod) {
         }
       }
       const i = (y * w + x) * 4;
-      img.data[i] = r * 255; img.data[i+1] = g * 255; img.data[i+2] = b * 255; img.data[i+3] = 255;
+      img.data[i] = r * 255; img.data[i + 1] = g * 255; img.data[i + 2] = b * 255; img.data[i + 3] = 255;
     }
   }
   ctx.putImageData(img, 0, 0);
@@ -628,17 +731,17 @@ function makeSkyTexture(tod) {
   return tex;
 }
 
-// Shared Materials (1:1 with SceneManager.swift + alphaTest 0.5 cutout + real per-vertex RGB tints!)
+// Shared Materials (1:1 parity with SceneManager.swift solid PBR + double-sided cutout/translucent/emissive)
 const mats = {
-  opaque: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
+  opaque: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, vertexColors: true }),
   cutout: new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.0, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
-  shaded: new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
-  torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, alphaTest: 0.5, vertexColors: true, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
-  dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, alphaTest: 0.5, vertexColors: true }),
-  emissive: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true }),
-  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.58, depthWrite: false, vertexColors: true }),
+  shaded: new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0.0, vertexColors: true }),
+  torchlit: new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.0, vertexColors: true, emissive: new THREE.Color(0xffc770), emissiveIntensity: 0.22 }),
+  dark: new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.0, vertexColors: true }),
+  emissive: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
+  translucent: new THREE.MeshStandardMaterial({ roughness: 0.22, metalness: 0.0, transparent: true, opacity: 0.62, depthWrite: false, vertexColors: true, side: THREE.DoubleSide }),
   xrayDimmed: new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0.0, transparent: true, opacity: 0.12, depthWrite: false, vertexColors: true }),
-  infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true }),
+  infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
 };
 
 // Live Player Beacon (0x05 ENTITY_BATCH)
@@ -660,14 +763,16 @@ playerBeacon.visible = false;
 worldRoot.add(playerBeacon);
 
 // ============================================================================
-// 2. State & Material Routing
+// 2. Shared Viewer State
 // ============================================================================
 const state = {
   connected: false,
+  host: '127.0.0.1:8765',
   worldName: 'GTNH Vision',
   isImmersive: false,
   timeOfDay: 'Day',
-  shadows: true,
+  shadows: false,
+  showAlertBeacons: true,
   xray: 'All',
   maxSubchunkY: 15,
   origin: new THREE.Vector3(0, 65, 0),
@@ -676,9 +781,14 @@ const state = {
   atlasTexture: null,
   atlasCanvas: null,
   atlasCtx: null,
-  meshes: new Map(), // key -> { mesh, cx, cy, cz, layer, tris }
+  meshes: new Map(),
   totalTris: 0,
   tps: 20.0,
+  fps: 0,
+  alerts: [],
+  inspected: null,
+  inspectStreamActive: false,
+  pinnedCopies: new Map(), // id -> { id, result, el }
 };
 
 function materialForLayer(layer) {
@@ -730,6 +840,7 @@ function applyLighting() {
     sunLight.position.set(-14, 18, -10);
     hemiLight.intensity = 0.35;
   }
+  renderer.shadowMap.enabled = state.shadows;
   sunLight.castShadow = state.shadows;
   skyMat.map = makeSkyTexture(tod);
   skyMat.needsUpdate = true;
@@ -745,27 +856,44 @@ function applyYSlice() {
   for (const item of state.meshes.values()) {
     item.mesh.visible = item.cy <= state.maxSubchunkY;
   }
-  document.getElementById('yslice-label').textContent = `Y ≤ ${(state.maxSubchunkY + 1) * 16}`;
 }
 
-function applyViewMode() {
+function applyViewMode(resetCamera = true) {
   if (state.isImmersive) {
     worldRoot.scale.setScalar(1.0);
     worldRoot.position.set(0, -1.6, 0);
     baseplate.visible = false;
     skyDome.visible = true;
-    camera.position.set(0, 1.8, 6);
-    controls.target.set(0, 1.5, 0);
+    if (resetCamera) {
+      camera.position.set(0, 1.8, 6);
+      controls.target.set(0, 1.5, 0);
+    }
   } else {
     worldRoot.scale.setScalar(0.012);
     worldRoot.position.set(0, -0.05, 0);
     baseplate.visible = true;
     skyDome.visible = false;
-    camera.position.set(0, 0.65, 1.35);
-    controls.target.set(0, 0, 0);
+    if (resetCamera) {
+      camera.position.set(0, 0.65, 1.35);
+      controls.target.set(0, 0, 0);
+    }
   }
   controls.update();
-  if (currentInspected) showInspectorCard(currentInspected);
+  wm.setMode(state.isImmersive ? 'immersive' : 'tabletop');
+}
+
+function flyToBlock(x, y, z) {
+  const local = new THREE.Vector3(x + 0.5 - state.origin.x, y + 0.5 - state.origin.y, z + 0.5 - state.origin.z);
+  const worldPt = worldRoot.localToWorld(local);
+  controls.target.copy(worldPt);
+  const offset = state.isImmersive ? new THREE.Vector3(0, 1.6, 3.2) : new THREE.Vector3(0, 0.35, 0.72);
+  camera.position.copy(worldPt).add(offset);
+  controls.update();
+}
+
+function snapToPlayer() {
+  if (!state.lastPlayerPos) return;
+  flyToBlock(state.lastPlayerPos.x, state.lastPlayerPos.y + 0.5, state.lastPlayerPos.z);
 }
 
 function repositionAllMeshes() {
@@ -776,27 +904,1097 @@ function repositionAllMeshes() {
       item.cz * 16 - state.origin.z
     );
   }
-  if (currentAlerts.length > 0) {
-    updateAlertBeacons(currentAlerts);
+  rebuildAlertBeacons();
+  if (state.inspected) {
+    const r = state.inspected;
+    selectionBox.position.set(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z);
   }
 }
 
-applyLighting();
-applyViewMode();
+function rebuildAlertBeacons() {
+  while (alertBeaconsGroup.children.length > 0) {
+    alertBeaconsGroup.remove(alertBeaconsGroup.children[0]);
+  }
+  alertBeaconsGroup.visible = state.showAlertBeacons;
+  for (const a of state.alerts) {
+    const mat = a.severity === 'fault' ? alertFaultMat : alertMaintMat;
+    const g = new THREE.Group();
+    g.position.set(a.x + 0.5 - state.origin.x, a.y + 1.0 - state.origin.y, a.z + 0.5 - state.origin.z);
+    const beam = new THREE.Mesh(alertBeamGeo, mat);
+    beam.position.y = 3.0;
+    g.add(beam);
+    const diamond = new THREE.Mesh(alertDiamondGeo, mat);
+    diamond.position.y = 6.6;
+    g.add(diamond);
+    alertBeaconsGroup.add(g);
+  }
+}
 
 // ============================================================================
-// 3. Binary WebSocket Client (1:1 with WireProtocol.swift & protocol/SPEC.md)
+// 3. Spatial Window Manager v2 (1:1 Parity with SpatialWindowManager.swift)
+// ============================================================================
+const WIN_DEFS = {
+  controls:  { title: 'GTNH Controls',  short: 'Controls', icon: '⚙', baseW: 316, baseH: 540 },
+  inspector: { title: 'WAILA Inspector', short: 'WAILA',    icon: '⬡', baseW: 420, baseH: 270 },
+  alerts:    { title: 'Machine Alerts',  short: 'Alerts',   icon: '⚠', baseW: 310, baseH: 280 },
+};
+
+const STORAGE_KEY = 'gtnhvision.preview.layouts.v2';
+
+class PreviewWindowManager {
+  constructor() {
+    this.mode = 'tabletop';
+    this.saved = this.loadStorage();
+    this.zCounter = 35;
+    this.windows = this.defaultWindows();
+    this.applySavedForMode('tabletop');
+    this.dragState = null;
+    this.resizeState = null;
+    this.snapCandidate = null;
+    this.domMap = new Map();
+    this.renderAll();
+    this.wireGlobalPointer();
+  }
+
+  defaultWindows() {
+    const W = window.innerWidth;
+    return {
+      controls:  { id: 'controls',  x: 20,  y: 72,  scale: 1.0, isOpen: true,  isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'controls',  z: 31 },
+      inspector: { id: 'inspector', x: Math.max(360, W - 444), y: 72,  scale: 1.0, isOpen: false, isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'inspector', z: 32 },
+      alerts:    { id: 'alerts',    x: Math.max(360, W - 334), y: 396, scale: 1.0, isOpen: false, isMinimized: false, pinMode: 'floating', dockedTo: null, tabParentId: null, activeTabId: 'alerts',    z: 33 },
+    };
+  }
+
+  loadStorage() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+  }
+
+  persist() {
+    this.saved[this.mode] = JSON.parse(JSON.stringify(this.windows));
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(this.saved)); } catch {}
+  }
+
+  applySavedForMode(mode) {
+    if (this.saved[mode]) {
+      const defaults = this.defaultWindows();
+      for (const id of Object.keys(defaults)) {
+        this.windows[id] = { ...defaults[id], ...(this.saved[mode][id] || {}) };
+      }
+      this.recomputeDocks();
+    }
+  }
+
+  setMode(mode) {
+    if (this.mode === mode) return;
+    this.persist();
+    this.mode = mode;
+    if (this.saved[mode]) {
+      this.applySavedForMode(mode);
+    } else {
+      this.windows = this.defaultWindows();
+    }
+    this.renderAll();
+  }
+
+  dims(win) {
+    const d = WIN_DEFS[win.id];
+    return { w: d.baseW * win.scale, h: (d.baseH + 42) * win.scale };
+  }
+
+  isVisible(win) {
+    return win.isOpen && !win.isMinimized && !win.tabParentId;
+  }
+
+  tabMembers(hostId) {
+    const out = [this.windows[hostId]];
+    for (const w of Object.values(this.windows)) {
+      if (w.tabParentId === hostId && w.isOpen) out.push(w);
+    }
+    return out;
+  }
+
+  activeTab(hostId) {
+    const host = this.windows[hostId];
+    const cand = host.activeTabId && this.windows[host.activeTabId];
+    if (cand && (cand.id === hostId || (cand.tabParentId === hostId && cand.isOpen))) return cand;
+    return host;
+  }
+
+  focus(id) {
+    this.windows[id].z = ++this.zCounter;
+    const el = this.domMap.get(id);
+    if (el) el.style.zIndex = String(this.windows[id].z);
+  }
+
+  open(id) {
+    const w = this.windows[id];
+    w.isOpen = true;
+    w.isMinimized = false;
+    if (w.tabParentId) {
+      const h = this.windows[w.tabParentId];
+      h.isOpen = true;
+      h.isMinimized = false;
+      h.activeTabId = id;
+      h.z = ++this.zCounter;
+    } else {
+      w.z = ++this.zCounter;
+    }
+    this.recomputeDocks();
+    this.persist();
+    this.renderAll();
+  }
+
+  close(id) {
+    const w = this.windows[id];
+    // Promote child tab if closing host
+    const children = Object.values(this.windows).filter(x => x.tabParentId === id && x.isOpen);
+    if (children.length > 0) {
+      const p = children[0];
+      p.tabParentId = null;
+      p.x = w.x; p.y = w.y; p.scale = w.scale; p.pinMode = w.pinMode; p.dockedTo = w.dockedTo;
+      p.activeTabId = p.id;
+      for (const c of children.slice(1)) c.tabParentId = p.id;
+      for (const o of Object.values(this.windows)) {
+        if (o.dockedTo && o.dockedTo.targetId === id) o.dockedTo.targetId = p.id;
+      }
+    } else {
+      for (const o of Object.values(this.windows)) {
+        if (o.dockedTo && o.dockedTo.targetId === id) o.dockedTo = null;
+      }
+    }
+    w.isOpen = false;
+    w.isMinimized = false;
+    w.dockedTo = null;
+    w.tabParentId = null;
+    if (id === 'inspector') dismissInspector(false);
+    this.recomputeDocks();
+    this.persist();
+    this.renderAll();
+  }
+
+  minimize(id) {
+    const w = this.windows[id];
+    w.isMinimized = true;
+    w.dockedTo = null;
+    for (const o of Object.values(this.windows)) {
+      if (o.dockedTo && o.dockedTo.targetId === id) o.dockedTo = null;
+    }
+    this.persist();
+    this.renderAll();
+  }
+
+  toggle(id) {
+    const w = this.windows[id];
+    if (w.tabParentId) {
+      const h = this.windows[w.tabParentId];
+      if (!this.isVisible(h)) {
+        h.isOpen = true; h.isMinimized = false; h.activeTabId = id;
+      } else if (h.activeTabId !== id) {
+        h.activeTabId = id;
+      } else {
+        this.minimize(h.id); return;
+      }
+      this.persist(); this.renderAll(); return;
+    }
+    if (!w.isOpen) this.open(id);
+    else if (w.isMinimized) { w.isMinimized = false; w.z = ++this.zCounter; this.persist(); this.renderAll(); }
+    else this.minimize(id);
+  }
+
+  togglePinHud(id) {
+    const w = this.windows[id];
+    w.pinMode = w.pinMode === 'statusBar' ? 'floating' : 'statusBar';
+    if (w.pinMode === 'statusBar') {
+      w.dockedTo = null;
+      for (const o of Object.values(this.windows)) {
+        if (o.dockedTo && o.dockedTo.targetId === id) o.dockedTo = null;
+        if (o.tabParentId === id) o.tabParentId = null;
+      }
+    }
+    this.recomputeDocks();
+    this.persist();
+    this.renderAll();
+  }
+
+  undock(id) {
+    this.windows[id].dockedTo = null;
+    this.persist();
+    this.renderAll();
+  }
+
+  selectTab(hostId, tabId) {
+    this.windows[hostId].activeTabId = tabId;
+    this.focus(hostId);
+    this.renderAll();
+  }
+
+  detachTab(tabId) {
+    const w = this.windows[tabId];
+    if (!w.tabParentId) return;
+    const h = this.windows[w.tabParentId];
+    w.tabParentId = null;
+    w.dockedTo = null;
+    w.x = Math.min(window.innerWidth - 340, h.x + this.dims(h).w + 18);
+    w.y = h.y + 16;
+    if (h.activeTabId === tabId) h.activeTabId = h.id;
+    this.focus(tabId);
+    this.persist();
+    this.renderAll();
+  }
+
+  applyPreset(preset) {
+    const W = window.innerWidth;
+    for (const w of Object.values(this.windows)) {
+      w.dockedTo = null; w.tabParentId = null; w.activeTabId = w.id; w.isMinimized = false; w.scale = 1.0; w.pinMode = 'floating';
+    }
+    if (preset === 'default') {
+      this.windows.controls.isOpen = true;  this.windows.controls.x = 20; this.windows.controls.y = 72;
+      this.windows.inspector.isOpen = false; this.windows.inspector.x = Math.max(360, W - 444); this.windows.inspector.y = 72;
+      this.windows.alerts.isOpen = false;    this.windows.alerts.x = Math.max(360, W - 334); this.windows.alerts.y = 396;
+    } else if (preset === 'factory') {
+      this.windows.controls.isOpen = true;  this.windows.controls.x = 20; this.windows.controls.y = 64; this.windows.controls.scale = 0.94;
+      this.windows.inspector.isOpen = true; this.windows.inspector.x = Math.max(360, W - 420); this.windows.inspector.y = 64; this.windows.inspector.scale = 0.94;
+      this.windows.alerts.isOpen = true;    this.windows.alerts.scale = 0.94;
+      this.windows.alerts.dockedTo = { targetId: 'inspector', edge: 'bottom', alignOffset: 0 };
+    } else if (preset === 'minimal') {
+      this.windows.controls.isOpen = true;  this.windows.controls.pinMode = 'statusBar';
+      this.windows.alerts.isOpen = true;    this.windows.alerts.pinMode = 'statusBar';
+      this.windows.inspector.isOpen = false; this.windows.inspector.pinMode = 'floating';
+      this.windows.inspector.x = Math.max(360, W - 444); this.windows.inspector.y = 72;
+    }
+    this.recomputeDocks();
+    this.persist();
+    this.renderAll();
+  }
+
+  recomputeDocks() {
+    const gap = 10;
+    for (let pass = 0; pass < 4; pass++) {
+      for (const w of Object.values(this.windows)) {
+        if (!this.isVisible(w) || !w.dockedTo) continue;
+        const p = this.windows[w.dockedTo.targetId];
+        if (!p || !this.isVisible(p) || p.pinMode !== 'floating') { w.dockedTo = null; continue; }
+        const pd = this.dims(p), wd = this.dims(w);
+        const e = w.dockedTo.edge;
+        if (e === 'right') { w.x = p.x + pd.w + gap; w.y = p.y + (w.dockedTo.alignOffset || 0); }
+        else if (e === 'left') { w.x = p.x - wd.w - gap; w.y = p.y + (w.dockedTo.alignOffset || 0); }
+        else if (e === 'bottom') { w.x = p.x + (w.dockedTo.alignOffset || 0); w.y = p.y + pd.h + gap; }
+        else if (e === 'top') { w.x = p.x + (w.dockedTo.alignOffset || 0); w.y = p.y - wd.h - gap; }
+      }
+    }
+  }
+
+  collectSubtree(rootId) {
+    const set = new Set([rootId]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const w of Object.values(this.windows)) {
+        if (w.dockedTo && set.has(w.dockedTo.targetId) && !set.has(w.id)) {
+          set.add(w.id); grew = true;
+        }
+      }
+    }
+    return set;
+  }
+
+  findSnapCandidate(srcId, px, py, excluded) {
+    const src = this.windows[srcId];
+    const sd = this.dims(src);
+    const scx = px + sd.w * 0.5, scy = py + sd.h * 0.5;
+    const gap = 10;
+
+    // 1. Center/title-bar Tab Merge check
+    if (excluded.size === 1) {
+      for (const t of Object.values(this.windows)) {
+        if (!this.isVisible(t) || t.pinMode !== 'floating' || excluded.has(t.id)) continue;
+        const td = this.dims(t);
+        const tcx = t.x + td.w * 0.5, tcy = t.y + td.h * 0.5;
+        if (Math.hypot(scx - tcx, scy - tcy) < 68 || Math.hypot(scx - tcx, py - t.y) < 52) {
+          return { kind: 'tabMerge', sourceId: srcId, targetId: t.id };
+        }
+      }
+    }
+
+    // 2. 4-Edge Magnetic Snap
+    let best = null, bestDist = 42;
+    for (const t of Object.values(this.windows)) {
+      if (!this.isVisible(t) || t.pinMode !== 'floating' || excluded.has(t.id)) continue;
+      const td = this.dims(t);
+      const yOverlap = py < t.y + td.h + 30 && py + sd.h > t.y - 30;
+      const xOverlap = px < t.x + td.w + 30 && px + sd.w > t.x - 30;
+
+      const rightX = t.x + td.w + gap;
+      if (yOverlap && Math.abs(px - rightX) < bestDist) {
+        bestDist = Math.abs(px - rightX);
+        const ay = Math.abs(py - t.y) < 28 ? t.y : py;
+        best = { kind: 'edge', edge: 'right', sourceId: srcId, targetId: t.id, x: rightX, y: ay, alignOffset: ay - t.y,
+          bar: { x: t.x + td.w + 2, y: Math.min(t.y, ay) + 8, w: 6, h: Math.min(td.h, sd.h) - 16 } };
+      }
+      const leftX = t.x - sd.w - gap;
+      if (yOverlap && Math.abs(px - leftX) < bestDist) {
+        bestDist = Math.abs(px - leftX);
+        const ay = Math.abs(py - t.y) < 28 ? t.y : py;
+        best = { kind: 'edge', edge: 'left', sourceId: srcId, targetId: t.id, x: leftX, y: ay, alignOffset: ay - t.y,
+          bar: { x: t.x - 8, y: Math.min(t.y, ay) + 8, w: 6, h: Math.min(td.h, sd.h) - 16 } };
+      }
+      const bottomY = t.y + td.h + gap;
+      if (xOverlap && Math.abs(py - bottomY) < bestDist) {
+        bestDist = Math.abs(py - bottomY);
+        const ax = Math.abs(px - t.x) < 28 ? t.x : px;
+        best = { kind: 'edge', edge: 'bottom', sourceId: srcId, targetId: t.id, x: ax, y: bottomY, alignOffset: ax - t.x,
+          bar: { x: Math.min(t.x, ax) + 8, y: t.y + td.h + 2, w: Math.min(td.w, sd.w) - 16, h: 6 } };
+      }
+      const topY = t.y - sd.h - gap;
+      if (xOverlap && Math.abs(py - topY) < bestDist) {
+        bestDist = Math.abs(py - topY);
+        const ax = Math.abs(px - t.x) < 28 ? t.x : px;
+        best = { kind: 'edge', edge: 'top', sourceId: srcId, targetId: t.id, x: ax, y: topY, alignOffset: ax - t.x,
+          bar: { x: Math.min(t.x, ax) + 8, y: t.y - 8, w: Math.min(td.w, sd.w) - 16, h: 6 } };
+      }
+    }
+    return best;
+  }
+
+  wireGlobalPointer() {
+    const snapEl = document.getElementById('snap-preview');
+    window.addEventListener('pointermove', (e) => {
+      if (this.dragState) {
+        const ds = this.dragState;
+        const dx = e.clientX - ds.startX, dy = e.clientY - ds.startY;
+        const w = this.windows[ds.id];
+        if (ds.wasDockedChild && w.dockedTo) {
+          if (Math.hypot(dx, dy) >= 34) {
+            w.dockedTo = null;
+            ds.wasDockedChild = false;
+            ds.cluster = this.collectSubtree(ds.id);
+            for (const cid of ds.cluster) {
+              if (!ds.starts[cid]) ds.starts[cid] = { x: this.windows[cid].x - dx, y: this.windows[cid].y - dy };
+            }
+          } else {
+            return;
+          }
+        }
+        const nx = Math.max(8, Math.min(window.innerWidth - 120, ds.starts[ds.id].x + dx));
+        const ny = Math.max(8, Math.min(window.innerHeight - 80, ds.starts[ds.id].y + dy));
+        const adx = nx - ds.starts[ds.id].x, ady = ny - ds.starts[ds.id].y;
+        for (const cid of ds.cluster) {
+          this.windows[cid].x = ds.starts[cid].x + adx;
+          this.windows[cid].y = ds.starts[cid].y + ady;
+          const el = this.domMap.get(cid);
+          if (el) { el.style.left = `${this.windows[cid].x}px`; el.style.top = `${this.windows[cid].y}px`; }
+        }
+        this.snapCandidate = this.findSnapCandidate(ds.id, nx, ny, ds.cluster);
+        for (const [id, el] of this.domMap.entries()) {
+          el.classList.toggle('tab-merge-target', !!(this.snapCandidate && this.snapCandidate.kind === 'tabMerge' && this.snapCandidate.targetId === id));
+        }
+        if (this.snapCandidate && this.snapCandidate.kind === 'edge') {
+          const b = this.snapCandidate.bar;
+          snapEl.style.display = 'block';
+          snapEl.style.left = `${b.x}px`; snapEl.style.top = `${b.y}px`;
+          snapEl.style.width = `${Math.max(6, b.w)}px`; snapEl.style.height = `${Math.max(6, b.h)}px`;
+        } else {
+          snapEl.style.display = 'none';
+        }
+      } else if (this.resizeState) {
+        const rs = this.resizeState;
+        const w = this.windows[rs.id];
+        const dx = e.clientX - rs.startX;
+        const dy = e.clientY - rs.startY;
+        const widthDelta = rs.corner === 'br' ? dx : -dx;
+        const rx = (rs.startW + widthDelta) / rs.startW;
+        const ry = (rs.startH + dy) / rs.startH;
+        const factor = Math.abs(dx) >= Math.abs(dy) ? rx : ry;
+        const nextScale = Math.max(0.62, Math.min(1.85, rs.startScale * factor));
+        w.scale = nextScale;
+        const nd = this.dims(w);
+        if (rs.corner === 'bl') {
+          w.x = rs.anchorRight - nd.w;
+        }
+        const el = this.domMap.get(rs.id);
+        if (el) {
+          el.style.left = `${w.x}px`;
+          el.style.width = `${nd.w}px`;
+          el.style.height = `${nd.h}px`;
+          const inner = el.querySelector('.spatial-window-inner');
+          if (inner) inner.style.transform = `scale(${nextScale})`;
+        }
+      }
+    });
+
+    window.addEventListener('pointerup', () => {
+      snapEl.style.display = 'none';
+      for (const el of this.domMap.values()) el.classList.remove('tab-merge-target');
+      if (this.dragState) {
+        const ds = this.dragState;
+        const snap = this.snapCandidate;
+        this.dragState = null;
+        this.snapCandidate = null;
+        if (snap) {
+          if (snap.kind === 'tabMerge') {
+            const src = this.windows[ds.id];
+            const dst = this.windows[snap.targetId];
+            src.dockedTo = null;
+            for (const o of Object.values(this.windows)) {
+              if (o.dockedTo && o.dockedTo.targetId === ds.id) o.dockedTo = null;
+              if (o.tabParentId === ds.id) o.tabParentId = dst.id;
+            }
+            src.tabParentId = dst.id;
+            dst.activeTabId = ds.id;
+            this.focus(dst.id);
+          } else if (snap.kind === 'edge') {
+            const src = this.windows[ds.id];
+            const dst = this.windows[snap.targetId];
+            if (snap.edge === 'left' || snap.edge === 'right') {
+              const ratio = this.dims(dst).h / Math.max(40, this.dims(src).h);
+              if (ratio >= 0.78 && ratio <= 1.28) {
+                src.scale = Math.max(0.62, Math.min(1.85, src.scale * ratio));
+              }
+            }
+            src.dockedTo = { targetId: snap.targetId, edge: snap.edge, alignOffset: snap.alignOffset };
+            this.recomputeDocks();
+          }
+        }
+        this.persist();
+        this.renderAll();
+      }
+      if (this.resizeState) {
+        this.resizeState = null;
+        this.recomputeDocks();
+        this.persist();
+        this.renderAll();
+      }
+    });
+  }
+
+  renderAll() {
+    this.renderDockPill();
+    this.renderStatusBar();
+    this.renderFloatingWindows();
+  }
+
+  renderDockPill() {
+    document.getElementById('dock-dot').classList.toggle('connected', state.connected);
+    for (const id of ['controls', 'inspector', 'alerts']) {
+      const w = this.windows[id];
+      const btn = document.getElementById(`dock-btn-${id}`);
+      const isActive = this.isVisible(w) || !!w.tabParentId;
+      const isMin = w.isOpen && w.isMinimized;
+      btn.classList.toggle('active', isActive);
+      btn.classList.toggle('minimized', !isActive && isMin);
+    }
+    const badge = document.getElementById('dock-alert-badge');
+    badge.style.display = state.alerts.length > 0 ? 'inline-flex' : 'none';
+    badge.textContent = String(state.alerts.length);
+
+    const pinsWrap = document.getElementById('dock-pins-wrap');
+    const pinCount = state.pinnedCopies.size;
+    pinsWrap.style.display = pinCount > 0 ? 'block' : 'none';
+    document.getElementById('dock-pins-count').textContent = String(pinCount);
+    const pinsMenu = document.getElementById('dock-pins-menu');
+    pinsMenu.innerHTML = '';
+    for (const [pid, item] of state.pinnedCopies.entries()) {
+      const b = document.createElement('button');
+      b.className = 'danger-item';
+      b.textContent = `✕ ${item.result.name}`;
+      b.onclick = () => { removePinnedCopy(pid); pinsMenu.classList.remove('open'); };
+      pinsMenu.appendChild(b);
+    }
+    if (pinCount > 0) {
+      const clr = document.createElement('button');
+      clr.className = 'danger-item';
+      clr.textContent = '🗑 Clear All 3D Pins';
+      clr.onclick = () => { clearAllPinnedCopies(); pinsMenu.classList.remove('open'); };
+      pinsMenu.appendChild(clr);
+    }
+  }
+
+  renderStatusBar() {
+    const root = document.getElementById('status-bar-root');
+    root.innerHTML = '';
+    for (const w of Object.values(this.windows)) {
+      if (!this.isVisible(w) || w.pinMode !== 'statusBar') continue;
+      const strip = document.createElement('div');
+      strip.className = 'hud-strip';
+      if (w.id === 'controls') {
+        strip.innerHTML = `
+          <button class="small ${state.isImmersive ? 'orange' : 'indigo'}" data-act="mode">${state.isImmersive ? '↩ Exit 1:1' : '🥽 1:1'}</button>
+          <button class="small ${state.xray === 'All' ? '' : 'primary'}" data-act="xray">X-Ray: ${state.xray}</button>
+          <button class="small" data-act="yminus">−</button>
+          <span style="font-weight:700;">Y≤${(state.maxSubchunkY + 1) * 16}</span>
+          <button class="small" data-act="yplus">+</button>
+          <button class="win-chrome-btn cyan-btn" data-act="unpin" title="Unpin HUD">✕</button>
+        `;
+        strip.querySelector('[data-act="mode"]').onclick = () => toggleImmersiveMode();
+        strip.querySelector('[data-act="xray"]').onclick = () => {
+          const all = ['All', 'EU Power', 'GT Pipes', 'AE2'];
+          state.xray = all[(all.indexOf(state.xray) + 1) % all.length];
+          applyXRay(); this.renderAll();
+        };
+        strip.querySelector('[data-act="yminus"]').onclick = () => { state.maxSubchunkY = Math.max(0, state.maxSubchunkY - 1); applyYSlice(); this.renderAll(); };
+        strip.querySelector('[data-act="yplus"]').onclick = () => { state.maxSubchunkY = Math.min(15, state.maxSubchunkY + 1); applyYSlice(); this.renderAll(); };
+        strip.querySelector('[data-act="unpin"]').onclick = () => this.togglePinHud(w.id);
+      } else if (w.id === 'inspector') {
+        const r = state.inspected;
+        strip.innerHTML = r
+          ? `<span style="color:var(--accent-cyan);font-weight:700;">⬡ ${escapeHtml(r.name)}</span>
+             <span style="color:var(--text-secondary);">(${r.x}, ${r.y}, ${r.z})</span>
+             <button class="small cyan" data-act="fly">Fly</button>
+             <button class="win-chrome-btn cyan-btn" data-act="unpin" title="Unpin HUD">✕</button>`
+          : `<span style="color:var(--text-secondary);">⬡ Click any block to inspect</span>
+             <button class="win-chrome-btn cyan-btn" data-act="unpin" title="Unpin HUD">✕</button>`;
+        const flyB = strip.querySelector('[data-act="fly"]');
+        if (flyB && r) flyB.onclick = () => flyToBlock(r.x, r.y, r.z);
+        strip.querySelector('[data-act="unpin"]').onclick = () => this.togglePinHud(w.id);
+      } else if (w.id === 'alerts') {
+        const n = state.alerts.length;
+        strip.innerHTML = `
+          <span style="color:${n === 0 ? 'var(--accent-green)' : 'var(--accent-orange)'};font-weight:700;">
+            ${n === 0 ? '✓ All Machines OK' : `⚠ ${n} Fault${n === 1 ? '' : 's'}`}
+          </span>
+          <button class="small ${state.showAlertBeacons ? 'orange' : ''}" data-act="beacons">${state.showAlertBeacons ? 'Beacons' : 'Muted'}</button>
+          <button class="win-chrome-btn cyan-btn" data-act="unpin" title="Unpin HUD">✕</button>
+        `;
+        strip.querySelector('[data-act="beacons"]').onclick = () => {
+          state.showAlertBeacons = !state.showAlertBeacons;
+          alertBeaconsGroup.visible = state.showAlertBeacons;
+          this.renderAll();
+        };
+        strip.querySelector('[data-act="unpin"]').onclick = () => this.togglePinHud(w.id);
+      }
+      root.appendChild(strip);
+    }
+  }
+
+  renderFloatingWindows() {
+    const layer = document.getElementById('windows-layer');
+    layer.innerHTML = '';
+    this.domMap.clear();
+
+    for (const w of Object.values(this.windows)) {
+      if (!this.isVisible(w) || w.pinMode !== 'floating') continue;
+      const d = WIN_DEFS[w.id];
+      const dim = this.dims(w);
+      const members = this.tabMembers(w.id);
+      const active = this.activeTab(w.id);
+
+      const el = document.createElement('div');
+      el.className = 'spatial-window' + (w.dockedTo ? ' docked' : '');
+      el.style.left = `${w.x}px`;
+      el.style.top = `${w.y}px`;
+      el.style.width = `${dim.w}px`;
+      el.style.height = `${dim.h}px`;
+      el.style.zIndex = String(w.z);
+      el.addEventListener('pointerdown', () => this.focus(w.id));
+
+      const inner = document.createElement('div');
+      inner.className = 'spatial-window-inner';
+      inner.style.width = `${d.baseW}px`;
+      inner.style.height = `${d.baseH + 42}px`;
+      inner.style.transform = `scale(${w.scale})`;
+
+      // Title bar
+      const tb = document.createElement('div');
+      tb.className = 'win-titlebar';
+      tb.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('button') || e.target.closest('.win-tab-pill')) return;
+        this.focus(w.id);
+        const wasDockedChild = !!w.dockedTo;
+        const cluster = wasDockedChild ? new Set([w.id]) : this.collectSubtree(w.id);
+        const starts = {};
+        for (const cid of cluster) starts[cid] = { x: this.windows[cid].x, y: this.windows[cid].y };
+        this.dragState = { id: w.id, startX: e.clientX, startY: e.clientY, wasDockedChild, cluster, starts };
+      });
+
+      if (members.length > 1) {
+        const strip = document.createElement('div');
+        strip.className = 'win-tab-strip';
+        for (const m of members) {
+          const pill = document.createElement('div');
+          pill.className = 'win-tab-pill' + (m.id === active.id ? ' active' : '');
+          pill.innerHTML = `<span>${WIN_DEFS[m.id].icon} ${WIN_DEFS[m.id].short}</span>`;
+          pill.onclick = () => this.selectTab(w.id, m.id);
+          if (m.id !== w.id) {
+            const pop = document.createElement('span');
+            pop.className = 'win-tab-pop';
+            pop.textContent = '↗';
+            pop.title = 'Pop tab out';
+            pop.onclick = (ev) => { ev.stopPropagation(); this.detachTab(m.id); };
+            pill.appendChild(pop);
+          }
+          strip.appendChild(pill);
+        }
+        tb.appendChild(strip);
+      } else {
+        const title = document.createElement('div');
+        title.className = 'win-title-text';
+        title.innerHTML = `<span style="color:var(--accent-cyan);margin-right:5px;">${d.icon}</span>${d.title}`;
+        tb.appendChild(title);
+        if (w.dockedTo) {
+          const undockBtn = document.createElement('button');
+          undockBtn.className = 'win-chrome-btn cyan-btn';
+          undockBtn.textContent = '🔗';
+          undockBtn.title = 'Undock window';
+          undockBtn.onclick = () => this.undock(w.id);
+          tb.appendChild(undockBtn);
+        }
+      }
+
+      const sp = document.createElement('div');
+      sp.className = 'win-spacer';
+      tb.appendChild(sp);
+
+      const pinBtn = document.createElement('button');
+      pinBtn.className = 'win-chrome-btn';
+      pinBtn.textContent = '📌';
+      pinBtn.title = 'Pin compact strip to HUD Status Bar';
+      pinBtn.onclick = () => this.togglePinHud(w.id);
+      tb.appendChild(pinBtn);
+
+      const minBtn = document.createElement('button');
+      minBtn.className = 'win-chrome-btn';
+      minBtn.textContent = '−';
+      minBtn.title = 'Minimize to Dock';
+      minBtn.onclick = () => this.minimize(w.id);
+      tb.appendChild(minBtn);
+
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'win-chrome-btn close-btn';
+      closeBtn.textContent = '✕';
+      closeBtn.title = 'Close';
+      closeBtn.onclick = () => this.close(w.id);
+      tb.appendChild(closeBtn);
+
+      inner.appendChild(tb);
+
+      // Window body for active tab
+      const body = document.createElement('div');
+      body.className = 'win-body';
+      body.appendChild(this.buildBody(active.id));
+      inner.appendChild(body);
+      el.appendChild(inner);
+
+      // Tab Merge badge overlay
+      const mergeOverlay = document.createElement('div');
+      mergeOverlay.className = 'tab-merge-badge';
+      mergeOverlay.innerHTML = '<span>Drop to Stack as Tab</span>';
+      el.appendChild(mergeOverlay);
+
+      // Dual bottom-left & bottom-right curved corner resize handles
+      for (const corner of ['bl', 'br']) {
+        const rh = document.createElement('div');
+        rh.className = `resize-handle ${corner}`;
+        rh.innerHTML = corner === 'br'
+          ? '<svg viewBox="0 0 16 16"><path d="M4 14 Q14 14 14 4"/></svg>'
+          : '<svg viewBox="0 0 16 16"><path d="M12 14 Q2 14 2 4"/></svg>';
+        rh.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          this.focus(w.id);
+          const curDim = this.dims(w);
+          this.resizeState = {
+            id: w.id, corner, startX: e.clientX, startY: e.clientY,
+            startScale: w.scale, startW: curDim.w, startH: curDim.h,
+            anchorRight: w.x + curDim.w,
+          };
+        });
+        el.appendChild(rh);
+      }
+
+      layer.appendChild(el);
+      this.domMap.set(w.id, el);
+    }
+  }
+
+  buildBody(kind) {
+    if (kind === 'controls') return buildControlsBody();
+    if (kind === 'inspector') return buildInspectorBody();
+    return buildAlertsBody();
+  }
+}
+
+// ============================================================================
+// 4. Managed Window Bodies (Controls, WAILA Inspector, Machine Alerts)
+// ============================================================================
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function buildControlsBody() {
+  const wrap = document.createElement('div');
+  wrap.className = 'win-scroll';
+  wrap.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <div class="row" style="gap:7px;min-width:0;">
+        <span class="status-dot ${state.connected ? 'connected' : ''}"></span>
+        <span style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(state.worldName)}</span>
+      </div>
+      <span style="font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums;">${state.fps.toFixed(0)} fps · ${state.tps.toFixed(1)} TPS</span>
+    </div>
+
+    <div class="section-label">GTNH Bridge</div>
+    <input id="ctrl-host" type="text" value="${escapeHtml(state.host)}" placeholder="Host:Port" />
+    <div class="row">
+      <button id="ctrl-connect" class="${state.connected ? 'danger' : 'primary'}" style="flex:1;">${state.connected ? '⚡ Disconnect' : '⚡ Connect'}</button>
+      <button id="ctrl-atlas" class="small" title="Inspect live Active Atlas PNG">Atlas</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="row">
+      <button id="ctrl-mode" class="${state.isImmersive ? 'orange' : 'indigo'}" style="flex:1;">${state.isImmersive ? '↩ Exit 1:1' : '🥽 1:1 Space'}</button>
+      <button id="ctrl-alerts-btn" style="min-width:52px;color:${state.alerts.length ? 'var(--accent-orange)' : 'var(--accent-green)'};">
+        ${state.alerts.length ? `⚠ ${state.alerts.length}` : '✓'}
+      </button>
+    </div>
+
+    ${state.isImmersive ? `
+      <div class="row" style="justify-content:space-between;">
+        <span class="section-label">1:1 Fly Navigation</span>
+        <button id="ctrl-snap-player" class="small cyan">Snap Player</button>
+      </div>
+    ` : `
+      <div class="row">
+        <button id="ctrl-reset" class="small" style="flex:1;">Reset View</button>
+        <button id="ctrl-snap-player" class="small cyan" style="flex:1;">Focus Player</button>
+      </div>
+    `}
+
+    <div class="divider"></div>
+
+    <div class="row" style="justify-content:space-between;">
+      <span class="section-label">Lighting &amp; Sky</span>
+      <button id="ctrl-shadows" class="small ${state.shadows ? 'teal' : ''}">${state.shadows ? 'Shadows: On' : 'Shadows: Off'}</button>
+    </div>
+    <div class="grid-3">
+      ${['Day', 'Sunset', 'Night'].map(t => `<button class="tod-btn ${state.timeOfDay === t ? 'orange' : ''}" data-tod="${t}">${t}</button>`).join('')}
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="section-label">X-Ray Filter</div>
+    <div class="grid-2">
+      ${['All', 'EU Power', 'GT Pipes', 'AE2'].map(x => `<button class="xray-btn ${state.xray === x ? 'primary' : ''}" data-xray="${x}">${x}</button>`).join('')}
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="row" style="justify-content:space-between;">
+      <span class="section-label">Y-Slice</span>
+      <span style="font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;">Y ≤ ${(state.maxSubchunkY + 1) * 16}</span>
+    </div>
+    <div class="grid-2">
+      <button id="ctrl-yminus">−16</button>
+      <button id="ctrl-yplus">+16</button>
+    </div>
+    <div class="grid-4">
+      ${[[3, '64'], [4, '80'], [6, '112'], [15, 'All']].map(([y, lbl]) =>
+        `<button class="ypreset-btn small ${state.maxSubchunkY === y ? 'purple' : ''}" data-y="${y}">${lbl}</button>`
+      ).join('')}
+    </div>
+
+    <div class="footer-stats">
+      <span>${state.meshes.size} meshes · ${Math.floor(state.totalTris / 1000)}k tris</span>
+      <span>Origin Locked</span>
+    </div>
+  `;
+
+  const hostInput = wrap.querySelector('#ctrl-host');
+  hostInput.oninput = () => { state.host = hostInput.value.trim(); };
+  wrap.querySelector('#ctrl-connect').onclick = () => state.connected ? disconnectWS() : connectWS();
+  wrap.querySelector('#ctrl-atlas').onclick = () => {
+    const el = document.getElementById('atlas-modal');
+    el.style.display = el.style.display === 'flex' ? 'none' : 'flex';
+  };
+  wrap.querySelector('#ctrl-mode').onclick = () => toggleImmersiveMode();
+  wrap.querySelector('#ctrl-alerts-btn').onclick = () => wm.toggle('alerts');
+  const resetBtn = wrap.querySelector('#ctrl-reset');
+  if (resetBtn) resetBtn.onclick = () => applyViewMode(true);
+  const snapBtn = wrap.querySelector('#ctrl-snap-player');
+  if (snapBtn) snapBtn.onclick = () => snapToPlayer();
+  wrap.querySelector('#ctrl-shadows').onclick = () => {
+    state.shadows = !state.shadows;
+    applyLighting();
+    wm.renderAll();
+  };
+  wrap.querySelectorAll('.tod-btn').forEach(b => {
+    b.onclick = () => { state.timeOfDay = b.dataset.tod; applyLighting(); wm.renderAll(); };
+  });
+  wrap.querySelectorAll('.xray-btn').forEach(b => {
+    b.onclick = () => { state.xray = b.dataset.xray; applyXRay(); wm.renderAll(); };
+  });
+  wrap.querySelector('#ctrl-yminus').onclick = () => { state.maxSubchunkY = Math.max(0, state.maxSubchunkY - 1); applyYSlice(); wm.renderAll(); };
+  wrap.querySelector('#ctrl-yplus').onclick = () => { state.maxSubchunkY = Math.min(15, state.maxSubchunkY + 1); applyYSlice(); wm.renderAll(); };
+  wrap.querySelectorAll('.ypreset-btn').forEach(b => {
+    b.onclick = () => { state.maxSubchunkY = parseInt(b.dataset.y, 10); applyYSlice(); wm.renderAll(); };
+  });
+  return wrap;
+}
+
+function buildInspectorBody() {
+  const wrap = document.createElement('div');
+  wrap.className = 'inspector-body';
+  const r = state.inspected;
+  if (!r) {
+    wrap.innerHTML = `<div class="inspector-stage"><div class="inspector-status">Click any block to inspect its 1:1 WAILA tooltip</div></div>`;
+    return wrap;
+  }
+  const hasImg = typeof r.wailaImage === 'string' && r.wailaImage.length > 0;
+  wrap.innerHTML = `
+    <div class="inspector-stage">
+      ${hasImg
+        ? `<img src="data:image/png;base64,${r.wailaImage}" alt="WAILA tooltip" draggable="false" />`
+        : `<div class="inspector-status">${escapeHtml(r.wailaError ? `WAILA capture failed: ${r.wailaError}` : 'Waiting for 1:1 WAILA tooltip…')}</div>`}
+    </div>
+    <div class="row" style="justify-content:space-between;">
+      <span style="font-size:11.5px;color:var(--text-secondary);font-family:ui-monospace,monospace;">${r.x}, ${r.y}, ${r.z}</span>
+      <div class="row" style="gap:6px;">
+        <button id="insp-pin3d" class="small cyan" title="Pin an independent 3D copy above this block">📍 Pin 3D</button>
+        <button id="insp-fly" class="small primary">◎ Fly Here</button>
+      </div>
+    </div>
+  `;
+  wrap.querySelector('#insp-pin3d').onclick = () => pinInspectorCopyIn3D(r);
+  wrap.querySelector('#insp-fly').onclick = () => flyToBlock(r.x, r.y, r.z);
+  return wrap;
+}
+
+function buildAlertsBody() {
+  const wrap = document.createElement('div');
+  wrap.className = 'win-scroll';
+  const n = state.alerts.length;
+  wrap.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <span style="font-size:12.5px;font-weight:700;color:${n === 0 ? 'var(--accent-green)' : 'var(--accent-orange)'};">
+        ${n === 0 ? '✓ All Machines OK' : `⚠ ${n} Active Alert${n === 1 ? '' : 's'}`}
+      </span>
+      <button id="alerts-beacons" class="small ${state.showAlertBeacons ? 'orange' : ''}">
+        ${state.showAlertBeacons ? 'Beacons: On' : 'Beacons: Off'}
+      </button>
+    </div>
+    <div class="divider"></div>
+    ${n === 0
+      ? `<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;color:var(--text-secondary);font-size:12px;">
+           <div style="font-size:24px;color:var(--accent-green);">✓</div>
+           <div>No GregTech maintenance or structure faults detected.</div>
+         </div>`
+      : `<div style="display:flex;flex-direction:column;gap:7px;" id="alerts-list"></div>`
+    }
+  `;
+  wrap.querySelector('#alerts-beacons').onclick = () => {
+    state.showAlertBeacons = !state.showAlertBeacons;
+    alertBeaconsGroup.visible = state.showAlertBeacons;
+    wm.renderAll();
+  };
+  const list = wrap.querySelector('#alerts-list');
+  if (list) {
+    for (const a of state.alerts) {
+      const row = document.createElement('div');
+      row.className = 'alert-row';
+      row.innerHTML = `
+        <span class="alert-dot ${a.severity === 'fault' ? 'fault' : 'maintenance'}"></span>
+        <div class="alert-meta">
+          <div class="alert-label">${escapeHtml(a.label)}</div>
+          <div class="alert-detail">${escapeHtml(a.detail)} · ${a.x}, ${a.y}, ${a.z}</div>
+        </div>
+        <button class="small">Fly</button>
+      `;
+      row.querySelector('button').onclick = () => flyToBlock(a.x, a.y, a.z);
+      list.appendChild(row);
+    }
+  }
+  return wrap;
+}
+
+// ============================================================================
+// 5. Multi-Instance 3D Pinned Machine Cards + Cyan Tether Lines
+// ============================================================================
+function pinInspectorCopyIn3D(result) {
+  const id = `pin-${result.x}-${result.y}-${result.z}`;
+  let item = state.pinnedCopies.get(id);
+  if (!item) {
+    const el = document.createElement('div');
+    el.className = 'pinned-3d-card';
+    document.getElementById('pinned-3d-layer').appendChild(el);
+    item = { id, result, el };
+    state.pinnedCopies.set(id, item);
+  } else {
+    item.result = result;
+  }
+  renderPinnedCard(item);
+  wm.renderDockPill();
+}
+
+function renderPinnedCard(item) {
+  const r = item.result;
+  const hasImg = typeof r.wailaImage === 'string' && r.wailaImage.length > 0;
+  item.el.innerHTML = `
+    <div class="pinned-3d-header">
+      <span style="color:var(--accent-cyan);">📍</span>
+      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.name)}</span>
+      <span style="font-size:10px;color:var(--text-secondary);font-family:monospace;">${r.x},${r.y},${r.z}</span>
+      <button class="win-chrome-btn close-btn" style="width:20px;height:20px;min-width:20px;padding:0;font-size:10px;">✕</button>
+    </div>
+    <div class="pinned-3d-body">
+      ${hasImg ? `<img src="data:image/png;base64,${r.wailaImage}" alt="Pinned WAILA" />` : `<div style="font-size:11px;color:var(--text-secondary);">No WAILA image</div>`}
+    </div>
+  `;
+  item.el.querySelector('.close-btn').onclick = () => removePinnedCopy(item.id);
+}
+
+function removePinnedCopy(id) {
+  const item = state.pinnedCopies.get(id);
+  if (item) {
+    item.el.remove();
+    state.pinnedCopies.delete(id);
+    wm.renderDockPill();
+  }
+}
+
+function clearAllPinnedCopies() {
+  for (const item of state.pinnedCopies.values()) item.el.remove();
+  state.pinnedCopies.clear();
+  wm.renderDockPill();
+}
+
+function updatePinnedCardsProjection() {
+  const svg = document.getElementById('tether-overlay');
+  if (state.pinnedCopies.size === 0) {
+    if (svg.childElementCount > 0) svg.innerHTML = '';
+    return;
+  }
+  const W = window.innerWidth, H = window.innerHeight;
+  let svgHtml = '';
+  const tmpBlock = new THREE.Vector3();
+  const tmpTop = new THREE.Vector3();
+
+  for (const item of state.pinnedCopies.values()) {
+    const r = item.result;
+    tmpBlock.set(r.x + 0.5 - state.origin.x, r.y + 0.9 - state.origin.y, r.z + 0.5 - state.origin.z);
+    worldRoot.localToWorld(tmpBlock);
+    tmpTop.copy(tmpBlock);
+    tmpTop.y += state.isImmersive ? 1.45 : 0.14;
+
+    const pBlock = tmpBlock.clone().project(camera);
+    const pTop = tmpTop.clone().project(camera);
+    if (pBlock.z > 1 || pTop.z > 1) {
+      item.el.style.display = 'none';
+      continue;
+    }
+    const bx = (pBlock.x * 0.5 + 0.5) * W;
+    const by = (-pBlock.y * 0.5 + 0.5) * H;
+    const tx = (pTop.x * 0.5 + 0.5) * W;
+    const ty = Math.max(120, (-pTop.y * 0.5 + 0.5) * H - 16);
+
+    item.el.style.display = 'block';
+    item.el.style.left = `${tx}px`;
+    item.el.style.top = `${ty}px`;
+    svgHtml += `<line x1="${bx.toFixed(1)}" y1="${by.toFixed(1)}" x2="${tx.toFixed(1)}" y2="${ty.toFixed(1)}" stroke="rgba(0,229,255,0.82)" stroke-width="2" />`;
+    svgHtml += `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="4.5" fill="#00e5ff" />`;
+  }
+  svg.innerHTML = svgHtml;
+}
+
+// ============================================================================
+// 6. Inspect Raycasting + Dock Pill Interactions
+// ============================================================================
+function sendInspectMessage(message) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const payload = new TextEncoder().encode(JSON.stringify(message));
+  const frame = new Uint8Array(5 + payload.length);
+  const dv = new DataView(frame.buffer);
+  dv.setUint8(0, 0x08);
+  dv.setUint32(1, payload.length, true);
+  frame.set(payload, 5);
+  ws.send(frame.buffer);
+}
+
+function sendInspectRequest(fx, fy, fz) {
+  state.inspectStreamActive = true;
+  sendInspectMessage({ dim: 0, fx, fy, fz });
+  wm.open('inspector');
+}
+
+function dismissInspector(closeWindow = true) {
+  if (state.inspectStreamActive) sendInspectMessage({ cancel: true });
+  state.inspectStreamActive = false;
+  state.inspected = null;
+  selectionBox.visible = false;
+  if (closeWindow && wm.windows.inspector.isOpen) {
+    wm.windows.inspector.isOpen = false;
+    wm.renderAll();
+  }
+}
+
+function toggleImmersiveMode() {
+  state.isImmersive = !state.isImmersive;
+  applyViewMode(true);
+}
+
+const raycaster = new THREE.Raycaster();
+let downPos = null;
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button === 0) downPos = { x: e.clientX, y: e.clientY };
+});
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!downPos || e.button !== 0) return;
+  const dist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
+  downPos = null;
+  if (dist > 5) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1
+  );
+  raycaster.setFromCamera(ndc, camera);
+  const targets = Array.from(state.meshes.values()).map(m => m.mesh).filter(m => m.visible);
+  const hits = raycaster.intersectObjects(targets, false);
+  if (hits.length > 0) {
+    const localPt = worldRoot.worldToLocal(hits[0].point.clone());
+    sendInspectRequest(localPt.x + state.origin.x, localPt.y + state.origin.y, localPt.z + state.origin.z);
+  } else if (wm.windows.inspector.pinMode === 'floating') {
+    dismissInspector(true);
+  }
+});
+
+// Wire Dock Pill buttons & dropdowns
+const wm = new PreviewWindowManager();
+document.getElementById('dock-btn-controls').onclick = () => wm.toggle('controls');
+document.getElementById('dock-btn-inspector').onclick = () => wm.toggle('inspector');
+document.getElementById('dock-btn-alerts').onclick = () => wm.toggle('alerts');
+document.getElementById('dock-btn-presets').onclick = (e) => {
+  e.stopPropagation();
+  document.getElementById('dock-pins-menu').classList.remove('open');
+  document.getElementById('dock-presets-menu').classList.toggle('open');
+};
+document.getElementById('dock-btn-pins').onclick = (e) => {
+  e.stopPropagation();
+  document.getElementById('dock-presets-menu').classList.remove('open');
+  document.getElementById('dock-pins-menu').classList.toggle('open');
+};
+document.querySelectorAll('#dock-presets-menu button').forEach(b => {
+  b.onclick = () => {
+    wm.applyPreset(b.dataset.preset);
+    document.getElementById('dock-presets-menu').classList.remove('open');
+  };
+});
+document.addEventListener('click', () => {
+  document.getElementById('dock-presets-menu').classList.remove('open');
+  document.getElementById('dock-pins-menu').classList.remove('open');
+});
+document.getElementById('btn-atlas-close').onclick = () => {
+  document.getElementById('atlas-modal').style.display = 'none';
+};
+
+applyLighting();
+applyViewMode(true);
+
+// ============================================================================
+// 7. Binary WebSocket Client (1:1 with WireProtocol.swift & protocol/SPEC.md)
 // ============================================================================
 let ws = null;
-
-function setConnectedUI(connected) {
-  state.connected = connected;
-  document.getElementById('pill-dot').classList.toggle('connected', connected);
-  document.getElementById('panel-dot').classList.toggle('connected', connected);
-  const btn = document.getElementById('btn-connect');
-  btn.textContent = connected ? '⚡ Disconnect' : '⚡ Connect';
-  btn.className = connected ? 'danger' : 'primary';
-}
 
 function clearSceneMeshes() {
   for (const item of state.meshes.values()) {
@@ -806,34 +2004,29 @@ function clearSceneMeshes() {
   state.meshes.clear();
   state.totalTris = 0;
   state.originLocked = false;
-  updateStatsUI();
 }
 
 function connectWS() {
   disconnectWS();
-  const host = document.getElementById('host-input').value.trim();
-  const url = `ws://${host}/ws`;
+  const url = `ws://${state.host}/ws`;
   ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     clearSceneMeshes();
-    setConnectedUI(true);
+    state.connected = true;
+    wm.renderAll();
   };
-  ws.onclose = () => setConnectedUI(false);
-  ws.onerror = () => setConnectedUI(false);
+  ws.onclose = () => { state.connected = false; wm.renderAll(); };
+  ws.onerror = () => { state.connected = false; wm.renderAll(); };
   ws.onmessage = (ev) => {
-    if (ev.data instanceof ArrayBuffer) {
-      handleBinaryFrame(ev.data);
-    }
+    if (ev.data instanceof ArrayBuffer) handleBinaryFrame(ev.data);
   };
 }
 
 function disconnectWS() {
-  if (ws) {
-    ws.close();
-    ws = null;
-  }
-  setConnectedUI(false);
+  if (ws) { ws.close(); ws = null; }
+  state.connected = false;
+  wm.renderAll();
 }
 
 function handleBinaryFrame(buf) {
@@ -844,131 +2037,123 @@ function handleBinaryFrame(buf) {
   if (buf.byteLength < 5 + payloadLen) return;
 
   if (msgType === 0x01) {
-    // HELLO_ATLAS
     let off = 5;
-    const version = view.getUint32(off, true); off += 4;
+    off += 4; // version
     const width = view.getUint32(off, true); off += 4;
     const height = view.getUint32(off, true); off += 4;
-    const tilePx = view.getUint16(off, true); off += 2;
-    const tpr = view.getUint16(off, true); off += 2;
+    off += 4; // tilePx + tpr
     const nameLen = view.getUint32(off, true); off += 4;
-    const nameBytes = new Uint8Array(buf, off, nameLen); off += nameLen;
-    state.worldName = new TextDecoder().decode(nameBytes);
-    document.getElementById('pill-world').textContent = state.worldName;
-    document.getElementById('panel-world').textContent = state.worldName;
+    state.worldName = new TextDecoder().decode(new Uint8Array(buf, off, nameLen)); off += nameLen;
 
     const pngLen = view.getUint32(off, true); off += 4;
     const pngBytes = new Uint8Array(buf, off, pngLen);
     const blob = new Blob([pngBytes], { type: 'image/png' });
     const objUrl = URL.createObjectURL(blob);
 
-    document.getElementById('atlas-info').textContent = `Active Atlas ${width}x${height} (${(pngLen/1024).toFixed(0)} KB, v${version})`;
+    document.getElementById('atlas-info').textContent = `Active Atlas ${width}×${height} (${(pngLen / 1024).toFixed(0)} KB PNG)`;
     document.getElementById('atlas-preview-img').src = objUrl;
 
-    createImageBitmap(blob).then((bmp) => {
+    const img = new Image();
+    img.onload = () => {
       const cvs = document.createElement('canvas');
-      cvs.width = width;
-      cvs.height = height;
+      cvs.width = img.width || width;
+      cvs.height = img.height || height;
       const ctx = cvs.getContext('2d');
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
+      ctx.drawImage(img, 0, 0);
       state.atlasCanvas = cvs;
       state.atlasCtx = ctx;
 
       const tex = new THREE.CanvasTexture(cvs);
       tex.magFilter = THREE.NearestFilter;
       tex.minFilter = THREE.NearestFilter;
-      tex.colorSpace = THREE.SRGBColorSpace;
       tex.generateMipmaps = false;
+      tex.colorSpace = THREE.SRGBColorSpace;
       tex.needsUpdate = true;
       state.atlasTexture = tex;
       for (const m of Object.values(mats)) {
         m.map = tex;
-        if (m === mats.torchlit) m.emissiveMap = tex;
         m.needsUpdate = true;
       }
-    }).catch(() => {});
+      URL.revokeObjectURL(objUrl);
+    };
+    img.src = objUrl;
+    wm.renderAll();
+
   } else if (msgType === 0x02) {
-    // NEAR_SUBCHUNK_MESH
     let off = 5;
     const dim = view.getInt32(off, true); off += 4;
     const cx = view.getInt32(off, true); off += 4;
     const cy = view.getInt32(off, true); off += 4;
     const cz = view.getInt32(off, true); off += 4;
     const layer = view.getUint8(off); off += 1;
-    const vCount = view.getUint32(off, true); off += 4;
-    const iCount = view.getUint32(off, true); off += 4;
+    const flags = view.getUint8(off); off += 1;
+    off += 2; // reserved
+    const vertexCount = view.getUint32(off, true); off += 4;
+    const indexCount = view.getUint32(off, true); off += 4;
 
     const key = `${dim}:${cx}:${cy}:${cz}:${layer}`;
-    if (state.meshes.has(key)) {
-      const old = state.meshes.get(key);
-      state.totalTris -= old.tris;
-      worldRoot.remove(old.mesh);
-      old.mesh.geometry.dispose();
+    const existing = state.meshes.get(key);
+    if (existing) {
+      state.totalTris -= existing.tris;
+      worldRoot.remove(existing.mesh);
+      existing.mesh.geometry.dispose();
       state.meshes.delete(key);
     }
-    if (vCount === 0 || iCount === 0) {
-      updateStatsUI();
-      return;
-    }
+    if (vertexCount === 0 || indexCount === 0) return;
 
-    const isV2 = payloadLen >= 25 + vCount * 36 + iCount * 4;
-    const stride = isV2 ? 36 : 32;
+    const hasVertexColor = (flags & 0x01) !== 0;
+    const stride = hasVertexColor ? 36 : 32;
+    const positions = new Float32Array(vertexCount * 3);
+    const normals = new Float32Array(vertexCount * 3);
+    const uvs = new Float32Array(vertexCount * 2);
+    const colors = new Float32Array(vertexCount * 3);
 
-    const pos = new Float32Array(vCount * 3);
-    const norm = new Float32Array(vCount * 3);
-    const uv = new Float32Array(vCount * 2);
-    const col = new Float32Array(vCount * 3);
-    for (let i = 0; i < vCount; i++) {
-      pos[i*3] = view.getFloat32(off, true);
-      pos[i*3+1] = view.getFloat32(off+4, true);
-      pos[i*3+2] = view.getFloat32(off+8, true);
-      norm[i*3] = view.getFloat32(off+12, true);
-      norm[i*3+1] = view.getFloat32(off+16, true);
-      norm[i*3+2] = view.getFloat32(off+20, true);
-      uv[i*2] = view.getFloat32(off+24, true);
-      uv[i*2+1] = view.getFloat32(off+28, true);
-      if (isV2) {
-        col[i*3] = view.getUint8(off+32) / 255.0;
-        col[i*3+1] = view.getUint8(off+33) / 255.0;
-        col[i*3+2] = view.getUint8(off+34) / 255.0;
+    for (let i = 0; i < vertexCount; i++) {
+      const base = off + i * stride;
+      positions[i * 3]     = view.getFloat32(base, true);
+      positions[i * 3 + 1] = view.getFloat32(base + 4, true);
+      positions[i * 3 + 2] = view.getFloat32(base + 8, true);
+      normals[i * 3]       = view.getFloat32(base + 12, true);
+      normals[i * 3 + 1]   = view.getFloat32(base + 16, true);
+      normals[i * 3 + 2]   = view.getFloat32(base + 20, true);
+      uvs[i * 2]           = view.getFloat32(base + 24, true);
+      uvs[i * 2 + 1]       = view.getFloat32(base + 28, true);
+      if (hasVertexColor) {
+        const rgba = view.getUint32(base + 32, true);
+        colors[i * 3]     = (rgba & 0xFF) / 255.0;
+        colors[i * 3 + 1] = ((rgba >>> 8) & 0xFF) / 255.0;
+        colors[i * 3 + 2] = ((rgba >>> 16) & 0xFF) / 255.0;
       } else {
-        col[i*3] = 1.0; col[i*3+1] = 1.0; col[i*3+2] = 1.0;
+        colors[i * 3] = colors[i * 3 + 1] = colors[i * 3 + 2] = 1.0;
       }
-      off += stride;
     }
-    const indices = new Uint32Array(iCount);
-    for (let i = 0; i < iCount; i++) {
-      indices[i] = view.getUint32(off, true);
-      off += 4;
+    off += vertexCount * stride;
+
+    const indices = new Uint32Array(indexCount);
+    for (let i = 0; i < indexCount; i++) {
+      indices[i] = view.getUint32(off + i * 4, true);
     }
 
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
-    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geo.setIndex(new THREE.BufferAttribute(indices, 1));
 
     const mesh = new THREE.Mesh(geo, materialForLayer(layer));
-    mesh.castShadow = layer !== 2;
+    mesh.castShadow = (layer === 0 || layer >= 7);
     mesh.receiveShadow = true;
-    mesh.position.set(
-      cx * 16 - state.origin.x,
-      cy * 16 - state.origin.y,
-      cz * 16 - state.origin.z
-    );
+    mesh.position.set(cx * 16 - state.origin.x, cy * 16 - state.origin.y, cz * 16 - state.origin.z);
     mesh.visible = cy <= state.maxSubchunkY;
     worldRoot.add(mesh);
 
-    const tris = Math.floor(iCount / 3);
+    const tris = Math.floor(indexCount / 3);
     state.totalTris += tris;
     state.meshes.set(key, { mesh, cx, cy, cz, layer, tris });
-    updateStatsUI();
+
   } else if (msgType === 0x04) {
-    // MESH_UNLOAD
-    if (payloadLen >= 17) {
+    if (payloadLen >= 17 && view.getUint8(5) === 0) {
       const dim = view.getInt32(6, true);
       const cx = view.getInt32(10, true);
       const cy = view.getInt32(14, true);
@@ -982,10 +2167,9 @@ function handleBinaryFrame(buf) {
           state.meshes.delete(k);
         }
       }
-      updateStatsUI();
     }
+
   } else if (msgType === 0x05) {
-    // ENTITY_BATCH (Live Player Beacon)
     if (payloadLen >= 20) {
       const px = view.getFloat32(9, true);
       const py = view.getFloat32(13, true);
@@ -996,17 +2180,14 @@ function handleBinaryFrame(buf) {
       playerBeacon.rotation.y = (-yaw * Math.PI) / 180;
       playerBeacon.visible = true;
     }
+
   } else if (msgType === 0x06) {
-    // TELEMETRY_TICK
     const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
     try {
       const tick = JSON.parse(jsonStr);
       state.tps = tick.tps ?? 20.0;
-      // Lock world origin ONCE on initial connect so walking around in-game NEVER shifts
-      // the preview camera or world meshes — only the cyan player beacon moves!
       if (!state.originLocked) {
-        const newOrigin = new THREE.Vector3(tick.originX || 0, tick.originY || 65, tick.originZ || 0);
-        state.origin.copy(newOrigin);
+        state.origin.set(tick.originX || 0, tick.originY || 65, tick.originZ || 0);
         state.originLocked = true;
         repositionAllMeshes();
         if (state.lastPlayerPos) {
@@ -1017,24 +2198,34 @@ function handleBinaryFrame(buf) {
           );
         }
       }
-      document.getElementById('footer-tps').textContent = `${state.tps.toFixed(1)} TPS`;
     } catch {}
+
   } else if (msgType === 0x09) {
-    // INSPECT_RESPONSE: tooltip stream frames; late frames after cancel are dropped.
-    if (!inspectStreamActive) return;
+    if (!state.inspectStreamActive) return;
     const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
     try {
-      showInspectorCard(JSON.parse(jsonStr));
+      const r = JSON.parse(jsonStr);
+      state.inspected = r;
+      selectionBox.position.set(r.x + 0.5 - state.origin.x, r.y + 0.5 - state.origin.y, r.z + 0.5 - state.origin.z);
+      selectionBox.visible = true;
+      const pinId = `pin-${r.x}-${r.y}-${r.z}`;
+      if (state.pinnedCopies.has(pinId)) {
+        state.pinnedCopies.get(pinId).result = r;
+        renderPinnedCard(state.pinnedCopies.get(pinId));
+      }
+      wm.renderAll();
     } catch {}
+
   } else if (msgType === 0x0B) {
-    // ALERT_BEACONS (GregTech Maintenance & Fault Beacons)
     const jsonStr = new TextDecoder().decode(new Uint8Array(buf, 5, payloadLen));
     try {
       const batch = JSON.parse(jsonStr);
-      updateAlertBeacons(batch.alerts || []);
+      state.alerts = Array.isArray(batch.alerts) ? batch.alerts : [];
+      rebuildAlertBeacons();
+      wm.renderAll();
     } catch {}
+
   } else if (msgType === 0x0C) {
-    // ATLAS_TILE_PATCH (Active-only dynamic tiles + live fluid/machine texture animations!)
     if (!state.atlasCtx || !state.atlasTexture || payloadLen < 2) return;
     let off = 5;
     const patchCount = view.getUint16(off, true); off += 2;
@@ -1067,114 +2258,21 @@ function handleBinaryFrame(buf) {
   }
 }
 
-function updateStatsUI() {
-  const txt = `${state.meshes.size} meshes · ${Math.floor(state.totalTris / 1000)}k tris`;
-  document.getElementById('pill-meshes').textContent = txt;
-  document.getElementById('footer-meshes').textContent = txt;
-}
-
 // ============================================================================
-// 4. UI Wiring + DiscordWrapper-Style Scaling + Dragging + WASD 1:1 Fly
+// 8. WASD 1:1 Fly + Render Loop + 1 Hz Perf Telemetry
 // ============================================================================
-document.getElementById('btn-connect').onclick = () => state.connected ? disconnectWS() : connectWS();
-document.getElementById('btn-atlas').onclick = () => {
-  const el = document.getElementById('atlas-modal');
-  el.style.display = el.style.display === 'flex' ? 'none' : 'flex';
-};
-document.getElementById('btn-atlas-close').onclick = () => {
-  document.getElementById('atlas-modal').style.display = 'none';
-};
-document.getElementById('btn-mode').onclick = () => {
-  state.isImmersive = !state.isImmersive;
-  const b = document.getElementById('btn-mode');
-  b.textContent = state.isImmersive ? '↩ Exit 1:1' : '🥽 1:1 Space';
-  b.className = state.isImmersive ? 'orange' : 'indigo';
-  applyViewMode();
-};
-document.getElementById('btn-reset').onclick = () => applyViewMode();
-document.getElementById('btn-shadows').onclick = () => {
-  state.shadows = !state.shadows;
-  const b = document.getElementById('btn-shadows');
-  b.textContent = state.shadows ? 'Shadows: On' : 'Shadows: Off';
-  b.className = state.shadows ? 'small teal' : 'small';
-  applyLighting();
-};
-
-document.querySelectorAll('.tod-btn').forEach(btn => {
-  btn.onclick = () => {
-    state.timeOfDay = btn.dataset.tod;
-    document.querySelectorAll('.tod-btn').forEach(b => b.classList.toggle('orange', b === btn));
-    applyLighting();
-  };
-});
-
-document.querySelectorAll('.xray-btn').forEach(btn => {
-  btn.onclick = () => {
-    state.xray = btn.dataset.xray;
-    document.querySelectorAll('.xray-btn').forEach(b => b.classList.toggle('primary', b === btn));
-    applyXRay();
-  };
-});
-
-document.getElementById('btn-yminus').onclick = () => {
-  state.maxSubchunkY = Math.max(0, state.maxSubchunkY - 1);
-  applyYSlice();
-};
-document.getElementById('btn-yplus').onclick = () => {
-  state.maxSubchunkY = Math.min(15, state.maxSubchunkY + 1);
-  applyYSlice();
-};
-document.querySelectorAll('.ypreset-btn').forEach(btn => {
-  btn.onclick = () => {
-    state.maxSubchunkY = parseInt(btn.dataset.y, 10);
-    document.querySelectorAll('.ypreset-btn').forEach(b => b.classList.toggle('purple', b === btn));
-    applyYSlice();
-  };
-});
-
-// DiscordWrapper-style ControlPanel scaling (resize: both + ResizeObserver + style.zoom + live Scale readout)
-const shell = document.getElementById('control-panel-shell');
-const panel = document.getElementById('control-panel');
-const BASE_W = 310;
-new ResizeObserver(entries => {
-  for (const e of entries) {
-    const w = Math.round(e.contentRect.width);
-    const h = Math.round(e.contentRect.height);
-    const scale = Math.max(0.75, Math.min(1.75, w / BASE_W));
-    panel.style.zoom = scale.toFixed(3);
-    document.getElementById('pill-scale').textContent = `Scale: ${Math.round(scale * 100)}% (${w}×${h})`;
-  }
-}).observe(shell);
-
-// Draggable detached ControlPanel
-let dragging = false, dragOffX = 0, dragOffY = 0;
-document.getElementById('panel-drag-handle').addEventListener('pointerdown', (e) => {
-  dragging = true;
-  const r = shell.getBoundingClientRect();
-  dragOffX = e.clientX - r.left;
-  dragOffY = e.clientY - r.top;
-});
-window.addEventListener('pointermove', (e) => {
-  if (!dragging) return;
-  shell.style.left = `${Math.max(8, e.clientX - dragOffX)}px`;
-  shell.style.top = `${Math.max(8, e.clientY - dragOffY)}px`;
-});
-window.addEventListener('pointerup', () => dragging = false);
-
-// WASD fly in 1:1 Space
 const keys = new Set();
 window.addEventListener('keydown', e => { if (document.activeElement.tagName !== 'INPUT') keys.add(e.code); });
 window.addEventListener('keyup', e => keys.delete(e.code));
-
+window.addEventListener('pagehide', () => {
+  if (state.inspectStreamActive) sendInspectMessage({ cancel: true });
+});
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-// ============================================================================
-// 5. Render Loop + 1 Hz Perf Telemetry
-// ============================================================================
 let lastTime = performance.now();
 let frames = 0, accumMs = 0, lastPerfEmit = performance.now();
 
@@ -1204,14 +2302,14 @@ function animate(now) {
 
   controls.update();
   renderer.render(scene, camera);
+  updatePinnedCardsProjection();
 
   frames++;
   accumMs += dt * 1000;
   if (now - lastPerfEmit >= 1000) {
     const avgMs = frames > 0 ? accumMs / frames : 0;
-    const fps = avgMs > 0 ? Math.min(240, 1000 / avgMs) : 0;
-    document.getElementById('pill-fps').textContent = `${fps.toFixed(0)} fps · ${avgMs.toFixed(1)}ms`;
-    document.getElementById('panel-fps').textContent = `${fps.toFixed(0)} fps`;
+    state.fps = avgMs > 0 ? Math.min(240, 1000 / avgMs) : 0;
+    document.getElementById('dock-fps').textContent = `${state.fps.toFixed(0)} fps`;
     frames = 0;
     accumMs = 0;
     lastPerfEmit = now;
