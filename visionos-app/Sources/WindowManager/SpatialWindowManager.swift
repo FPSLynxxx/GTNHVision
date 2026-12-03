@@ -1649,7 +1649,7 @@ final class SpatialWindowManager: ObservableObject {
                 isMinimized: false,
                 pinMode: item.pinMode,
                 dockedTo: item.dockedTo,
-                tabParentId: item.tabParentId,
+                tabParentId: nil,
                 activeTabId: nil,
                 pinnedInspectSnapshot: item.snapshot,
                 validationError: nil,
