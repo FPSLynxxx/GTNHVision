@@ -671,6 +671,8 @@ const state = {
   xray: 'All',
   maxSubchunkY: 15,
   origin: new THREE.Vector3(0, 65, 0),
+  originLocked: false,
+  lastPlayerPos: null,
   atlasTexture: null,
   atlasCanvas: null,
   atlasCtx: null,
@@ -803,6 +805,7 @@ function clearSceneMeshes() {
   }
   state.meshes.clear();
   state.totalTris = 0;
+  state.originLocked = false;
   updateStatsUI();
 }
 
@@ -988,6 +991,7 @@ function handleBinaryFrame(buf) {
       const py = view.getFloat32(13, true);
       const pz = view.getFloat32(17, true);
       const yaw = view.getFloat32(21, true);
+      state.lastPlayerPos = new THREE.Vector3(px, py, pz);
       playerBeacon.position.set(px - state.origin.x, py - state.origin.y, pz - state.origin.z);
       playerBeacon.rotation.y = (-yaw * Math.PI) / 180;
       playerBeacon.visible = true;
@@ -998,10 +1002,20 @@ function handleBinaryFrame(buf) {
     try {
       const tick = JSON.parse(jsonStr);
       state.tps = tick.tps ?? 20.0;
-      const newOrigin = new THREE.Vector3(tick.originX || 0, tick.originY || 65, tick.originZ || 0);
-      if (newOrigin.distanceTo(state.origin) > 0.5) {
+      // Lock world origin ONCE on initial connect so walking around in-game NEVER shifts
+      // the preview camera or world meshes — only the cyan player beacon moves!
+      if (!state.originLocked) {
+        const newOrigin = new THREE.Vector3(tick.originX || 0, tick.originY || 65, tick.originZ || 0);
         state.origin.copy(newOrigin);
+        state.originLocked = true;
         repositionAllMeshes();
+        if (state.lastPlayerPos) {
+          playerBeacon.position.set(
+            state.lastPlayerPos.x - state.origin.x,
+            state.lastPlayerPos.y - state.origin.y,
+            state.lastPlayerPos.z - state.origin.z
+          );
+        }
       }
       document.getElementById('footer-tps').textContent = `${state.tps.toFixed(1)} TPS`;
     } catch {}

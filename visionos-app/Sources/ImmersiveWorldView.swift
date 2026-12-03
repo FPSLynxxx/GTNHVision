@@ -92,6 +92,20 @@ struct ImmersiveWorldView: View {
             applySkyAndSun(force: true)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
+                var headWorldPos: SIMD3<Float>? = nil
+                if windowManager.hasWorldPinnedWindows,
+                   worldTracking.state == .running,
+                   let anchor = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) {
+                    let c = anchor.originFromAnchorTransform.columns.3
+                    headWorldPos = SIMD3<Float>(c.x, c.y, c.z)
+                }
+                windowRig.stepAnimations(
+                    dt: Float(event.deltaTime),
+                    manager: windowManager,
+                    sceneManager: sceneManager,
+                    isImmersive: true,
+                    headWorldPos: headWorldPos
+                )
                 bridge.profiler.recordFrame(
                     deltaTime: event.deltaTime,
                     activeMeshes: sceneManager.activeEntitiesCount,
@@ -142,8 +156,11 @@ struct ImmersiveWorldView: View {
                     bridge.dismissInspector()
                 }
             }
+            bridge.onInspectResult = { result in
+                windowManager.updatePinnedCopiesIfMatching(result)
+            }
             windowManager.onRecenterWorkspace = {
-                recenterWorkspaceToHead()
+                recenterWorkspaceToHead(immediate: false)
             }
             startHeadTrackingAndCenterWorkspace()
         }
@@ -178,9 +195,9 @@ struct ImmersiveWorldView: View {
                         if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
                             activeWindowDragId = winId
                             windowManager.beginDrag(id: winId)
-                        } else if let winId = SpatialWindowRig.resizeWindowId(from: value.entity) {
-                            activeWindowResizeId = winId
-                            windowManager.beginResize(id: winId)
+                        } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
+                            activeWindowResizeId = target.id
+                            windowManager.beginResize(id: target.id, corner: target.corner)
                         } else {
                             dragStartOffset = sceneManager.immersiveFlyOffset
                         }
@@ -262,7 +279,7 @@ struct ImmersiveWorldView: View {
             }
             for _ in 0..<40 {
                 guard !Task.isCancelled else { return }
-                if worldTracking.state == .running, recenterWorkspaceToHead() {
+                if worldTracking.state == .running, recenterWorkspaceToHead(immediate: true) {
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(50))
@@ -271,7 +288,7 @@ struct ImmersiveWorldView: View {
     }
 
     @discardableResult
-    private func recenterWorkspaceToHead() -> Bool {
+    private func recenterWorkspaceToHead(immediate: Bool = false) -> Bool {
         guard worldTracking.state == .running,
               let anchor = worldTracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()) else {
             return false
@@ -283,8 +300,9 @@ struct ImmersiveWorldView: View {
         let fwd = simd_normalize(rawForward)
         let yaw = atan2(-fwd.x, -fwd.z)
 
-        windowRig.workspaceRoot.position = headPos + fwd * 1.18 + SIMD3<Float>(0, -0.06, 0)
-        windowRig.workspaceRoot.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        let targetPos = headPos + fwd * 1.18 + SIMD3<Float>(0, -0.06, 0)
+        let targetRot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        windowRig.animateWorkspace(toPosition: targetPos, orientation: targetRot, immediate: immediate)
         return true
     }
 

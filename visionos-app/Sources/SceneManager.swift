@@ -91,6 +91,7 @@ final class SceneManager: ObservableObject {
     private var infraHighlightMaterial = UnlitMaterial(color: .white)
 
     private var worldOrigin: SIMD3<Float> = .zero
+    private var hasLockedWorldOrigin: Bool = false
 
     init() {
         worldRoot.name = "GTNHWorldRoot"
@@ -301,7 +302,15 @@ final class SceneManager: ObservableObject {
         }
     }
 
-    func setWorldOrigin(_ origin: SIMD3<Float>) {
+    func resetWorldOriginLock() {
+        hasLockedWorldOrigin = false
+    }
+
+    func setWorldOrigin(_ origin: SIMD3<Float>, force: Bool = false) {
+        // Lock world origin ONCE per connection so moving the Minecraft player never shifts
+        // the Vision Pro diorama or 1:1 camera — only the cyan PlayerBeacon glides across the base!
+        guard !hasLockedWorldOrigin || force else { return }
+        hasLockedWorldOrigin = true
         if simd_distance(worldOrigin, origin) > 0.01 {
             worldOrigin = origin
             for (key, entity) in entities {
@@ -318,6 +327,13 @@ final class SceneManager: ObservableObject {
             }
             if let r = inspectedBlock, let sel = selectionHighlightEntity {
                 sel.position = localPositionInWorldRoot(x: r.x, y: r.y, z: r.z)
+            }
+            if let beacon = playerBeaconEntity, beacon.isEnabled {
+                beacon.position = SIMD3<Float>(
+                    lastPlayerWorldPos.x - worldOrigin.x,
+                    lastPlayerWorldPos.y - worldOrigin.y + 0.9,
+                    lastPlayerWorldPos.z - worldOrigin.z
+                )
             }
         }
     }

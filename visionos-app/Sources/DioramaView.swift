@@ -67,6 +67,13 @@ struct DioramaView: View {
             updateTabletopSun(sun)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
+                windowRig.stepAnimations(
+                    dt: Float(event.deltaTime),
+                    manager: windowManager,
+                    sceneManager: sceneManager,
+                    isImmersive: false,
+                    headWorldPos: nil
+                )
                 if !sceneManager.isImmersiveOpen {
                     bridge.profiler.recordFrame(
                         deltaTime: event.deltaTime,
@@ -122,6 +129,9 @@ struct DioramaView: View {
                     bridge.dismissInspector()
                 }
             }
+            bridge.onInspectResult = { result in
+                windowManager.updatePinnedCopiesIfMatching(result)
+            }
         }
         .onDisappear {
             frameSub?.cancel()
@@ -161,9 +171,9 @@ struct DioramaView: View {
                         if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
                             activeWindowDragId = winId
                             windowManager.beginDrag(id: winId)
-                        } else if let winId = SpatialWindowRig.resizeWindowId(from: value.entity) {
-                            activeWindowResizeId = winId
-                            windowManager.beginResize(id: winId)
+                        } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
+                            activeWindowResizeId = target.id
+                            windowManager.beginResize(id: target.id, corner: target.corner)
                         } else {
                             dragStartOffset = sceneManager.dioramaOffset
                         }

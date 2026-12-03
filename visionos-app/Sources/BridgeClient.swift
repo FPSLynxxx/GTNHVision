@@ -12,6 +12,7 @@ final class BridgeClient: ObservableObject {
 
     let sceneManager = SceneManager()
     let profiler = PerfProfiler()
+    var onInspectResult: ((InspectResult) -> Void)?
 
     init() {
         profiler.configure { [weak self] snap in
@@ -31,6 +32,7 @@ final class BridgeClient: ObservableObject {
 
     func connect() {
         disconnect()
+        sceneManager.resetWorldOriginLock()
         let cleaned = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: "ws://\(cleaned)/ws") else {
             statusText = "Invalid host"
@@ -176,6 +178,7 @@ final class BridgeClient: ObservableObject {
                   let result = try? JSONDecoder().decode(InspectResult.self, from: payload) else { break }
             if sceneManager.inspectedBlock != result {
                 sceneManager.setInspectedBlock(result)
+                onInspectResult?(result)
             }
         case .atlasTilePatch:
             // Decode incremental active-atlas & animation tile PNGs off the main thread

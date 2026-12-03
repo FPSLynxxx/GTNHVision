@@ -6,7 +6,9 @@ import ImageIO
 struct InspectorCardView: View {
     let result: InspectResult
     let isImmersive: Bool
+    var isPinnedCopy: Bool = false
     let onFlyHere: () -> Void
+    var onPinCopyIn3D: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     /// Decoded tooltip, keyed by the base64 payload it came from so decoding only runs when the payload changes.
@@ -26,6 +28,21 @@ struct InspectorCardView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Color.secondary)
                 Spacer(minLength: 0)
+                if !isPinnedCopy, let onPinCopyIn3D {
+                    Button(action: onPinCopyIn3D) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mappin.and.ellipse")
+                            Text("Pin 3D")
+                                .font(.caption.bold())
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Color.cyan)
+                    .hoverEffect(.highlight)
+                    .help("Pin an independent 3D copy above this block")
+                }
                 if isImmersive {
                     Button(action: onFlyHere) {
                         HStack(spacing: 5) {
