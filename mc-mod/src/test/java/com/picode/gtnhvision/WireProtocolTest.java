@@ -160,4 +160,37 @@ public class WireProtocolTest {
         assertTrue(parsed.contains("\"liveRefresh\":true"));
         assertTrue(parsed.contains("\"validateId\":\"locked-waila-1\""));
     }
+
+    @Test
+    public void testEncodeDhLodTileMeshMatchesEngineAndSpec() {
+        float[] posNorm = {
+            0f, 64f, 0f, 0f, 1f, 0f,
+            0f, 64f, 64f, 0f, 1f, 0f,
+            64f, 64f, 64f, 0f, 1f, 0f
+        };
+        int[] colors = { 0xFF48A36A, 0xFF48A36A, 0xFF48A36A };
+        int[] indices = { 0, 1, 2 };
+
+        byte[] protoFrame = WireProtocol.encodeDhLodTileMesh(0, (byte) 2, -3, 5, posNorm, colors, 3, indices, 3);
+        byte[] engineFrame = com.picode.gtnhvision.engine.DistantHorizonsLodEngine.encodeDhLodTileMesh(0, 2, -3, 5, posNorm, colors, 3, indices, 3);
+        assertArrayEquals(protoFrame, engineFrame);
+
+        ByteBuffer bb = ByteBuffer.wrap(protoFrame).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(WireProtocol.MSG_DH_LOD_TILE_MESH, bb.get());
+        int expectedPayload = 21 + 3 * 28 + 3 * 4;
+        assertEquals(expectedPayload, bb.getInt());
+        assertEquals(0, bb.getInt());
+        assertEquals((byte) 2, bb.get());
+        assertEquals(-3, bb.getInt());
+        assertEquals(5, bb.getInt());
+        assertEquals(3, bb.getInt());
+        assertEquals(3, bb.getInt());
+        assertEquals(0f, bb.getFloat(), 1e-6f);
+        assertEquals(64f, bb.getFloat(), 1e-6f);
+        assertEquals(0f, bb.getFloat(), 1e-6f);
+        assertEquals(0f, bb.getFloat(), 1e-6f);
+        assertEquals(1f, bb.getFloat(), 1e-6f);
+        assertEquals(0f, bb.getFloat(), 1e-6f);
+        assertEquals(0xFF48A36A, bb.getInt());
+    }
 }

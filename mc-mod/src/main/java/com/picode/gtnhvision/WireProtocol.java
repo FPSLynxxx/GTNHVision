@@ -116,6 +116,45 @@ public final class WireProtocol {
         return buf.array();
     }
 
+    /**
+     * Encodes a Phase 3 Distant Horizons coarse regional LOD tile (`0x03`, Vertex28: pos3 + norm3 + rgba8).
+     */
+    public static byte[] encodeDhLodTileMesh(
+            int dim,
+            byte tier,
+            int rx,
+            int rz,
+            float[] posNorm,
+            int[] colorsRgba,
+            int vertexCount,
+            int[] indices,
+            int indexCount) {
+        int payloadLen = 21 + vertexCount * 28 + indexCount * 4;
+        ByteBuffer buf = ByteBuffer.allocate(5 + payloadLen).order(ByteOrder.LITTLE_ENDIAN);
+        buf.put(MSG_DH_LOD_TILE_MESH);
+        buf.putInt(payloadLen);
+        buf.putInt(dim);
+        buf.put(tier);
+        buf.putInt(rx);
+        buf.putInt(rz);
+        buf.putInt(vertexCount);
+        buf.putInt(indexCount);
+        for (int i = 0; i < vertexCount; i++) {
+            int o = i * 6;
+            buf.putFloat(posNorm[o]);
+            buf.putFloat(posNorm[o + 1]);
+            buf.putFloat(posNorm[o + 2]);
+            buf.putFloat(posNorm[o + 3]);
+            buf.putFloat(posNorm[o + 4]);
+            buf.putFloat(posNorm[o + 5]);
+            buf.putInt(colorsRgba[i]);
+        }
+        for (int i = 0; i < indexCount; i++) {
+            buf.putInt(indices[i]);
+        }
+        return buf.array();
+    }
+
     public static byte[] encodePlayerBeacon(int dim, float x, float y, float z, float yawDeg) {
         int payloadLen = 20;
         ByteBuffer buf = ByteBuffer.allocate(5 + payloadLen).order(ByteOrder.LITTLE_ENDIAN);

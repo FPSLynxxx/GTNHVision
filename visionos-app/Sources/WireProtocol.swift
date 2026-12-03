@@ -102,6 +102,32 @@ struct NearSubchunkPacket {
     let indices: [UInt32]
 }
 
+struct DhLodKey: Hashable {
+    let dim: Int32
+    let tier: UInt8
+    let rx: Int32
+    let rz: Int32
+
+    /// Tile footprint in Minecraft blocks: Tier 1 = 64, Tier 2 = 128, Tier 3 = 256.
+    var tileBlocks: Int {
+        switch tier {
+        case 1: return 64
+        case 2: return 128
+        case 3: return 256
+        default: return 64 << Int(max(0, Int(tier) - 1))
+        }
+    }
+}
+
+struct DhLodTilePacket {
+    let key: DhLodKey
+    let positions: [SIMD3<Float>]
+    let normals: [SIMD3<Float>]
+    /// Packed RGBA8 colors (R in low byte, G, B, A)
+    let rawColors: [UInt32]
+    let indices: [UInt32]
+}
+
 struct PlayerBeaconPacket {
     let dim: Int32
     let x: Float
@@ -379,6 +405,68 @@ enum WireDecoder {
                 normals: normals,
                 uvs: uvs,
                 colors: colors,
+                rawColors: rawColors,
+                indices: indices
+            )
+        }
+    }
+
+    static func decodeDhLodTileMesh(_ payload: Data) -> DhLodTilePacket? {
+        guard payload.count >= 21 else { return nil }
+        return payload.withUnsafeBytes { raw -> DhLodTilePacket? in
+            let dim = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian)
+            let tier = raw.load(fromByteOffset: 4, as: UInt8.self)
+            guard tier >= 1 && tier <= 4 else { return nil }
+            let rx = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 5, as: UInt32.self).littleEndian)
+            let rz = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 9, as: UInt32.self).littleEndian)
+            let vCountRaw = raw.loadUnaligned(fromByteOffset: 13, as: UInt32.self).littleEndian
+            let iCountRaw = raw.loadUnaligned(fromByteOffset: 17, as: UInt32.self).littleEndian
+            guard vCountRaw <= UInt32(maxVerticesPerSubchunk),
+                  iCountRaw <= UInt32(maxIndicesPerSubchunk),
+                  iCountRaw % 3 == 0 else {
+                return nil
+            }
+            let vCount = Int(vCountRaw)
+            let iCount = Int(iCountRaw)
+            let expectedBytes = 21 + vCount * 28 + iCount * 4
+            guard payload.count >= expectedBytes else { return nil }
+
+            var positions: [SIMD3<Float>] = []
+            var normals: [SIMD3<Float>] = []
+            var rawColors: [UInt32] = []
+            positions.reserveCapacity(vCount)
+            normals.reserveCapacity(vCount)
+            rawColors.reserveCapacity(vCount)
+
+            var offset = 21
+            for _ in 0..<vCount {
+                let px = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian)
+                let py = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self).littleEndian)
+                let pz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self).littleEndian)
+                let nx = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self).littleEndian)
+                let ny = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 16, as: UInt32.self).littleEndian)
+                let nz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 20, as: UInt32.self).littleEndian)
+                let rgba = raw.loadUnaligned(fromByteOffset: offset + 24, as: UInt32.self).littleEndian
+                guard px.isFinite && py.isFinite && pz.isFinite else { return nil }
+                positions.append(SIMD3<Float>(px, py, pz))
+                normals.append(SIMD3<Float>(nx, ny, nz))
+                rawColors.append(rgba)
+                offset += 28
+            }
+
+            var indices: [UInt32] = []
+            indices.reserveCapacity(iCount)
+            for _ in 0..<iCount {
+                let idx = raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian
+                guard Int(idx) < vCount else { return nil }
+                indices.append(idx)
+                offset += 4
+            }
+
+            return DhLodTilePacket(
+                key: DhLodKey(dim: dim, tier: tier, rx: rx, rz: rz),
+                positions: positions,
+                normals: normals,
                 rawColors: rawColors,
                 indices: indices
             )

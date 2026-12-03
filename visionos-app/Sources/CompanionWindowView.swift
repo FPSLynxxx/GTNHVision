@@ -74,6 +74,29 @@ struct CompanionWindowView: View {
 
             Spacer(minLength: 8)
 
+            if sceneManager.isImmersiveOpen && sceneManager.usePassthrough {
+                Button {
+                    sceneManager.usePassthrough = false
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.caption2.bold())
+                        Text("Topmost")
+                            .font(.caption2.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.indigo)
+                .hoverEffect(.highlight)
+                .help("Switch 1:1 Space to Skybox so visionOS composites Companion strictly on the top-most layer")
+            }
+
             if let topAlert = sceneManager.highestSeverityAlert {
                 let isFault = topAlert.severity == "fault"
                 let count = sceneManager.alertBeacons.count

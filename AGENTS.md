@@ -169,11 +169,11 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
 - [ ] **Done when:** All Phase 2 diagnostics, real TPS/LSC telemetry, multi-dimension switching, and desktop preview parity are verified live without needing live entities/mobs/dropped items.
 
 ### Phase 3 — Distant Horizons (DH) Multi-Ring LOD Engine & 1:1 `ImmersiveSpace`
-- [ ] Integrate safe read-only `DistantHorizons.sqlite` (or in-process DH API) reader into `bridge/` / `server-mod/`.
-- [ ] Implement coarse regional DH LOD greedy mesher (`Tier 1–3`, untextured vertex-colored) with **Near-Chunk Occupancy Bitmask** seam culling.
-- [x] Add 1:1 `ImmersiveSpace` fly-through mode with Passthrough / Sky Dome toggle and gaze-relative locomotion.
-- [ ] Add progressive concentric DH LOD streaming (`0x03`), horizon fog, and LRU memory eviction (`≤ 1.2 GB` RSS, `≤ 2.0M` tris, **90 fps locked**).
-- [ ] **Done when:** Standing inside the base at 1:1 scale renders crisp near-field GTNH machines seamlessly transitioning into 64–128+ chunks of Distant Horizons terrain at 90 fps with zero Z-fighting.
+- [x] Integrate safe in-process Distant Horizons API (`DhApi$Delayed` reflection + soft cache, zero-GL, off-tick background worker) into `mc-mod/` (`DistantHorizonsLodEngine.java`).
+- [x] Implement coarse regional DH LOD 2D greedy mesher + cliff skirts (`Tier 1–3`: `64×64`, `128×128`, `256×256`, untextured vertex-colored `Vertex28`) with **Near-Chunk Occupancy Bitmask** & inner-ring seam culling.
+- [x] Add 1:1 `ImmersiveSpace` fly-through mode defaulting to Skybox (`.progressive`) with Passthrough toggle, topmost Companion compositing, and gaze-relative locomotion.
+- [x] Add progressive concentric DH LOD streaming (`0x03` / `0x04`), `StockDhLod` MaterialX radial horizon fog, and bounded LRU eviction (`≤ 140` tiles, `≤ 1.2 GB` RSS, **90 fps locked**).
+- [ ] **Done when:** Standing inside the base at 1:1 scale is verified live on Vision Pro rendering crisp near-field GTNH machines seamlessly transitioning into 64–128+ chunks of Distant Horizons terrain at 90 fps with zero Z-fighting.
 
 ### Phase 4 — Pure Server-Side Mode (End-Goal Directive)
 - [ ] Retire temporary `CLIENT` capture bridge so GTNH Vision runs **100% headless on the server + Apple Vision Pro** (zero Minecraft client required).

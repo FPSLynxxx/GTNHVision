@@ -668,4 +668,35 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(uiY).toBeGreaterThan(worldY + 0.40);
     expect(uiZ).toBeLessThan(worldZ - 0.40);
   });
+
+  test("Immersive defaults to Skybox with topmost Companion compositing & Phase 3 Distant Horizons multi-ring LOD pipeline", () => {
+    const appSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "GTNHVisionApp.swift"), "utf8");
+    const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
+    const immSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ImmersiveWorldView.swift"), "utf8");
+    const wireSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WireProtocol.swift"), "utf8");
+    const bridgeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "BridgeClient.swift"), "utf8");
+    const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
+    const dhJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "DistantHorizonsLodEngine.java"), "utf8");
+
+    // 1. Immersive defaults to Skybox + topmost Companion compositing
+    expect(appSwift).toContain("immersionStyle: ImmersionStyle = .progressive(0.0...1.0, initialAmount: 1.0)");
+    expect(appSwift).toContain(".upperLimbVisibility(.visible)");
+    expect(smSwift).toContain("@Published var usePassthrough: Bool = false");
+    expect(smSwift).toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0)");
+    expect(immSwift).toContain("ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0)");
+
+    // 2. Phase 3 DH shader, 0x03 wire decoder, LRU renderer & Java multi-ring engine
+    expect(usda).toContain('def Material "StockDhLod"');
+    expect(usda).toContain("inputs:fogStart");
+    expect(usda).toContain("inputs:fogEnd");
+    expect(wireSwift).toContain("static func decodeDhLodTileMesh");
+    expect(bridgeSwift).toContain("case .dhLodTileMesh:");
+    expect(smSwift).toContain("func enqueueDhLodTile");
+    expect(smSwift).toContain("func unloadDhLodTile");
+    expect(smSwift).toContain("maxActiveDhTiles");
+    expect(dhJava).toContain("DhApi$Delayed");
+    expect(dhJava).toContain("nearChunkOccupancy");
+    expect(dhJava).toContain("encodeDhLodTileMesh");
+    expect(dhJava).not.toContain("org.lwjgl");
+  });
 });

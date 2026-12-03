@@ -169,6 +169,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private final ConcurrentLinkedQueue<double[]> pendingInspectRequests = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<String[]> pendingValidateRequests = new ConcurrentLinkedQueue<>();
     private final WailaCaptureEngine waila = new WailaCaptureEngine();
+    private final DistantHorizonsLodEngine dhLodEngine = new DistantHorizonsLodEngine();
 
     @Override
     public void start(
@@ -196,6 +197,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     @Override
     public void stop() {
         waila.shutdown();
+        dhLodEngine.shutdown();
         detachWorldAccess();
         if (wsServer != null) {
             wsServer.stop();
@@ -231,6 +233,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (dim != lastDim || mc.theWorld != hookedWorld) {
             detachWorldAccess();
             waila.cancel();
+            dhLodEngine.onDimensionChanged(wsServer);
             dimChanged = (lastDim != Integer.MIN_VALUE && dim != lastDim);
             lastDim = dim;
             wsServer.clearCache();
@@ -311,12 +314,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             String envFields = sampleEnvironmentFieldsJson(mc.theWorld, px, py, pz);
             String json = String.format(
                     Locale.US,
-                    "{\"world\":\"GTNH 2.9.0 (Live Client)\",\"mode\":\"client-v3-active-atlas\",\"dim\":%d,\"dimName\":\"%s\",\"tps\":%.1f,\"mspt\":%.1f,\"nearSubchunks\":%d,\"dhTiles\":0,\"totalTriangles\":%d,\"originX\":%d,\"originY\":%d,\"originZ\":%d%s}",
+                    "{\"world\":\"GTNH 2.9.0 (Live Client)\",\"mode\":\"client-v3-active-atlas\",\"dim\":%d,\"dimName\":\"%s\",\"tps\":%.1f,\"mspt\":%.1f,\"nearSubchunks\":%d,\"dhTiles\":%d,\"totalTriangles\":%d,\"originX\":%d,\"originY\":%d,\"originZ\":%d%s}",
                     dim,
                     escapeJson(dimName),
                     measuredTps,
                     measuredMspt,
                     loadedSubchunks.size(),
+                    dhLodEngine.getActiveTileCount(),
                     totalTriangles,
                     px,
                     py,
@@ -388,6 +392,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         while (pBudget-- > 0 && (pollBatch = pendingWidgetPollRequests.poll()) != null) {
             handleWidgetPollBatch(mc.theWorld, pollBatch);
         }
+
+        // 5. Phase 3 Distant Horizons multi-ring LOD streaming (strictly off-tick; active ONLY in 1:1 Immersive mode!)
+        dhLodEngine.onClientTick(mc.theWorld, dim, px, pz, chunkRadius, loadedSubchunks, wsServer);
     }
 
     @Override
@@ -3320,7 +3327,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private void onIncomingClientBinary(byte[] data) {
         if (data == null || data.length < 5) return;
         byte msgType = data[0];
-        if (msgType == 0x07 && data.length >= 24) { // CAMERA_FOCUS: honor live nearRadius (1..5 chunks)
+        if (msgType == 0x07 && data.length >= 24) { // CAMERA_FOCUS: honor live nearRadius (1..5 chunks) & dhEnabled flag
             int requestedRadius = data[22] & 0xFF;
             if (requestedRadius >= 1 && requestedRadius <= 5) {
                 int clamped = Math.min(5, requestedRadius);
@@ -3332,6 +3339,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     pendingRadiusChange = true;
                 }
             }
+            boolean requestedDh = (data[23] & 0xFF) != 0;
+            dhLodEngine.setDhEnabled(requestedDh, wsServer);
         } else if (msgType == 0x08) { // INSPECT_REQUEST or persisted locked-element VALIDATE request
             int len = (data[1] & 0xFF)
                     | ((data[2] & 0xFF) << 8)

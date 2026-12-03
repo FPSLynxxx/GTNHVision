@@ -320,9 +320,27 @@ final class BridgeClient: ObservableObject {
                 guard let self, self.connectionGen == gen, let packet else { return }
                 self.sceneManager.enqueueSubchunk(packet)
             }
+        case .dhLodTileMesh:
+            // Decode Phase 3 Distant Horizons regional LOD tile off the main thread
+            Task { @MainActor [weak self] in
+                let packet = await Task.detached(priority: .utility) {
+                    WireDecoder.decodeDhLodTileMesh(payload)
+                }.value
+                guard let self, self.connectionGen == gen, let packet else { return }
+                self.sceneManager.enqueueDhLodTile(packet)
+            }
         case .meshUnload:
-            if let packet = WireDecoder.decodeMeshUnload(payload), packet.kind == 0 {
-                sceneManager.unloadSubchunk(dim: packet.dim, cx: packet.x, cy: packet.yOrTier, cz: packet.z)
+            if let packet = WireDecoder.decodeMeshUnload(payload) {
+                if packet.kind == 0 {
+                    sceneManager.unloadSubchunk(dim: packet.dim, cx: packet.x, cy: packet.yOrTier, cz: packet.z)
+                } else if packet.kind == 1 {
+                    sceneManager.unloadDhLodTile(
+                        dim: packet.dim,
+                        tier: UInt8(clamping: packet.yOrTier),
+                        rx: packet.x,
+                        rz: packet.z
+                    )
+                }
             }
         case .entityBatch:
             if let packet = WireDecoder.decodePlayerBeacon(payload),

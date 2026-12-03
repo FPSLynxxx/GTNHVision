@@ -617,4 +617,51 @@ final class GTNHVisionTests: XCTestCase {
         sm.updateAlertBeacons([maint])
         XCTAssertEqual(sm.highestSeverityAlert?.label, "Boiler")
     }
+
+    @MainActor
+    func testImmersiveDefaultsToSkyboxAndDhLodDecodeRoundTrip() {
+        let sm = SceneManager()
+        XCTAssertFalse(sm.usePassthrough, "1:1 Immersive must default to Skybox (not Passthrough) so Companion stays topmost")
+        XCTAssertTrue(sm.dhLodEnabled)
+
+        // Build a golden 0x03 DH_LOD_TILE_MESH payload (dim=0, tier=2, rx=-4, rz=7, 3 verts, 3 indices)
+        var payload = Data()
+        func appendInt32(_ v: Int32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { payload.append(contentsOf: $0) } }
+        func appendUInt32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { payload.append(contentsOf: $0) } }
+        func appendFloat(_ v: Float) { appendUInt32(v.bitPattern) }
+
+        appendInt32(0)
+        payload.append(2) // tier 2 = 128x128 blocks
+        appendInt32(-4)
+        appendInt32(7)
+        appendUInt32(3)
+        appendUInt32(3)
+        let verts: [(Float, Float, Float, UInt32)] = [
+            (0, 64, 0, 0xFF48A36A),
+            (0, 64, 128, 0xFF48A36A),
+            (128, 64, 128, 0xFF48A36A)
+        ]
+        for (x, y, z, rgba) in verts {
+            appendFloat(x); appendFloat(y); appendFloat(z)
+            appendFloat(0); appendFloat(1); appendFloat(0)
+            appendUInt32(rgba)
+        }
+        appendUInt32(0); appendUInt32(1); appendUInt32(2)
+
+        let decoded = WireDecoder.decodeDhLodTileMesh(payload)
+        XCTAssertNotNil(decoded)
+        XCTAssertEqual(decoded?.key.dim, 0)
+        XCTAssertEqual(decoded?.key.tier, 2)
+        XCTAssertEqual(decoded?.key.tileBlocks, 128)
+        XCTAssertEqual(decoded?.key.rx, -4)
+        XCTAssertEqual(decoded?.key.rz, 7)
+        XCTAssertEqual(decoded?.positions.count, 3)
+        XCTAssertEqual(decoded?.indices, [0, 1, 2])
+        XCTAssertEqual(decoded?.rawColors.first, 0xFF48A36A)
+
+        // Malformed out-of-bounds index must be rejected cleanly
+        var bad = payload
+        bad.replaceSubrange((bad.count - 4)..<bad.count, with: [99, 0, 0, 0])
+        XCTAssertNil(WireDecoder.decodeDhLodTileMesh(bad))
+    }
 }

@@ -574,4 +574,81 @@ def Xform "Root"
             token outputs:out
         }
     }
+
+    # --------------------------------------------------------------------------
+    # 6. StockDhLod: Untextured vertex-colored Distant Horizons far-field LOD
+    #    shader with smooth radial horizon fog blended into the active sky tint.
+    # --------------------------------------------------------------------------
+    def Material "StockDhLod"
+    {
+        color3f inputs:dayTint = (1, 1, 1)
+        color3f inputs:fogColor = (0.58, 0.76, 0.96)
+        float3 inputs:fogCenter = (0, 0, 0)
+        float inputs:fogStart = 120.0
+        float inputs:fogEnd = 760.0
+        token outputs:mtlx:surface.connect = </Root/StockDhLod/UnlitSurface.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "VertexColor"
+        {
+            uniform token info:id = "ND_geomcolor_color3"
+            color3f outputs:out
+        }
+
+        def Shader "MulDay"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockDhLod/VertexColor.outputs:out>
+            color3f inputs:in2.connect = </Root/StockDhLod.inputs:dayTint>
+            color3f outputs:out
+        }
+
+        def Shader "WorldPos"
+        {
+            uniform token info:id = "ND_position_vector3"
+            string inputs:space = "world"
+            float3 outputs:out
+        }
+
+        def Shader "DeltaPos"
+        {
+            uniform token info:id = "ND_subtract_vector3"
+            float3 inputs:in1.connect = </Root/StockDhLod/WorldPos.outputs:out>
+            float3 inputs:in2.connect = </Root/StockDhLod.inputs:fogCenter>
+            float3 outputs:out
+        }
+
+        def Shader "Dist"
+        {
+            uniform token info:id = "ND_magnitude_vector3"
+            float3 inputs:in.connect = </Root/StockDhLod/DeltaPos.outputs:out>
+            float outputs:out
+        }
+
+        def Shader "FogFactor"
+        {
+            uniform token info:id = "ND_smoothstep_float"
+            float inputs:in.connect = </Root/StockDhLod/Dist.outputs:out>
+            float inputs:low.connect = </Root/StockDhLod.inputs:fogStart>
+            float inputs:high.connect = </Root/StockDhLod.inputs:fogEnd>
+            float outputs:out
+        }
+
+        def Shader "FogBlend"
+        {
+            uniform token info:id = "ND_mix_color3"
+            color3f inputs:bg.connect = </Root/StockDhLod/MulDay.outputs:out>
+            color3f inputs:fg.connect = </Root/StockDhLod.inputs:fogColor>
+            float inputs:mix.connect = </Root/StockDhLod/FogFactor.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "UnlitSurface"
+        {
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            color3f inputs:color.connect = </Root/StockDhLod/FogBlend.outputs:out>
+            token outputs:out
+        }
+    }
 }

@@ -564,7 +564,7 @@ struct DioramaView: View {
                                 x: 0, y: 8, z: 0,
                                 immersive: true,
                                 nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                                dhEnabled: true
+                                dhEnabled: sceneManager.dhLodEnabled
                             )
                             dismissWindow(id: "TabletopVolume")
                             sceneManager.isTabletopOpen = false

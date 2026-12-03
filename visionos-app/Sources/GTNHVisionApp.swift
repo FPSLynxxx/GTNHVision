@@ -5,7 +5,7 @@ struct GTNHVisionApp: App {
     @StateObject private var bridge = BridgeClient()
     @StateObject private var windowManager = SpatialWindowManager()
     @StateObject private var dashboardStore = CustomDashboardStore()
-    @State private var immersionStyle: ImmersionStyle = .mixed
+    @State private var immersionStyle: ImmersionStyle = .progressive(0.0...1.0, initialAmount: 1.0)
 
     var body: some Scene {
         // 1. Primary Shared-Space Tabletop Volume (`UIWindowSceneSessionRoleVolumetricApplication`):
@@ -49,7 +49,8 @@ struct GTNHVisionApp: App {
                 .environmentObject(windowManager)
                 .environmentObject(dashboardStore)
         }
-        .immersionStyle(selection: $immersionStyle, in: .mixed, .progressive(0.0...1.0, initialAmount: 1.0))
+        .immersionStyle(selection: $immersionStyle, in: .progressive(0.0...1.0, initialAmount: 1.0), .full, .mixed)
+        .upperLimbVisibility(.visible)
 
         // 3. Legacy 2D scene-restoration shims: prevents visionOS `AppSceneDelegate.findSceneListItem` crash
         //    when upgrading in-place over older builds that persisted `LauncherWindow`, `ControlPanel`, or `InspectorWindow`.

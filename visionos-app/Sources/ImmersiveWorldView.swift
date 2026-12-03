@@ -66,9 +66,10 @@ struct ImmersiveWorldView: View {
 
     var body: some View {
         RealityView { content, attachments in
-            // 1. 360-degree Procedural Sky Dome (hidden & ungenerated in `.mixed` Passthrough mode!)
+            // 1. 360-degree Procedural Sky Dome (defaults ON for Skybox + topmost Companion window compositing!)
             let dome = SkyDomeBuilder.makeSkyDomeEntity()
             dome.isEnabled = !sceneManager.usePassthrough
+            dome.components.set(ModelSortGroupComponent(group: .planarUIAlwaysBehind, order: 0))
             content.add(dome)
             rs.skyDome = dome
 
@@ -233,6 +234,7 @@ struct ImmersiveWorldView: View {
                 if isStorm || rs.sunUpdateAccum >= 0.50 {
                     rs.sunUpdateAccum = 0
                     applySkyAndSun(force: false)
+                    sceneManager.updateDhFogCenter(rs.latestHeadWorldPos)
                 }
 
                 bridge.profiler.recordFrame(

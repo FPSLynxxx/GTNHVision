@@ -582,7 +582,7 @@ struct ControlPanelView: View {
                             x: 0, y: 8, z: 0,
                             immersive: sceneManager.isImmersiveOpen,
                             nearRadius: UInt8(clamping: preset.0),
-                            dhEnabled: sceneManager.isImmersiveOpen
+                            dhEnabled: sceneManager.isImmersiveOpen && sceneManager.dhLodEnabled
                         )
                     } label: {
                         Text(preset.1)
@@ -595,6 +595,39 @@ struct ControlPanelView: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(active ? Color.cyan : Color.gray.opacity(0.35))
+                    .hoverEffect(.highlight)
+                }
+            }
+            if sceneManager.isImmersiveOpen {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Distant Horizons Far Terrain")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.white)
+                        Text("\(sceneManager.activeDhTileCount) LOD tiles · \(sceneManager.activeDhTriangles / 1000)k tris")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        sceneManager.dhLodEnabled.toggle()
+                        bridge.sendCameraFocus(
+                            dim: sceneManager.currentDimension,
+                            x: 0, y: 8, z: 0,
+                            immersive: true,
+                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                            dhEnabled: sceneManager.dhLodEnabled
+                        )
+                    } label: {
+                        Text(sceneManager.dhLodEnabled ? "DH: On" : "DH: Off")
+                            .font(.caption.bold())
+                            .foregroundStyle(sceneManager.dhLodEnabled ? Color.black : Color.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.dhLodEnabled ? Color.cyan : Color.gray.opacity(0.35))
                     .hoverEffect(.highlight)
                 }
             }
@@ -719,7 +752,7 @@ struct ControlPanelView: View {
                     sceneManager.isImmersiveOpen = true
                     bridge.sendCameraFocus(
                         dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
-                        immersive: true, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: true
+                        immersive: true, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: sceneManager.dhLodEnabled
                     )
                     dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false
