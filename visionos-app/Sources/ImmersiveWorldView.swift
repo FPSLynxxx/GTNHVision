@@ -13,6 +13,8 @@ struct ImmersiveWorldView: View {
     @State private var windowRig = SpatialWindowRig()
     @State private var activeWindowDragId: String? = nil
     @State private var activeWindowResizeId: String? = nil
+    @State private var isDraggingDockWorkspace: Bool = false
+    @State private var dockDragStartWorkspacePos: SIMD3<Float>? = nil
     @State private var gestureTarget = Entity()
     @State private var dragStartTargetOffset: SIMD3<Float>? = nil
     @State private var isRotatingWorld: Bool = false
@@ -21,6 +23,7 @@ struct ImmersiveWorldView: View {
     @State private var frameSub: EventSubscription?
     @State private var skyDome: ModelEntity?
     @State private var sunLight: DirectionalLight?
+    @State private var fillLight: DirectionalLight?
     @State private var lastAppliedSky: TimeOfDay? = nil
     @State private var lastAppliedShadows: Bool? = nil
     @State private var arSession = ARKitSession()
@@ -89,6 +92,13 @@ struct ImmersiveWorldView: View {
             sun.name = "ImmersiveSun"
             content.add(sun)
             sunLight = sun
+
+            // Opposite soft sky/bounce fill light so shadowed North/West/Bottom block faces never turn pitch black!
+            let fill = DirectionalLight()
+            fill.name = "ImmersiveFillLight"
+            fill.look(at: .zero, from: SIMD3<Float>(-16, 12, -14), relativeTo: nil)
+            content.add(fill)
+            fillLight = fill
             applySkyAndSun(force: true)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
@@ -222,13 +232,17 @@ struct ImmersiveWorldView: View {
                     windowManager.open(.inspector)
                 }
         )
-        // 1-hand pinch & pull: silky damped Grab-and-Pull 1:1 locomotion (pauses cleanly while 2-hand rotating!)
+        // 1-hand pinch & pull: intercepts Taskbar/Window handles first, otherwise silky damped Grab-and-Pull 1:1 locomotion
         .simultaneousGesture(
             DragGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if activeWindowDragId == nil && activeWindowResizeId == nil && dragStartTargetOffset == nil {
-                        if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
+                    if activeWindowDragId == nil && activeWindowResizeId == nil && !isDraggingDockWorkspace && dragStartTargetOffset == nil {
+                        if SpatialWindowRig.isDockGrabEntity(value.entity) {
+                            isDraggingDockWorkspace = true
+                            dockDragStartWorkspacePos = windowRig.workspaceRoot.position
+                            windowRig.isDraggingDock = true
+                        } else if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
                             activeWindowDragId = winId
                             windowManager.beginDrag(id: winId)
                         } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
@@ -239,7 +253,11 @@ struct ImmersiveWorldView: View {
                         }
                     }
 
-                    if let winId = activeWindowDragId {
+                    if isDraggingDockWorkspace, let startWs = dockDragStartWorkspacePos {
+                        let d = value.convert(value.translation3D, from: .local, to: .scene)
+                        let next = startWs + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        windowRig.animateWorkspace(toPosition: next, orientation: windowRig.workspaceRoot.orientation, immediate: true)
+                    } else if let winId = activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
                         windowRig.applyLiveTransforms(manager: windowManager)
@@ -256,7 +274,11 @@ struct ImmersiveWorldView: View {
                     }
                 }
                 .onEnded { value in
-                    if let winId = activeWindowDragId {
+                    if isDraggingDockWorkspace {
+                        isDraggingDockWorkspace = false
+                        dockDragStartWorkspacePos = nil
+                        windowRig.isDraggingDock = false
+                    } else if let winId = activeWindowDragId {
                         windowManager.endDrag(id: winId)
                         activeWindowDragId = nil
                     } else if let winId = activeWindowResizeId {
@@ -372,17 +394,23 @@ struct ImmersiveWorldView: View {
         if let sun = sunLight {
             switch tod {
             case .day:
-                sun.light.intensity = 2600
+                sun.light.intensity = 2400
                 sun.light.color = .white
                 sun.look(at: .zero, from: SIMD3<Float>(12, 22, 10), relativeTo: nil)
+                fillLight?.light.intensity = 1250
+                fillLight?.light.color = UIColor(red: 0.86, green: 0.91, blue: 1.0, alpha: 1.0)
             case .sunset:
-                sun.light.intensity = 1800
+                sun.light.intensity = 1750
                 sun.light.color = UIColor(red: 1.0, green: 0.68, blue: 0.42, alpha: 1.0)
                 sun.look(at: .zero, from: SIMD3<Float>(24, 6, 8), relativeTo: nil)
+                fillLight?.light.intensity = 880
+                fillLight?.light.color = UIColor(red: 0.72, green: 0.66, blue: 0.92, alpha: 1.0)
             case .night:
-                sun.light.intensity = 550
+                sun.light.intensity = 580
                 sun.light.color = UIColor(red: 0.55, green: 0.66, blue: 1.0, alpha: 1.0)
                 sun.look(at: .zero, from: SIMD3<Float>(-14, 18, -10), relativeTo: nil)
+                fillLight?.light.intensity = 420
+                fillLight?.light.color = UIColor(red: 0.45, green: 0.54, blue: 0.82, alpha: 1.0)
             }
             if shadows {
                 sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 36.0, depthBias: 0.35)

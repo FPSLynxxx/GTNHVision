@@ -10,11 +10,14 @@ struct DioramaView: View {
     @State private var windowRig = SpatialWindowRig()
     @State private var activeWindowDragId: String? = nil
     @State private var activeWindowResizeId: String? = nil
+    @State private var isDraggingDockWorkspace: Bool = false
+    @State private var dockDragStartWorkspacePos: SIMD3<Float>? = nil
     @State private var dragStartOffset: SIMD3<Float>? = nil
     @State private var rotateStartYaw: Float? = nil
     @State private var pinchStartScale: Float? = nil
     @State private var frameSub: EventSubscription?
     @State private var tabletopSun: DirectionalLight?
+    @State private var tabletopFillLight: DirectionalLight?
     @State private var lastAppliedTimeOfDay: TimeOfDay? = nil
     @State private var lastAppliedShadows: Bool? = nil
 
@@ -63,6 +66,15 @@ struct DioramaView: View {
             sun.name = "TabletopSun"
             content.add(sun)
             tabletopSun = sun
+
+            // Soft opposite sky/bounce fill light so back-facing sides of machines/chests never crush to black
+            let fill = DirectionalLight()
+            fill.name = "TabletopFillLight"
+            fill.light.intensity = 1050
+            fill.light.color = UIColor(red: 0.86, green: 0.91, blue: 1.0, alpha: 1.0)
+            fill.look(at: .zero, from: SIMD3<Float>(-0.9, 0.8, -1.0), relativeTo: nil)
+            content.add(fill)
+            tabletopFillLight = fill
             updateTabletopSun(sun)
 
             frameSub = content.subscribe(to: SceneEvents.Update.self) { event in
@@ -168,13 +180,17 @@ struct DioramaView: View {
                     windowManager.open(.inspector)
                 }
         )
-        // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize handles first, otherwise pans freely within expanded bounds
+        // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize & Taskbar Workspace handles first, otherwise pans diorama
         .simultaneousGesture(
             DragGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if activeWindowDragId == nil && activeWindowResizeId == nil && dragStartOffset == nil {
-                        if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
+                    if activeWindowDragId == nil && activeWindowResizeId == nil && !isDraggingDockWorkspace && dragStartOffset == nil {
+                        if SpatialWindowRig.isDockGrabEntity(value.entity) {
+                            isDraggingDockWorkspace = true
+                            dockDragStartWorkspacePos = windowRig.workspaceRoot.position
+                            windowRig.isDraggingDock = true
+                        } else if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
                             activeWindowDragId = winId
                             windowManager.beginDrag(id: winId)
                         } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
@@ -185,7 +201,15 @@ struct DioramaView: View {
                         }
                     }
 
-                    if let winId = activeWindowDragId {
+                    if isDraggingDockWorkspace, let startWs = dockDragStartWorkspacePos {
+                        let d = value.convert(value.translation3D, from: .local, to: .scene)
+                        let next = SIMD3<Float>(
+                            min(max(startWs.x + Float(d.x), -0.65), 0.65),
+                            min(max(startWs.y + Float(d.y), -0.40), 0.45),
+                            min(max(startWs.z + Float(d.z),  0.05), 0.78)
+                        )
+                        windowRig.animateWorkspace(toPosition: next, orientation: windowRig.workspaceRoot.orientation, immediate: true)
+                    } else if let winId = activeWindowDragId {
                         let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
                         windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
                         windowRig.applyLiveTransforms(manager: windowManager)
@@ -206,7 +230,11 @@ struct DioramaView: View {
                     }
                 }
                 .onEnded { _ in
-                    if let winId = activeWindowDragId {
+                    if isDraggingDockWorkspace {
+                        isDraggingDockWorkspace = false
+                        dockDragStartWorkspacePos = nil
+                        windowRig.isDraggingDock = false
+                    } else if let winId = activeWindowDragId {
                         windowManager.endDrag(id: winId)
                         activeWindowDragId = nil
                     } else if let winId = activeWindowResizeId {
@@ -276,14 +304,20 @@ struct DioramaView: View {
             sun.light.intensity = 2200
             sun.light.color = .white
             sun.look(at: .zero, from: SIMD3<Float>(0.6, 1.4, 0.7), relativeTo: nil)
+            tabletopFillLight?.light.intensity = 1150
+            tabletopFillLight?.light.color = UIColor(red: 0.86, green: 0.91, blue: 1.0, alpha: 1.0)
         case .sunset:
             sun.light.intensity = 1600
             sun.light.color = UIColor(red: 1.0, green: 0.72, blue: 0.48, alpha: 1.0)
             sun.look(at: .zero, from: SIMD3<Float>(1.4, 0.45, 0.4), relativeTo: nil)
+            tabletopFillLight?.light.intensity = 820
+            tabletopFillLight?.light.color = UIColor(red: 0.74, green: 0.68, blue: 0.92, alpha: 1.0)
         case .night:
             sun.light.intensity = 550
             sun.light.color = UIColor(red: 0.58, green: 0.68, blue: 1.0, alpha: 1.0)
             sun.look(at: .zero, from: SIMD3<Float>(-0.8, 1.2, -0.6), relativeTo: nil)
+            tabletopFillLight?.light.intensity = 380
+            tabletopFillLight?.light.color = UIColor(red: 0.46, green: 0.54, blue: 0.80, alpha: 1.0)
         }
         if sceneManager.tabletopShadowsEnabled {
             sun.shadow = DirectionalLightComponent.Shadow(maximumDistance: 2.5, depthBias: 0.03)

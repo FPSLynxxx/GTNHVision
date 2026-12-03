@@ -13,12 +13,22 @@ import simd
 @MainActor
 final class SpatialWindowRig {
     static let grabPrefix = "SpatialWinGrab:"
+    static let dockGrabName = "SpatialDockGrab"
     static let resizeBRPrefix = "SpatialWinResizeBR:"
     static let resizeBLPrefix = "SpatialWinResizeBL:"
     static let dockAttachmentId = "SpatialDockPill"
 
     let workspaceRoot = Entity()
     let statusBarRoot = Entity()
+
+    private var dockGrabHandle: ModelEntity? = nil
+    var isDraggingDock: Bool = false {
+        didSet {
+            if oldValue != isDraggingDock {
+                dockGrabHandle?.model?.materials = [isDraggingDock ? activeHandleMat : grabMat]
+            }
+        }
+    }
 
     private var windowNodes: [String: Entity] = [:]
     private var windowAttachments: [String: Entity] = [:]
@@ -98,6 +108,10 @@ final class SpatialWindowRig {
         return String(entity.name.dropFirst(grabPrefix.count))
     }
 
+    static func isDockGrabEntity(_ entity: Entity) -> Bool {
+        entity.name == dockGrabName
+    }
+
     static func resizeTarget(from entity: Entity) -> (id: String, corner: ResizeCorner)? {
         if entity.name.hasPrefix(resizeBRPrefix) {
             return (String(entity.name.dropFirst(resizeBRPrefix.count)), .bottomRight)
@@ -109,7 +123,8 @@ final class SpatialWindowRig {
     }
 
     static func isWindowChromeEntity(_ entity: Entity) -> Bool {
-        entity.name.hasPrefix(grabPrefix)
+        entity.name == dockGrabName
+            || entity.name.hasPrefix(grabPrefix)
             || entity.name.hasPrefix(resizeBRPrefix)
             || entity.name.hasPrefix(resizeBLPrefix)
     }
@@ -171,7 +186,7 @@ final class SpatialWindowRig {
         isImmersive: Bool,
         force: Bool = false
     ) {
-        // 1. Always ensure Dock Pill is mounted cleanly
+        // 1. Always ensure Dock Pill + its native bottom grab bar are mounted cleanly
         if let dock = attachments.entity(for: Self.dockAttachmentId) {
             if dock.parent !== workspaceRoot {
                 workspaceRoot.addChild(dock)
@@ -179,6 +194,24 @@ final class SpatialWindowRig {
             dock.position = dockPosition
             dock.isEnabled = true
         }
+        let dockGrab: ModelEntity
+        if let existing = dockGrabHandle {
+            dockGrab = existing
+        } else {
+            dockGrab = ModelEntity(mesh: Self.grabBoxMesh, materials: [grabMat])
+            dockGrab.name = Self.dockGrabName
+            dockGrab.components.set(InputTargetComponent())
+            dockGrab.components.set(HoverEffectComponent())
+            dockGrab.collision = Self.grabCollision
+            workspaceRoot.addChild(dockGrab)
+            dockGrabHandle = dockGrab
+        }
+        if dockGrab.parent !== workspaceRoot {
+            workspaceRoot.addChild(dockGrab)
+        }
+        dockGrab.scale = SIMD3<Float>(0.28, 0.015, 0.015)
+        dockGrab.position = SIMD3<Float>(dockPosition.x, dockPosition.y - 0.044, dockPosition.z + 0.006)
+        dockGrab.isEnabled = true
 
         // Skip full window sync if nothing changed in SpatialWindowManager AND no tabletop world-pinned cards exist
         let needsTabletopPinTrack = !isImmersive && manager.hasWorldPinnedWindows
@@ -204,8 +237,10 @@ final class SpatialWindowRig {
             removeWindowEntities(id: staleId)
         }
 
-        // Precompute horizontal side-by-side offsets for compact Status Bar HUD strips (honoring globalUIScale)
-        let statusWindows = manager.windows.filter { $0.isVisibleInSpace && $0.pinMode == .statusBar }
+        // Precompute horizontal side-by-side offsets for compact Status Bar HUD strips (honoring globalUIScale & Hide All)
+        let statusWindows = manager.areAllElementsHidden
+            ? []
+            : manager.windows.filter { $0.isVisibleInSpace && $0.pinMode == .statusBar }
         let hudScale: Float = (isImmersive ? 0.90 : 0.76) * Float(manager.globalUIScale)
         let hudGap: Float = 0.020
         let totalHudWidth = statusWindows.reduce(Float(0)) { $0 + $1.widthMeters * hudScale }
@@ -230,8 +265,9 @@ final class SpatialWindowRig {
                 windowNodes[win.id] = node
             }
 
-            node.isEnabled = win.isVisibleInSpace
-            if !win.isVisibleInSpace {
+            let shouldShow = !manager.areAllElementsHidden && win.isVisibleInSpace
+            node.isEnabled = shouldShow
+            if !shouldShow {
                 if let att = attachments.entity(for: win.id) ?? windowAttachments[win.id] {
                     att.isEnabled = false
                     att.removeFromParent()
@@ -490,6 +526,9 @@ final class SpatialWindowRig {
         targetOrientations.removeAll()
         targetScales.removeAll()
         initializedNodes.removeAll()
+        dockGrabHandle?.removeFromParent()
+        dockGrabHandle = nil
+        isDraggingDock = false
         workspaceTargetPos = nil
         workspaceTargetRot = nil
         statusBarTargetPos = nil

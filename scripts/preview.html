@@ -144,6 +144,24 @@
   .dock-btn:hover { background: rgba(255, 255, 255, 0.20); }
   .dock-btn.active { background: rgba(47, 128, 255, 0.82); border-color: rgba(120, 180, 255, 0.45); }
   .dock-btn.minimized { background: rgba(0, 229, 255, 0.28); border-color: rgba(0, 229, 255, 0.55); }
+  .dock-grip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 6px;
+    border-radius: 999px;
+    color: rgba(255, 255, 255, 0.58);
+    cursor: grab;
+    font-size: 13px;
+    letter-spacing: -1px;
+  }
+  .dock-grip:hover { color: var(--accent-cyan); background: rgba(255, 255, 255, 0.08); }
+  .dock-grip:active { cursor: grabbing; color: var(--accent-cyan); }
+  .dock-btn.hidden-active {
+    background: var(--accent-cyan);
+    color: #061018;
+    border-color: transparent;
+  }
   .dock-badge {
     display: inline-flex;
     align-items: center;
@@ -597,8 +615,9 @@
 <div id="status-bar-root"></div>
 <div id="windows-layer"></div>
 
-<!-- Bottom-Center Spatial Dock Pill (1:1 with SpatialDockPillView.swift) -->
+<!-- Bottom-Center Draggable Spatial Dock Pill (1:1 with SpatialDockPillView.swift) -->
 <div id="spatial-dock-pill">
+  <span class="dock-grip" id="dock-drag-grip" title="Drag taskbar and move all UI elements together">⋮⋮</span>
   <span class="status-dot" id="dock-dot"></span>
   <span id="dock-fps" style="font-weight:700;color:rgba(255,255,255,0.88);">0 fps</span>
   <span class="pill-sep"></span>
@@ -615,6 +634,8 @@
     <button class="dock-btn" id="dock-scale-reset" title="Reset global UI scale to 100%">100%</button>
     <button class="dock-btn" id="dock-scale-up" title="Increase global UI scale">+</button>
   </div>
+
+  <button class="dock-btn" id="dock-btn-hide-all" title="Hide or show all UI elements except this taskbar">🙈 Hide All</button>
 
   <div class="dock-menu-wrap" id="dock-pins-wrap" style="display:none;">
     <button class="dock-btn" id="dock-btn-pins" style="color:var(--accent-cyan);">
@@ -723,6 +744,11 @@ sunLight.shadow.camera.top = sd;
 sunLight.shadow.camera.bottom = -sd;
 sunLight.shadow.bias = -0.0005;
 scene.add(sunLight);
+
+// Soft opposite fill light so shadowed North/West/Bottom block faces match Vision Pro 1:1
+const fillLight = new THREE.DirectionalLight(0xdbe8ff, 0.95);
+fillLight.position.set(-16, 12, -14);
+scene.add(fillLight);
 
 // 360-degree Procedural Sky Dome
 const skyMat = new THREE.MeshBasicMaterial({ side: THREE.BackSide, depthWrite: false });
@@ -1001,6 +1027,7 @@ class PreviewWindowManager {
     this.mode = 'tabletop';
     this.saved = this.loadStorage();
     this.globalScale = this.loadGlobalScale();
+    this.areAllHidden = false;
     this.editingTitleId = null;
     this.zCounter = 35;
     this.windows = this.defaultWindows();
@@ -1035,6 +1062,13 @@ class PreviewWindowManager {
     this.recomputeDocks();
     this.renderAll();
     applyGlobalScaleToPinnedCards();
+  }
+
+  toggleHideAll() {
+    this.areAllHidden = !this.areAllHidden;
+    this.renderAll();
+    document.getElementById('pinned-3d-layer').style.display = this.areAllHidden ? 'none' : 'block';
+    document.getElementById('tether-overlay').style.display = this.areAllHidden ? 'none' : 'block';
   }
 
   renameWindow(id, customTitle) {
@@ -1103,7 +1137,7 @@ class PreviewWindowManager {
   }
 
   isVisible(win) {
-    return win.isOpen && !win.isMinimized && !win.tabParentId;
+    return !this.areAllHidden && win.isOpen && !win.isMinimized && !win.tabParentId;
   }
 
   tabMembers(hostId) {
@@ -1128,6 +1162,11 @@ class PreviewWindowManager {
   }
 
   open(id) {
+    if (this.areAllHidden) {
+      this.areAllHidden = false;
+      document.getElementById('pinned-3d-layer').style.display = 'block';
+      document.getElementById('tether-overlay').style.display = 'block';
+    }
     const w = this.windows[id];
     w.isOpen = true;
     w.isMinimized = false;
@@ -1185,6 +1224,10 @@ class PreviewWindowManager {
   }
 
   toggle(id) {
+    if (this.areAllHidden) {
+      this.toggleHideAll();
+      return;
+    }
     const w = this.windows[id];
     if (w.tabParentId) {
       const h = this.windows[w.tabParentId];
@@ -1497,6 +1540,12 @@ class PreviewWindowManager {
     if (downBtn) downBtn.disabled = this.globalScale <= 0.76;
     const upBtn = document.getElementById('dock-scale-up');
     if (upBtn) upBtn.disabled = this.globalScale >= 1.59;
+
+    const hideBtn = document.getElementById('dock-btn-hide-all');
+    if (hideBtn) {
+      hideBtn.classList.toggle('hidden-active', this.areAllHidden);
+      hideBtn.textContent = this.areAllHidden ? '👁 Show All' : '🙈 Hide All';
+    }
 
     const pinsWrap = document.getElementById('dock-pins-wrap');
     const pinCount = state.pinnedCopies.size;
@@ -2287,6 +2336,54 @@ document.getElementById('dock-btn-alerts').onclick = () => wm.toggle('alerts');
 document.getElementById('dock-scale-down').onclick = () => wm.adjustGlobalScale(-0.10);
 document.getElementById('dock-scale-reset').onclick = () => wm.resetGlobalScale();
 document.getElementById('dock-scale-up').onclick = () => wm.adjustGlobalScale(0.10);
+document.getElementById('dock-btn-hide-all').onclick = () => wm.toggleHideAll();
+
+// Draggable Taskbar (moves taskbar AND all existing floating windows & locked cards together!)
+(() => {
+  const dockEl = document.getElementById('spatial-dock-pill');
+  const grip = document.getElementById('dock-drag-grip');
+  let dockOffsetX = 0, dockOffsetY = 0;
+  grip.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const sx = e.clientX, sy = e.clientY;
+    const baseOX = dockOffsetX, baseOY = dockOffsetY;
+    const winStarts = {};
+    for (const [id, w] of Object.entries(wm.windows)) winStarts[id] = { x: w.x, y: w.y };
+    const cardStarts = {};
+    for (const [id, item] of state.pinnedCopies.entries()) {
+      if (item.floatingLocked) cardStarts[id] = { x: item.x, y: item.y };
+    }
+    const onMove = (me) => {
+      const dx = me.clientX - sx, dy = me.clientY - sy;
+      dockOffsetX = baseOX + dx;
+      dockOffsetY = baseOY + dy;
+      dockEl.style.transform = `translate(calc(-50% + ${dockOffsetX}px), ${dockOffsetY}px)`;
+      for (const [id, st] of Object.entries(winStarts)) {
+        wm.windows[id].x = st.x + dx;
+        wm.windows[id].y = st.y + dy;
+        const el = wm.domMap.get(id);
+        if (el) { el.style.left = `${wm.windows[id].x}px`; el.style.top = `${wm.windows[id].y}px`; }
+      }
+      for (const [id, st] of Object.entries(cardStarts)) {
+        const item = state.pinnedCopies.get(id);
+        if (item) {
+          item.x = st.x + dx;
+          item.y = st.y + dy;
+          item.el.style.left = `${item.x}px`;
+          item.el.style.top = `${item.y}px`;
+        }
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      wm.persist();
+      persistPinnedCopies();
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  });
+})();
 document.getElementById('dock-btn-presets').onclick = (e) => {
   e.stopPropagation();
   document.getElementById('dock-pins-menu').classList.remove('open');

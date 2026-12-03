@@ -12,6 +12,8 @@ final class SpatialWindowManager: ObservableObject {
     @Published var resizingWindowId: String? = nil
     /// Global readability multiplier controlled by the `− / +` buttons on the Spatial Dock toolbar (`0.75x`–`1.60x`).
     @Published var globalUIScale: CGFloat = 1.0
+    /// Temporarily hides ALL floating windows, HUD strips, and locked/pinned cards while keeping the taskbar visible.
+    @Published var areAllElementsHidden: Bool = false
 
     /// Monotonically incremented only when window structure/placement actually changes,
     /// allowing `SpatialWindowRig.sync(...)` to run in 0.00 ms when the user simply pans/rotates the world.
@@ -99,6 +101,11 @@ final class SpatialWindowManager: ObservableObject {
         markLayoutDirty()
     }
 
+    func toggleHideAllElements() {
+        areAllElementsHidden.toggle()
+        markLayoutDirty()
+    }
+
     func renameWindow(id: String, customTitle: String) {
         guard let idx = index(of: id) else { return }
         let trimmed = customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -122,7 +129,8 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     var visibleWindows: [SpatialWindow] {
-        windows.filter { $0.isVisibleInSpace }
+        guard !areAllElementsHidden else { return [] }
+        return windows.filter { $0.isVisibleInSpace }
     }
 
     var minimizedWindows: [SpatialWindow] {
@@ -135,7 +143,8 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     var hasWorldPinnedWindows: Bool {
-        windows.contains {
+        guard !areAllElementsHidden else { return false }
+        return windows.contains {
             if !$0.isVisibleInSpace { return false }
             if case .worldObject = $0.pinMode { return true }
             return false
@@ -143,7 +152,8 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     var hasStatusBarWindows: Bool {
-        windows.contains { $0.isVisibleInSpace && $0.pinMode == .statusBar }
+        guard !areAllElementsHidden else { return false }
+        return windows.contains { $0.isVisibleInSpace && $0.pinMode == .statusBar }
     }
 
     func tabMembers(for hostId: String) -> [SpatialWindow] {
@@ -185,6 +195,7 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     func open(_ kind: SpatialWindowKind) {
+        if areAllElementsHidden { areAllElementsHidden = false }
         guard let idx = index(of: kind.rawValue) else { return }
         let wasClosed = !windows[idx].isOpen
         windows[idx].isOpen = true
@@ -285,6 +296,11 @@ final class SpatialWindowManager: ObservableObject {
     }
 
     func toggle(_ kind: SpatialWindowKind) {
+        if areAllElementsHidden {
+            areAllElementsHidden = false
+            markLayoutDirty()
+            return
+        }
         guard let win = window(kind: kind) else { return }
         if let hostId = win.tabParentId, let host = window(id: hostId) {
             if !host.isVisibleInSpace {

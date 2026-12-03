@@ -409,6 +409,8 @@ struct SpatialDockPillView: View {
 
             globalScaleControl
 
+            hideAllButton
+
             if !windowManager.pinnedCopies.isEmpty {
                 pinnedCountMenu
             }
@@ -519,6 +521,30 @@ struct SpatialDockPillView: View {
             .hoverEffect(.highlight)
             .help("Increase global UI & text scale for readability")
         }
+    }
+
+    private var hideAllButton: some View {
+        let hidden = windowManager.areAllElementsHidden
+        return Button {
+            windowManager.toggleHideAllElements()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: hidden ? "eye.fill" : "eye.slash.fill")
+                    .font(.callout.bold())
+                Text(hidden ? "Show All" : "Hide All")
+                    .font(.subheadline.bold())
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .foregroundStyle(hidden ? Color.black : Color.white)
+            .padding(.horizontal, 13)
+            .frame(minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.capsule)
+        .tint(hidden ? Color.cyan : Color.white.opacity(0.18))
+        .hoverEffect(.highlight)
+        .help(hidden ? "Show all hidden UI elements" : "Hide all UI elements except this taskbar")
     }
 
     private var pinnedCountMenu: some View {

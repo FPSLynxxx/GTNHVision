@@ -714,9 +714,18 @@ final class SceneManager: ObservableObject {
             return cached
         }
         if var pbr = base as? PhysicallyBasedMaterial {
-            let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
-            let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
-            let b = CGFloat(rgb & 0xFF) / 255.0
+            var r = CGFloat((rgb >> 16) & 0xFF) / 255.0
+            var g = CGFloat((rgb >> 8) & 0xFF) / 255.0
+            var b = CGFloat(rgb & 0xFF) / 255.0
+            // Soften sRGB->linear PBR darkening on shaded tints while preserving exact RGB hue ratio
+            let peak = max(r, max(g, b))
+            if peak > 0.01 && peak < 0.96 {
+                let lifted = pow(peak, 0.72)
+                let gain = lifted / peak
+                r = min(1.0, r * gain)
+                g = min(1.0, g * gain)
+                b = min(1.0, b * gain)
+            }
             var br: CGFloat = 1, bg: CGFloat = 1, bb: CGFloat = 1, ba: CGFloat = 1
             pbr.baseColor.tint.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
             let combined = UIColor(red: br * r, green: bg * g, blue: bb * b, alpha: ba)
