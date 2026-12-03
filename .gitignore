@@ -11,3 +11,9 @@ visionos-app/Resources/Info.plist
 # OS / IDE
 .DS_Store
 Thumbs.db
+
+# Local capture / hot-reload artifacts
+atlas.jpg
+mc-mod/hotreload/
+mc-mod/.github/
+mc-mod/gtnhShared/
