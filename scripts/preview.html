@@ -1696,7 +1696,7 @@ function buildControlsBody() {
     </div>
 
     <div class="footer-stats">
-      <span>${state.meshes.size} meshes · ${Math.floor(state.totalTris / 1000)}k tris</span>
+      <span id="ctrl-footer-meshes">${state.meshes.size} meshes · ${Math.floor(state.totalTris / 1000)}k tris</span>
       <span>Origin Locked</span>
     </div>
   `;
@@ -2059,6 +2059,7 @@ function handleBinaryFrame(buf) {
       cvs.width = img.width || width;
       cvs.height = img.height || height;
       const ctx = cvs.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
       ctx.drawImage(img, 0, 0);
       state.atlasCanvas = cvs;
       state.atlasCtx = ctx;
@@ -2072,6 +2073,7 @@ function handleBinaryFrame(buf) {
       state.atlasTexture = tex;
       for (const m of Object.values(mats)) {
         m.map = tex;
+        if (m === mats.torchlit) m.emissiveMap = tex;
         m.needsUpdate = true;
       }
       URL.revokeObjectURL(objUrl);
@@ -2080,14 +2082,13 @@ function handleBinaryFrame(buf) {
     wm.renderAll();
 
   } else if (msgType === 0x02) {
+    // NEAR_SUBCHUNK_MESH (25-byte header: dim, cx, cy, cz, layer, vCount, iCount)
     let off = 5;
     const dim = view.getInt32(off, true); off += 4;
     const cx = view.getInt32(off, true); off += 4;
     const cy = view.getInt32(off, true); off += 4;
     const cz = view.getInt32(off, true); off += 4;
     const layer = view.getUint8(off); off += 1;
-    const flags = view.getUint8(off); off += 1;
-    off += 2; // reserved
     const vertexCount = view.getUint32(off, true); off += 4;
     const indexCount = view.getUint32(off, true); off += 4;
 
@@ -2101,37 +2102,36 @@ function handleBinaryFrame(buf) {
     }
     if (vertexCount === 0 || indexCount === 0) return;
 
-    const hasVertexColor = (flags & 0x01) !== 0;
-    const stride = hasVertexColor ? 36 : 32;
+    const isV2 = payloadLen >= 25 + vertexCount * 36 + indexCount * 4;
+    const stride = isV2 ? 36 : 32;
     const positions = new Float32Array(vertexCount * 3);
     const normals = new Float32Array(vertexCount * 3);
     const uvs = new Float32Array(vertexCount * 2);
     const colors = new Float32Array(vertexCount * 3);
 
     for (let i = 0; i < vertexCount; i++) {
-      const base = off + i * stride;
-      positions[i * 3]     = view.getFloat32(base, true);
-      positions[i * 3 + 1] = view.getFloat32(base + 4, true);
-      positions[i * 3 + 2] = view.getFloat32(base + 8, true);
-      normals[i * 3]       = view.getFloat32(base + 12, true);
-      normals[i * 3 + 1]   = view.getFloat32(base + 16, true);
-      normals[i * 3 + 2]   = view.getFloat32(base + 20, true);
-      uvs[i * 2]           = view.getFloat32(base + 24, true);
-      uvs[i * 2 + 1]       = view.getFloat32(base + 28, true);
-      if (hasVertexColor) {
-        const rgba = view.getUint32(base + 32, true);
-        colors[i * 3]     = (rgba & 0xFF) / 255.0;
-        colors[i * 3 + 1] = ((rgba >>> 8) & 0xFF) / 255.0;
-        colors[i * 3 + 2] = ((rgba >>> 16) & 0xFF) / 255.0;
+      positions[i * 3]     = view.getFloat32(off, true);
+      positions[i * 3 + 1] = view.getFloat32(off + 4, true);
+      positions[i * 3 + 2] = view.getFloat32(off + 8, true);
+      normals[i * 3]       = view.getFloat32(off + 12, true);
+      normals[i * 3 + 1]   = view.getFloat32(off + 16, true);
+      normals[i * 3 + 2]   = view.getFloat32(off + 20, true);
+      uvs[i * 2]           = view.getFloat32(off + 24, true);
+      uvs[i * 2 + 1]       = view.getFloat32(off + 28, true);
+      if (isV2) {
+        colors[i * 3]     = view.getUint8(off + 32) / 255.0;
+        colors[i * 3 + 1] = view.getUint8(off + 33) / 255.0;
+        colors[i * 3 + 2] = view.getUint8(off + 34) / 255.0;
       } else {
         colors[i * 3] = colors[i * 3 + 1] = colors[i * 3 + 2] = 1.0;
       }
+      off += stride;
     }
-    off += vertexCount * stride;
 
     const indices = new Uint32Array(indexCount);
     for (let i = 0; i < indexCount; i++) {
-      indices[i] = view.getUint32(off + i * 4, true);
+      indices[i] = view.getUint32(off, true);
+      off += 4;
     }
 
     const geo = new THREE.BufferGeometry();
@@ -2310,6 +2310,8 @@ function animate(now) {
     const avgMs = frames > 0 ? accumMs / frames : 0;
     state.fps = avgMs > 0 ? Math.min(240, 1000 / avgMs) : 0;
     document.getElementById('dock-fps').textContent = `${state.fps.toFixed(0)} fps`;
+    const fm = document.getElementById('ctrl-footer-meshes');
+    if (fm) fm.textContent = `${state.meshes.size} meshes · ${Math.floor(state.totalTris / 1000)}k tris`;
     frames = 0;
     accumMs = 0;
     lastPerfEmit = now;
