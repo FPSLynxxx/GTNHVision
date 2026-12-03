@@ -33,6 +33,13 @@ private struct StockMinecraftVertex {
     ]
 }
 
+enum TabletopFootprintPreset: String, CaseIterable, Identifiable {
+    case deskRadar = "Desk Radar"
+    case closeInspect = "Close Inspect"
+    case flatTable = "Flat Table"
+    var id: String { rawValue }
+}
+
 @MainActor
 final class SceneManager: ObservableObject {
     let worldRoot = Entity()
@@ -42,13 +49,66 @@ final class SceneManager: ObservableObject {
     /// Non-published counters & high-frequency transforms so 90 Hz streaming/gestures NEVER churn SwiftUI bodies!
     private(set) var activeEntitiesCount: Int = 0
     private(set) var activeTriangles: Int = 0
-    var dioramaScale: Float = 0.0095 { didSet { applyDioramaTransform() } }
+    var dioramaScale: Float = 0.0085 { didSet { applyDioramaTransform() } }
     var dioramaOffset: SIMD3<Float> = SIMD3<Float>(0, -0.08, 0.0) { didSet { applyDioramaTransform() } }
     var yawRadians: Float = 0.0 { didSet { applyDioramaTransform() } }
+    /// Ergonomic downward-facing desk-radar tilt around +X (`0.35 rad` ≈ 20° lifts the far rim toward the viewer below a Virtual Monitor).
+    var dioramaPitchRadians: Float = 0.35 { didSet { applyDioramaTransform() } }
     /// Requested near-field chunk radius streamed from the GTNH bridge (`2` = 5x5, `3` = 7x7, `4` = 9x9 chunks).
     @Published var nearChunkRadius: Int = 3
     private var hasReceivedPlayerBeacon: Bool = false
     private var hasCenteredTabletopOnPlayer: Bool = false
+    private var lastPlayerYawDeg: Float = 180.0
+    private var lastCrosshairBlock: SIMD3<Int32>? = nil
+    @Published var crosshairTargetBlock: SIMD3<Int32>? = nil
+
+    // MARK: - Virtual-Monitor Desk-Radar Companion Controls
+    /// Continuously keeps the live Minecraft player centered in Tabletop at 90 fps (auto-pauses on manual pan).
+    @Published var companionFollowPlayer: Bool = true {
+        didSet {
+            UserDefaults.standard.set(companionFollowPlayer, forKey: "gtnh.companion.follow")
+        }
+    }
+    /// Rotates Tabletop yaw to match Minecraft look direction so straight ahead on your Virtual Monitor = straight ahead on the 3D radar.
+    @Published var companionHeadingUp: Bool = false {
+        didSet {
+            UserDefaults.standard.set(companionHeadingUp, forKey: "gtnh.companion.headingUp")
+        }
+    }
+    /// Auto-peels roofs & surface terrain above the player's Y level when indoors or mining underground.
+    @Published var companionAutoYSlice: Bool = false {
+        didSet {
+            UserDefaults.standard.set(companionAutoYSlice, forKey: "gtnh.companion.autoYSlice")
+            if companionAutoYSlice {
+                applyAutoYSliceForPlayerY()
+            } else {
+                maxSubchunkY = 15
+            }
+        }
+    }
+    /// Tilts Tabletop ~20° toward the viewer for effortless below-monitor desk-radar readability.
+    @Published var companionDeskTiltEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(companionDeskTiltEnabled, forKey: "gtnh.companion.deskTilt")
+        }
+    }
+    /// Hands-free Glance Lock: ignores accidental pan/rotate/magnify/tap gestures on Tabletop while typing & mousing on your Virtual Monitor.
+    @Published var companionViewLocked: Bool = false
+    /// Highlights the exact block under your Minecraft crosshair (`mc.objectMouseOver`) in 3D on the Tabletop radar.
+    @Published var companionCrosshairHighlight: Bool = true {
+        didSet {
+            UserDefaults.standard.set(companionCrosshairHighlight, forKey: "gtnh.companion.crosshairBox")
+            updateCrosshairEntityVisibility()
+        }
+    }
+    /// Automatically streams WAILA for the block under your Minecraft crosshair hands-free (debounced 220 ms).
+    @Published var companionCrosshairWailaSync: Bool = false {
+        didSet {
+            UserDefaults.standard.set(companionCrosshairWailaSync, forKey: "gtnh.companion.crosshairWaila")
+        }
+    }
+    /// Tracks whether the detachable native 2D Companion Side-Window (`CompanionWindow`) is currently open in Shared Space.
+    @Published var isCompanionWindowOpen: Bool = false
     @Published var isTabletopOpen: Bool = false
     @Published var isControlPanelOpen: Bool = false
     @Published var isInspectorWindowOpen: Bool = false
@@ -335,6 +395,7 @@ final class SceneManager: ObservableObject {
     private var isOpaqueGhostActive: Bool = false
     private var playerBeaconEntity: ModelEntity?
     private var selectionHighlightEntity: ModelEntity?
+    private var crosshairHighlightEntity: ModelEntity?
     private var lastPlayerWorldPos: SIMD3<Float> = .zero
     private let alertBeaconsRoot = Entity()
     private var alertBeaconEntities: [String: Entity] = [:]
@@ -376,11 +437,16 @@ final class SceneManager: ObservableObject {
         cachedXrayPipelineTag = "\(xrayFilter.rawValue)|\(renderPipelineTag)"
     }
 
-    func applyDioramaTransform() {
+    var dioramaRotation: simd_quatf {
+        let rotX = simd_quatf(angle: dioramaPitchRadians, axis: SIMD3<Float>(1, 0, 0))
         let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
+        return rotX * rotY
+    }
+
+    func applyDioramaTransform() {
         dioramaContainer.transform = Transform(
             scale: SIMD3<Float>(repeating: dioramaScale),
-            rotation: rotY,
+            rotation: dioramaRotation,
             translation: dioramaOffset
         )
     }
@@ -410,11 +476,39 @@ final class SceneManager: ObservableObject {
         immersiveContainer.name = "FullScaleContainer"
         dioramaContainer.addChild(worldRoot)
 
-        // Glowing cyan live player beacon
+        // Restore persisted Virtual-Monitor Companion preferences
+        let ud = UserDefaults.standard
+        if ud.object(forKey: "gtnh.companion.follow") != nil {
+            companionFollowPlayer = ud.bool(forKey: "gtnh.companion.follow")
+        }
+        if ud.object(forKey: "gtnh.companion.headingUp") != nil {
+            companionHeadingUp = ud.bool(forKey: "gtnh.companion.headingUp")
+        }
+        if ud.object(forKey: "gtnh.companion.autoYSlice") != nil {
+            companionAutoYSlice = ud.bool(forKey: "gtnh.companion.autoYSlice")
+        }
+        if ud.object(forKey: "gtnh.companion.deskTilt") != nil {
+            companionDeskTiltEnabled = ud.bool(forKey: "gtnh.companion.deskTilt")
+        }
+        if ud.object(forKey: "gtnh.companion.crosshairBox") != nil {
+            companionCrosshairHighlight = ud.bool(forKey: "gtnh.companion.crosshairBox")
+        }
+        if ud.object(forKey: "gtnh.companion.crosshairWaila") != nil {
+            companionCrosshairWailaSync = ud.bool(forKey: "gtnh.companion.crosshairWaila")
+        }
+        dioramaPitchRadians = companionDeskTiltEnabled ? 0.35 : 0.0
+
+        // Glowing cyan live player beacon + crisp directional look-heading nose (visible in both North-Up & Heading-Up!)
         let beaconMesh = MeshResource.generateBox(size: SIMD3<Float>(0.55, 1.75, 0.55), cornerRadius: 0.25)
-        let beaconMat = UnlitMaterial(color: UIColor(red: 0.0, green: 0.90, blue: 1.0, alpha: 0.85))
+        let beaconMat = UnlitMaterial(color: UIColor(red: 0.0, green: 0.90, blue: 1.0, alpha: 0.88))
         let beacon = ModelEntity(mesh: beaconMesh, materials: [beaconMat])
         beacon.name = "PlayerBeacon"
+        let noseMesh = MeshResource.generateBox(size: SIMD3<Float>(0.28, 0.28, 0.95), cornerRadius: 0.10)
+        let noseMat = UnlitMaterial(color: UIColor(red: 1.0, green: 0.95, blue: 0.35, alpha: 0.95))
+        let nose = ModelEntity(mesh: noseMesh, materials: [noseMat])
+        // Minecraft yaw=0 looks along +Z; beacon rotates by -yawDeg around Y, so +Z local always points forward!
+        nose.position = SIMD3<Float>(0, 0.52, 0.62)
+        beacon.addChild(nose)
         beacon.isEnabled = false
         worldRoot.addChild(beacon)
         playerBeaconEntity = beacon
@@ -431,6 +525,16 @@ final class SceneManager: ObservableObject {
         sel.isEnabled = false
         worldRoot.addChild(sel)
         selectionHighlightEntity = sel
+
+        // Glowing warm amber-gold 3D crosshair highlight cube for live Minecraft look-at block (Virtual-Monitor Companion!)
+        let crossMesh = MeshResource.generateBox(size: SIMD3<Float>(1.09, 1.09, 1.09), cornerRadius: 0.05)
+        var crossMat = UnlitMaterial(color: UIColor(red: 1.0, green: 0.78, blue: 0.18, alpha: 1.0))
+        crossMat.blending = .transparent(opacity: .init(scale: 0.26))
+        let cross = ModelEntity(mesh: crossMesh, materials: [crossMat])
+        cross.name = "CrosshairHighlight"
+        cross.isEnabled = false
+        worldRoot.addChild(cross)
+        crosshairHighlightEntity = cross
 
         configureBaseMaterials()
         applyDioramaTransform()
@@ -531,30 +635,112 @@ final class SceneManager: ObservableObject {
     }
 
     func resetDioramaView() {
-        dioramaScale = 0.0095
+        dioramaScale = companionDeskTiltEnabled ? 0.0085 : 0.0095
+        dioramaPitchRadians = companionDeskTiltEnabled ? 0.35 : 0.0
         yawRadians = 0.0
+        companionFollowPlayer = true
         centerDioramaOnPlayer(preserveScaleAndYaw: true)
+    }
+
+    func applyTabletopFootprint(_ preset: TabletopFootprintPreset) {
+        switch preset {
+        case .deskRadar:
+            companionDeskTiltEnabled = true
+            dioramaScale = 0.0078
+            companionFollowPlayer = true
+            centerDioramaOnPlayer(preserveScaleAndYaw: true)
+        case .closeInspect:
+            companionDeskTiltEnabled = true
+            dioramaScale = 0.0145
+            companionFollowPlayer = true
+            centerDioramaOnPlayer(preserveScaleAndYaw: true)
+        case .flatTable:
+            companionDeskTiltEnabled = false
+            dioramaScale = 0.0095
+            companionFollowPlayer = true
+            centerDioramaOnPlayer(preserveScaleAndYaw: true)
+        }
+    }
+
+    func cycleXRayFilter() {
+        let all = XRayFilter.allCases
+        if let idx = all.firstIndex(of: xrayFilter) {
+            xrayFilter = all[(idx + 1) % all.count]
+        } else {
+            xrayFilter = .off
+        }
+    }
+
+    /// Computes the exact Tabletop translation that places the live Minecraft player dead-center for any scale, yaw, and desk tilt.
+    private func targetDioramaOffsetForPlayer() -> SIMD3<Float> {
+        guard hasReceivedPlayerBeacon else {
+            return SIMD3<Float>(0, -0.08, 0.0)
+        }
+        let local = lastPlayerWorldPos - worldOrigin
+        let rotated = dioramaRotation.act(local * dioramaScale)
+        return SIMD3<Float>(
+            min(max(-rotated.x, -1.25), 1.25),
+            min(max(-rotated.y - 0.08, -0.78), 0.78),
+            min(max(-rotated.z, -1.20), 1.20)
+        )
     }
 
     /// Centers the Tabletop render sphere cleanly on the live Minecraft player (`lastPlayerWorldPos`).
     func centerDioramaOnPlayer(preserveScaleAndYaw: Bool = false) {
         if !preserveScaleAndYaw {
-            dioramaScale = 0.0095
-            yawRadians = 0.0
+            dioramaScale = companionDeskTiltEnabled ? 0.0085 : 0.0095
+            yawRadians = companionHeadingUp ? ((lastPlayerYawDeg + 180.0) * .pi / 180.0) : 0.0
         }
-        guard hasReceivedPlayerBeacon else {
-            dioramaOffset = SIMD3<Float>(0, -0.08, 0.0)
-            return
-        }
-        let local = lastPlayerWorldPos - worldOrigin
-        let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
-        let rotated = rotY.act(local * dioramaScale)
-        dioramaOffset = SIMD3<Float>(
-            min(max(-rotated.x, -1.25), 1.25),
-            min(max(-rotated.y - 0.08, -0.78), 0.78),
-            min(max(-rotated.z, -1.20), 1.20)
-        )
+        dioramaOffset = targetDioramaOffsetForPlayer()
         hasCenteredTabletopOnPlayer = true
+    }
+
+    /// Silky 90 fps companion tracking (Desk Tilt, Heading-Up 3D radar spin, and Live Player Follow) with ZERO SwiftUI body churn.
+    func stepTabletopCompanion(dt: Float, isUserInteracting: Bool) {
+        let targetPitch: Float = companionDeskTiltEnabled ? 0.35 : 0.0
+        if abs(dioramaPitchRadians - targetPitch) > 0.0005 {
+            let alpha = 1.0 - exp(-9.0 * dt)
+            dioramaPitchRadians += (targetPitch - dioramaPitchRadians) * alpha
+        }
+        guard !isUserInteracting else { return }
+
+        if companionHeadingUp && hasReceivedPlayerBeacon {
+            let targetYaw = (lastPlayerYawDeg + 180.0) * .pi / 180.0
+            var diff = (targetYaw - yawRadians).truncatingRemainder(dividingBy: 2.0 * .pi)
+            if diff > .pi { diff -= 2.0 * .pi }
+            if diff < -.pi { diff += 2.0 * .pi }
+            if abs(diff) > 0.001 {
+                let alpha = 1.0 - exp(-7.0 * dt)
+                yawRadians += diff * alpha
+            }
+        }
+
+        if companionFollowPlayer && hasReceivedPlayerBeacon {
+            let desired = targetDioramaOffsetForPlayer()
+            if simd_distance(dioramaOffset, desired) > 0.0006 {
+                let alpha = 1.0 - exp(-6.5 * dt)
+                dioramaOffset = simd_mix(dioramaOffset, desired, SIMD3<Float>(repeating: alpha))
+            }
+        }
+    }
+
+    private func applyAutoYSliceForPlayerY() {
+        guard companionAutoYSlice && hasReceivedPlayerBeacon else { return }
+        // Peel away roofs & surface terrain starting ~6 blocks above the player's feet
+        let targetSubchunkY = min(15, max(0, (Int(floor(lastPlayerWorldPos.y)) + 6) >> 4))
+        if maxSubchunkY != targetSubchunkY {
+            maxSubchunkY = targetSubchunkY
+        }
+    }
+
+    private func updateCrosshairEntityVisibility() {
+        guard let cross = crosshairHighlightEntity else { return }
+        if companionCrosshairHighlight, let blk = lastCrosshairBlock {
+            cross.position = localPositionInWorldRoot(x: Int(blk.x), y: Int(blk.y), z: Int(blk.z))
+            cross.isEnabled = true
+        } else {
+            cross.isEnabled = false
+        }
     }
 
     /// Moves smoothly along the user's actual gaze heading in 1:1 Space (Apple HIG comfort locomotion).
@@ -627,15 +813,19 @@ final class SceneManager: ObservableObject {
             let pulse: Float = 1.0 + sin(worldAnimTime * 4.5) * 0.025
             sel.scale = SIMD3<Float>(repeating: pulse)
         }
+        if let cross = crosshairHighlightEntity, cross.isEnabled {
+            let pulse: Float = 1.0 + sin(worldAnimTime * 5.2 + 1.2) * 0.028
+            cross.scale = SIMD3<Float>(repeating: pulse)
+        }
     }
 
     /// Centers the Tabletop hologram cleanly on `(x, y, z)` and zooms in comfortably so Teleport works in Tabletop too!
     func focusTabletopOn(x: Int, y: Int, z: Int) {
+        companionFollowPlayer = false
         let targetScale = max(dioramaScale, 0.024)
         dioramaScale = min(targetScale, 0.16)
         let local = localPositionInWorldRoot(x: x, y: y, z: z)
-        let rotY = simd_quatf(angle: yawRadians, axis: SIMD3<Float>(0, 1, 0))
-        let rotated = rotY.act(local * dioramaScale)
+        let rotated = dioramaRotation.act(local * dioramaScale)
         dioramaOffset = SIMD3<Float>(
             min(max(-rotated.x, -1.25), 1.25),
             min(max(-rotated.y - 0.08, -0.78), 0.78),
@@ -719,13 +909,25 @@ final class SceneManager: ObservableObject {
         }
     }
 
-    func updatePlayerBeacon(x: Float, y: Float, z: Float, yawDeg: Float) {
+    func updatePlayerBeacon(x: Float, y: Float, z: Float, yawDeg: Float, lookBlock: SIMD3<Int32>? = nil) {
         lastPlayerWorldPos = SIMD3<Float>(x, y, z)
+        lastPlayerYawDeg = yawDeg
         hasReceivedPlayerBeacon = true
-        guard let beacon = playerBeaconEntity else { return }
-        beacon.position = SIMD3<Float>(x - worldOrigin.x, y - worldOrigin.y + 0.9, z - worldOrigin.z)
-        beacon.orientation = simd_quatf(angle: -yawDeg * .pi / 180.0, axis: SIMD3<Float>(0, 1, 0))
-        beacon.isEnabled = true
+        if let beacon = playerBeaconEntity {
+            beacon.position = SIMD3<Float>(x - worldOrigin.x, y - worldOrigin.y + 0.9, z - worldOrigin.z)
+            beacon.orientation = simd_quatf(angle: -yawDeg * .pi / 180.0, axis: SIMD3<Float>(0, 1, 0))
+            beacon.isEnabled = true
+        }
+        if lastCrosshairBlock != lookBlock {
+            lastCrosshairBlock = lookBlock
+            if crosshairTargetBlock != lookBlock {
+                crosshairTargetBlock = lookBlock
+            }
+            updateCrosshairEntityVisibility()
+        }
+        if companionAutoYSlice {
+            applyAutoYSliceForPlayerY()
+        }
         if !hasCenteredTabletopOnPlayer && !isImmersiveOpen {
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         }
@@ -781,6 +983,9 @@ final class SceneManager: ObservableObject {
     func handleDimensionUpdate(dim: Int32, name: String, origin: SIMD3<Float>) {
         if hasSeenDimension && currentDimension != dim {
             playerBeaconEntity?.isEnabled = false
+            crosshairHighlightEntity?.isEnabled = false
+            lastCrosshairBlock = nil
+            crosshairTargetBlock = nil
             hasReceivedPlayerBeacon = false
             hasCenteredTabletopOnPlayer = false
             clearWorld()

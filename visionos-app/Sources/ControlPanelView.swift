@@ -20,6 +20,10 @@ struct ControlPanelView: View {
                 bridgeSection
                 Divider().overlay(Color.white.opacity(0.14))
                 spaceAndAlertsSection
+                if !sceneManager.isImmersiveOpen {
+                    Divider().overlay(Color.white.opacity(0.14))
+                    companionSection
+                }
                 if sceneManager.isImmersiveOpen && !sceneManager.isMixedTabletopMode {
                     flyNavigationSection
                 }
@@ -152,6 +156,140 @@ struct ControlPanelView: View {
                 .hoverEffect(.highlight)
             }
         }
+    }
+
+    private var companionSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Virtual-Monitor Desk Radar")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Button {
+                    openWindow(id: "CompanionWindow")
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sidebar.right")
+                        Text("2D Side HUD")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(sceneManager.isCompanionWindowOpen ? Color.green.opacity(0.75) : Color.cyan)
+                .hoverEffect(.highlight)
+            }
+
+            HStack(spacing: 8) {
+                ForEach(TabletopFootprintPreset.allCases) { preset in
+                    Button {
+                        sceneManager.applyTabletopFootprint(preset)
+                    } label: {
+                        Text(preset.rawValue)
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .hoverEffect(.highlight)
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                companionToggleButton(
+                    title: "Follow Player",
+                    icon: "location.fill",
+                    active: sceneManager.companionFollowPlayer,
+                    tint: .cyan
+                ) {
+                    sceneManager.companionFollowPlayer.toggle()
+                    if sceneManager.companionFollowPlayer {
+                        sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
+                    }
+                }
+                companionToggleButton(
+                    title: "Heading-Up",
+                    icon: "safari.fill",
+                    active: sceneManager.companionHeadingUp,
+                    tint: .blue
+                ) {
+                    sceneManager.companionHeadingUp.toggle()
+                }
+                companionToggleButton(
+                    title: "Auto Y-Slice",
+                    icon: "square.stack.3d.down.right",
+                    active: sceneManager.companionAutoYSlice,
+                    tint: .purple
+                ) {
+                    sceneManager.companionAutoYSlice.toggle()
+                }
+                companionToggleButton(
+                    title: "20° Desk Tilt",
+                    icon: "ipad.landscape",
+                    active: sceneManager.companionDeskTiltEnabled,
+                    tint: .teal
+                ) {
+                    sceneManager.companionDeskTiltEnabled.toggle()
+                }
+                companionToggleButton(
+                    title: "Crosshair Box",
+                    icon: "plus.viewfinder",
+                    active: sceneManager.companionCrosshairHighlight,
+                    tint: .orange
+                ) {
+                    sceneManager.companionCrosshairHighlight.toggle()
+                }
+                companionToggleButton(
+                    title: "Auto WAILA",
+                    icon: "scope",
+                    active: sceneManager.companionCrosshairWailaSync,
+                    tint: .yellow
+                ) {
+                    sceneManager.companionCrosshairWailaSync.toggle()
+                }
+                companionToggleButton(
+                    title: sceneManager.companionViewLocked ? "View Locked" : "Lock Gestures",
+                    icon: sceneManager.companionViewLocked ? "lock.fill" : "lock.open",
+                    active: sceneManager.companionViewLocked,
+                    tint: .yellow
+                ) {
+                    sceneManager.companionViewLocked.toggle()
+                }
+            }
+        }
+    }
+
+    private func companionToggleButton(
+        title: String,
+        icon: String,
+        active: Bool,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.bold())
+                Text(title)
+                    .font(.caption.bold())
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .foregroundStyle((active && (tint == .yellow || tint == .cyan)) ? Color.black : Color.white)
+            .frame(maxWidth: .infinity, minHeight: 40)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.capsule)
+        .tint(active ? tint : Color.gray.opacity(0.32))
+        .hoverEffect(.highlight)
     }
 
     private var flyNavigationSection: some View {
@@ -461,7 +599,9 @@ struct ControlPanelView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    sceneManager.maxSubchunkY = max(0, sceneManager.maxSubchunkY - 1)
+                    let nextY = max(0, sceneManager.maxSubchunkY - 1)
+                    if sceneManager.companionAutoYSlice { sceneManager.companionAutoYSlice = false }
+                    sceneManager.maxSubchunkY = nextY
                 } label: {
                     Text("−16")
                         .font(.subheadline.bold())
@@ -473,7 +613,9 @@ struct ControlPanelView: View {
                 .hoverEffect(.highlight)
 
                 Button {
-                    sceneManager.maxSubchunkY = min(15, sceneManager.maxSubchunkY + 1)
+                    let nextY = min(15, sceneManager.maxSubchunkY + 1)
+                    if sceneManager.companionAutoYSlice { sceneManager.companionAutoYSlice = false }
+                    sceneManager.maxSubchunkY = nextY
                 } label: {
                     Text("+16")
                         .font(.subheadline.bold())
@@ -489,6 +631,7 @@ struct ControlPanelView: View {
                 ForEach([(3, "64"), (4, "80"), (6, "112"), (15, "All")], id: \.0) { preset in
                     let active = sceneManager.maxSubchunkY == preset.0
                     Button {
+                        if sceneManager.companionAutoYSlice { sceneManager.companionAutoYSlice = false }
                         sceneManager.maxSubchunkY = preset.0
                     } label: {
                         Text(preset.1)

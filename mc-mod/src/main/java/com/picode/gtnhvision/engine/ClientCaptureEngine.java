@@ -55,6 +55,7 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.IIcon;
 import net.minecraft.util.MathHelper;
+import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.IWorldAccess;
@@ -273,14 +274,20 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int py = MathHelper.floor_double(mc.thePlayer.posY);
         int pz = MathHelper.floor_double(mc.thePlayer.posZ);
 
-        // 1. Live Player Beacon at 10 Hz (every 2 ticks) — encoded locally inside engine package for 100% hot-reload safety
+        // 1. Live Player Beacon + Crosshair Target Block at 10 Hz (every 2 ticks) — encoded locally for 100% hot-reload safety
         if (justConnected || dimChanged || tickCounter % 2 == 0) {
+            MovingObjectPosition mop = mc.objectMouseOver;
+            boolean hasLook = mop != null && mop.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK;
+            int lx = hasLook ? mop.blockX : 0;
+            int ly = hasLook ? mop.blockY : 0;
+            int lz = hasLook ? mop.blockZ : 0;
             wsServer.broadcast(encodePlayerBeaconLocal(
                     dim,
                     (float) mc.thePlayer.posX,
                     (float) mc.thePlayer.posY,
                     (float) mc.thePlayer.posZ,
-                    mc.thePlayer.rotationYaw));
+                    mc.thePlayer.rotationYaw,
+                    hasLook, lx, ly, lz));
         }
 
         // 2. Discover newly entered chunks & evict far chunks immediately on connect/dim-change/radius-change, then every 20 ticks (1s)
@@ -2621,15 +2628,22 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         return buf.array();
     }
 
-    private static byte[] encodePlayerBeaconLocal(int dim, float x, float y, float z, float yawDeg) {
-        ByteBuffer buf = ByteBuffer.allocate(25).order(ByteOrder.LITTLE_ENDIAN);
+    private static byte[] encodePlayerBeaconLocal(
+            int dim, float x, float y, float z, float yawDeg,
+            boolean hasLook, int lookX, int lookY, int lookZ) {
+        // 33-byte payload: 20-byte legacy prefix + optional 13-byte crosshair target block (100% backward compatible!)
+        ByteBuffer buf = ByteBuffer.allocate(38).order(ByteOrder.LITTLE_ENDIAN);
         buf.put((byte) 0x05);
-        buf.putInt(20);
+        buf.putInt(33);
         buf.putInt(dim);
         buf.putFloat(x);
         buf.putFloat(y);
         buf.putFloat(z);
         buf.putFloat(yawDeg);
+        buf.put((byte) (hasLook ? 1 : 0));
+        buf.putInt(lookX);
+        buf.putInt(lookY);
+        buf.putInt(lookZ);
         return buf.array();
     }
 

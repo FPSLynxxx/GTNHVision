@@ -41,6 +41,9 @@ final class BridgeClient: ObservableObject {
     private let jsonDecoder = JSONDecoder()
     /// True between an inspect request and its cancellation; the bridge streams tooltip updates meanwhile.
     private var isInspectStreamActive = false
+    /// Debounced hands-free Crosshair WAILA auto-sync state for Virtual-Monitor Companion Mode.
+    private var lastAutoInspectedCrosshair: SIMD3<Int32>? = nil
+    private var crosshairDebounceTask: Task<Void, Never>? = nil
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
@@ -84,6 +87,9 @@ final class BridgeClient: ObservableObject {
         connectionGen &+= 1
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
+        crosshairDebounceTask?.cancel()
+        crosshairDebounceTask = nil
+        lastAutoInspectedCrosshair = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         hasInstalledAtlasForSession = false
@@ -196,6 +202,33 @@ final class BridgeClient: ObservableObject {
         }
     }
 
+    private func handleCompanionCrosshairSync(lookBlock: SIMD3<Int32>?, dim: Int32) {
+        guard sceneManager.companionCrosshairWailaSync else {
+            if crosshairDebounceTask != nil {
+                crosshairDebounceTask?.cancel()
+                crosshairDebounceTask = nil
+                lastAutoInspectedCrosshair = nil
+            }
+            return
+        }
+        guard let blk = lookBlock else { return }
+        guard blk != lastAutoInspectedCrosshair else { return }
+        lastAutoInspectedCrosshair = blk
+        crosshairDebounceTask?.cancel()
+        crosshairDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self, self.isConnected,
+                  self.sceneManager.companionCrosshairWailaSync,
+                  self.lastAutoInspectedCrosshair == blk else { return }
+            self.sendInspectRequest(
+                fx: Float(blk.x) + 0.5,
+                fy: Float(blk.y) + 0.5,
+                fz: Float(blk.z) + 0.5,
+                dim: dim
+            )
+        }
+    }
+
     private func handleBinaryFrame(_ data: Data, gen: UInt64) {
         guard let (msgRaw, payload) = WireDecoder.decodeHeader(data),
               let msgType = WireMsgType(rawValue: msgRaw) else {
@@ -241,7 +274,14 @@ final class BridgeClient: ObservableObject {
         case .entityBatch:
             if let packet = WireDecoder.decodePlayerBeacon(payload),
                packet.dim == sceneManager.currentDimension {
-                sceneManager.updatePlayerBeacon(x: packet.x, y: packet.y, z: packet.z, yawDeg: packet.yawDeg)
+                sceneManager.updatePlayerBeacon(
+                    x: packet.x,
+                    y: packet.y,
+                    z: packet.z,
+                    yawDeg: packet.yawDeg,
+                    lookBlock: packet.lookBlock
+                )
+                handleCompanionCrosshairSync(lookBlock: packet.lookBlock, dim: packet.dim)
             }
         case .telemetryTick:
             if let tick = try? jsonDecoder.decode(TelemetryTick.self, from: payload) {

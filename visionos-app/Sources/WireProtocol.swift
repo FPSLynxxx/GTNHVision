@@ -108,6 +108,8 @@ struct PlayerBeaconPacket {
     let y: Float
     let z: Float
     let yawDeg: Float
+    /// Optional Minecraft crosshair target block (`mc.objectMouseOver`) streamed at 10 Hz for Virtual-Monitor Companion Mode.
+    let lookBlock: SIMD3<Int32>?
 }
 
 struct MeshUnloadPacket {
@@ -418,12 +420,24 @@ enum WireDecoder {
 
     static func decodePlayerBeacon(_ payload: Data) -> PlayerBeaconPacket? {
         guard payload.count >= 20 else { return nil }
+        var lookBlock: SIMD3<Int32>? = nil
+        if payload.count >= 33 {
+            let hasLook = payload[payload.startIndex + 20] != 0
+            if hasLook {
+                lookBlock = SIMD3<Int32>(
+                    payload.readInt32LE(at: 21),
+                    payload.readInt32LE(at: 25),
+                    payload.readInt32LE(at: 29)
+                )
+            }
+        }
         return PlayerBeaconPacket(
             dim: payload.readInt32LE(at: 0),
             x: payload.readFloat32LE(at: 4),
             y: payload.readFloat32LE(at: 8),
             z: payload.readFloat32LE(at: 12),
-            yawDeg: payload.readFloat32LE(at: 16)
+            yawDeg: payload.readFloat32LE(at: 16),
+            lookBlock: lookBlock
         )
     }
 

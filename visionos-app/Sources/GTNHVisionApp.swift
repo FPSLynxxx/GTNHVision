@@ -25,7 +25,21 @@ struct GTNHVisionApp: App {
         .windowStyle(.volumetric)
         .defaultSize(width: 2.80, height: 1.90, depth: 2.80, in: .meters)
 
-        // 2. Explicit Full-Space 1:1 Walk-Inside & 360° Sky Dome (`ImmersiveSpace`):
+        // 2. Detachable 2D Companion Side-Window (`WindowGroup(id: "CompanionWindow")`):
+        //    Park directly beside your Virtual Monitor's left or right bezel in Shared Space for hands-free
+        //    live WAILA (crosshair-synced), Machine Alerts, Environment/Clock, and Custom Power GUIs!
+        WindowGroup(id: "CompanionWindow") {
+            CompanionWindowView()
+                .environmentObject(bridge)
+                .environmentObject(bridge.sceneManager)
+                .environmentObject(bridge.profiler)
+                .environmentObject(windowManager)
+                .environmentObject(dashboardStore)
+        }
+        .windowStyle(.plain)
+        .defaultSize(width: 460, height: 680)
+
+        // 3. Explicit Full-Space 1:1 Walk-Inside & 360° Sky Dome (`ImmersiveSpace`):
         //    Opens ONLY when the user explicitly taps "Enter 1:1 Space" (note: visionOS hides other apps
         //    while any ImmersiveSpace is open; tapping "Exit to Tabletop" returns immediately to Shared Space!).
         ImmersiveSpace(id: "FullScaleSpace") {
