@@ -180,6 +180,17 @@ final class SpatialWindowRig {
         }
     }
 
+    /// Computes the exact Y-axis rotation so a panel's front face (`+Z`) points straight at `viewerPos`.
+    /// Mathematically guarantees `dot(panelForward, toViewerXZ) == +1.0` — a panel can NEVER face away from you!
+    static func facingRotation(from panelPos: SIMD3<Float>, toward viewerPos: SIMD3<Float>) -> simd_quatf {
+        let dx = viewerPos.x - panelPos.x
+        let dz = viewerPos.z - panelPos.z
+        guard hypot(dx, dz) > 0.01 else {
+            return simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
+        }
+        return simd_quatf(angle: atan2(dx, dz), axis: SIMD3<Float>(0, 1, 0))
+    }
+
     /// Orbits the entire workspace (taskbar + ALL open windows, docked clusters & locked cards) smoothly
     /// around the viewer's head in 360° 1:1 Space so dragging the taskbar anywhere keeps everything facing you.
     func orbitWorkspace(
@@ -199,8 +210,7 @@ final class SpatialWindowRig {
         }
         let clampedY = min(max(proposedWorldPos.y, pivotPos.y - 0.65), pivotPos.y + 0.65)
         let finalPos = SIMD3<Float>(pivotPos.x + horiz.x, clampedY, pivotPos.z + horiz.y)
-        let yaw = atan2(-horiz.x, -horiz.y)
-        let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        let rot = Self.facingRotation(from: finalPos, toward: pivotPos)
         animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
     }
 
@@ -211,10 +221,9 @@ final class SpatialWindowRig {
         let clampedY = min(max(proposedPos.y, -0.28), 0.56)
         let clampedZ = min(max(proposedPos.z, -0.65), 0.45)
         // Viewer sits in front of the Tabletop volume (~z = +1.40m); rotate cleanly around Y to face the viewer
-        let viewerZ: Float = 1.40
-        let yaw = min(max(-atan2(clampedX, max(0.45, viewerZ - clampedZ)), -0.78), 0.78)
         let finalPos = SIMD3<Float>(clampedX, clampedY, clampedZ)
-        let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        let viewerPos = SIMD3<Float>(0, clampedY, 1.40)
+        let rot = Self.facingRotation(from: finalPos, toward: viewerPos)
         animateWorkspace(toPosition: finalPos, orientation: rot, immediate: true)
     }
 
@@ -483,17 +492,24 @@ final class SpatialWindowRig {
     }
 
     /// Ultra-fast 90 Hz direct RealityKit transform update during Drag/Resize gestures (0.01 ms, ZERO SwiftUI re-renders!).
-    func applyLiveTransforms(manager: SpatialWindowManager) {
+    func applyLiveTransforms(manager: SpatialWindowManager, headWorldPos: SIMD3<Float>? = nil) {
+        let localHead: SIMD3<Float>? = headWorldPos.map { workspaceRoot.convert(position: $0, from: nil) }
         for win in manager.windows where win.isVisibleInSpace && win.pinMode == .floating {
             guard let node = windowNodes[win.id] else { continue }
             let (arcPos, arcRot) = cockpitTransform(for: win, manager: manager)
             let zRank = denseZRank(for: win.id, in: manager)
             let zLayerBias = Float(zRank) * 0.0005
             let finalPos = SIMD3<Float>(arcPos.x, arcPos.y, arcPos.z + zLayerBias)
+            let finalRot: simd_quatf
+            if let lh = localHead {
+                finalRot = Self.facingRotation(from: finalPos, toward: lh)
+            } else {
+                finalRot = arcRot
+            }
             node.position = finalPos
-            node.orientation = arcRot
+            node.orientation = finalRot
             targetPositions[win.id] = finalPos
-            targetOrientations[win.id] = arcRot
+            targetOrientations[win.id] = finalRot
 
             if manager.liveScales[win.id] != nil {
                 let effScale = manager.currentScale(for: win)
@@ -593,6 +609,23 @@ final class SpatialWindowRig {
             hasActiveAnimations = stillMoving
         }
 
+        // Always keep every floating 1:1 panel smoothly facing the viewer's actual head pose (NEVER faced away!)
+        if isImmersive, let headPos = headWorldPos {
+            let localHead = workspaceRoot.convert(position: headPos, from: nil)
+            let faceAlpha = 1.0 - exp(-10.0 * clampedDt)
+            for win in manager.windows where win.isVisibleInSpace && win.pinMode == .floating {
+                guard let node = windowNodes[win.id] else { continue }
+                let desiredFacing = Self.facingRotation(from: node.position, toward: localHead)
+                targetOrientations[win.id] = desiredFacing
+                if manager.draggingWindowId == win.id {
+                    node.orientation = desiredFacing
+                } else if abs(simd_dot(node.orientation, desiredFacing)) < 0.9997 {
+                    let aligned = simd_dot(node.orientation, desiredFacing) < 0 ? -desiredFacing : desiredFacing
+                    node.orientation = simd_slerp(node.orientation, aligned, faceAlpha)
+                }
+            }
+        }
+
         if isImmersive, let headPos = headWorldPos, manager.hasWorldPinnedWindows {
             for win in manager.windows where win.isVisibleInSpace {
                 guard case .worldObject = win.pinMode, let node = windowNodes[win.id] else { continue }
@@ -640,27 +673,28 @@ final class SpatialWindowRig {
 
     /// Projects any workspace-local cylindrical coordinate `(arcX, y, radialOffset)` onto the viewer-centered
     /// cylinder (`pivot = (0, 0, +orbitR)`).
-    /// - `pos.x`: signed arc length (`theta = pos.x / orbitR`, up to `±75°` = `150°` true wraparound orbit!)
+    /// - `pos.x`: signed arc length (`theta = pos.x / orbitR`, up to `±140°` = `280°` true wraparound orbit!)
     /// - `pos.y`: straight vertical generator height (ZERO diagonal pitch twist between snapped rows/columns!)
     /// - `pos.z`: radial depth offset (`0` on the `1.52m` shell, `+z` closer to viewer, `-z` farther)
     static func projectToCockpit(_ pos: SIMD3<Float>) -> (SIMD3<Float>, simd_quatf) {
         let orbitR = Self.orbitRadiusMeters
-        let theta = min(max(pos.x / orbitR, -1.32), 1.32)
+        let theta = min(max(pos.x / orbitR, -2.45), 2.45)
         let radialR = min(max(orbitR - pos.z, 0.72), 2.35)
         let worldX = radialR * sin(theta)
         let worldZ = orbitR - radialR * cos(theta)
-        let rot = simd_quatf(angle: -theta, axis: SIMD3<Float>(0, 1, 0))
-        return (SIMD3<Float>(worldX, pos.y, worldZ), rot)
+        let worldPos = SIMD3<Float>(worldX, pos.y, worldZ)
+        let rot = Self.facingRotation(from: worldPos, toward: SIMD3<Float>(0, pos.y, orbitR))
+        return (worldPos, rot)
     }
 
     /// Inverse cylindrical projection: converts a 3D point in `workspaceRoot` back into `(arcX, y, radialOffset)`
-    /// so dragging any window around your sides orbits smoothly at steady eye distance with ZERO double-Z drift!
+    /// using full signed `atan2(vx, -vz)` so dragging around your sides & shoulders orbits smoothly without flipping!
     static func unprojectFromCockpit(_ worldPos: SIMD3<Float>) -> SIMD3<Float> {
         let orbitR = Self.orbitRadiusMeters
         let vx = worldPos.x
         let vz = worldPos.z - orbitR
-        let rawTheta = atan2(vx, max(0.25, -vz))
-        let clampedTheta = min(max(rawTheta, -1.28), 1.28)
+        let rawTheta = (hypot(vx, vz) > 0.05) ? atan2(vx, -vz) : 0.0
+        let clampedTheta = min(max(rawTheta, -2.40), 2.40)
         let rawRadial = hypot(vx, vz)
         let clampedRadial = min(max(rawRadial, 0.78), 2.25)
         return SIMD3<Float>(clampedTheta * orbitR, worldPos.y, orbitR - clampedRadial)

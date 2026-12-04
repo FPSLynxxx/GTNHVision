@@ -6,8 +6,10 @@ import simd
 private final class DioramaRenderState {
     var activeWindowDragId: String? = nil
     var activeWindowResizeId: String? = nil
+    var windowDragStartInWorkspace: SIMD3<Float>? = nil
     var isDraggingDockWorkspace: Bool = false
     var dockDragStartWorkspacePos: SIMD3<Float>? = nil
+    var dockDragStartSceneLoc: SIMD3<Float>? = nil
     var lastPanTranslation: SIMD3<Float>? = nil
     var isRotating: Bool = false
     var lastRotateAngle: Float? = nil
@@ -258,12 +260,18 @@ struct DioramaView: View {
                         if SpatialWindowRig.isDockGrabEntity(value.entity) {
                             rs.isDraggingDockWorkspace = true
                             rs.dockDragStartWorkspacePos = windowRig.workspaceRoot.position
+                            let loc = value.convert(value.location3D, from: .local, to: .scene)
+                            rs.dockDragStartSceneLoc = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
                             windowRig.isDraggingDock = true
                         } else if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
                             rs.activeWindowDragId = winId
+                            let loc = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
+                            rs.windowDragStartInWorkspace = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
                             windowManager.beginDrag(id: winId)
                         } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
                             rs.activeWindowResizeId = target.id
+                            let loc = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
+                            rs.windowDragStartInWorkspace = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
                             windowManager.beginResize(id: target.id, corner: target.corner)
                         } else if !rs.isRotating && !rs.isMagnifying && !sceneManager.companionViewLocked {
                             let d0 = value.convert(value.translation3D, from: .local, to: .scene)
@@ -271,17 +279,20 @@ struct DioramaView: View {
                         }
                     }
 
-                    if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos {
-                        let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        let proposed = startWs + SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                    if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos, let startLoc = rs.dockDragStartSceneLoc {
+                        let cur = value.convert(value.location3D, from: .local, to: .scene)
+                        let d = SIMD3<Float>(Float(cur.x), Float(cur.y), Float(cur.z)) - startLoc
+                        let proposed = startWs + d
                         windowRig.orbitWorkspaceInTabletop(to: proposed)
-                    } else if let winId = rs.activeWindowDragId {
-                        let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
-                        windowManager.updateDrag(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                    } else if let winId = rs.activeWindowDragId, let startLoc = rs.windowDragStartInWorkspace {
+                        let cur = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
+                        let d = SIMD3<Float>(Float(cur.x), Float(cur.y), Float(cur.z)) - startLoc
+                        windowManager.updateDrag(id: winId, deltaWorkspace: d)
                         windowRig.applyLiveTransforms(manager: windowManager)
-                    } else if let winId = rs.activeWindowResizeId {
-                        let d = value.convert(value.translation3D, from: .local, to: windowRig.workspaceRoot)
-                        windowManager.updateResize(id: winId, deltaWorkspace: SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z)))
+                    } else if let winId = rs.activeWindowResizeId, let startLoc = rs.windowDragStartInWorkspace {
+                        let cur = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
+                        let d = SIMD3<Float>(Float(cur.x), Float(cur.y), Float(cur.z)) - startLoc
+                        windowManager.updateResize(id: winId, deltaWorkspace: d)
                         windowRig.applyLiveTransforms(manager: windowManager)
                     } else if !rs.isRotating && !rs.isMagnifying && !sceneManager.companionViewLocked {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
@@ -308,14 +319,17 @@ struct DioramaView: View {
                     if rs.isDraggingDockWorkspace {
                         rs.isDraggingDockWorkspace = false
                         rs.dockDragStartWorkspacePos = nil
+                        rs.dockDragStartSceneLoc = nil
                         windowRig.isDraggingDock = false
                         windowManager.setWorkspaceAnchor(windowRig.workspaceRoot.position, for: .tabletop)
                     } else if let winId = rs.activeWindowDragId {
                         windowManager.endDrag(id: winId)
                         rs.activeWindowDragId = nil
+                        rs.windowDragStartInWorkspace = nil
                     } else if let winId = rs.activeWindowResizeId {
                         windowManager.endResize(id: winId)
                         rs.activeWindowResizeId = nil
+                        rs.windowDragStartInWorkspace = nil
                     }
                     rs.lastPanTranslation = nil
                 }
