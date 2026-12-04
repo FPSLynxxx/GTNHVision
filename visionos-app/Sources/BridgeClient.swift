@@ -163,14 +163,16 @@ final class BridgeClient: ObservableObject {
         dhFlags: UInt8
     ) {
         guard let wsTask, isConnected else { return }
+        let target = sceneManager.resolvedCameraFocusTarget(fallbackX: x, fallbackY: y, fallbackZ: z)
         let frame = WireDecoder.encodeCameraFocus(
             dim: dim,
-            x: x,
-            y: y,
-            z: z,
+            x: target.x,
+            y: target.y,
+            z: target.z,
             immersive: immersive,
             nearRadius: nearRadius,
-            dhFlags: dhFlags
+            dhFlags: dhFlags,
+            useBaseAnchor: target.useBaseAnchor
         )
         wsTask.send(.data(frame)) { _ in }
     }

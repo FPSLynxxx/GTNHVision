@@ -618,19 +618,36 @@ def Xform "Root"
             float3 outputs:out
         }
 
-        def Shader "Dist"
+        def Shader "DistSq"
         {
-            uniform token info:id = "ND_magnitude_vector3"
-            float3 inputs:in.connect = </Root/StockDhLod/DeltaPos.outputs:out>
+            uniform token info:id = "ND_dotproduct_vector3"
+            float3 inputs:in1.connect = </Root/StockDhLod/DeltaPos.outputs:out>
+            float3 inputs:in2.connect = </Root/StockDhLod/DeltaPos.outputs:out>
+            float outputs:out
+        }
+
+        def Shader "FogStartSq"
+        {
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockDhLod.inputs:fogStart>
+            float inputs:in2.connect = </Root/StockDhLod.inputs:fogStart>
+            float outputs:out
+        }
+
+        def Shader "FogEndSq"
+        {
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockDhLod.inputs:fogEnd>
+            float inputs:in2.connect = </Root/StockDhLod.inputs:fogEnd>
             float outputs:out
         }
 
         def Shader "FogFactor"
         {
             uniform token info:id = "ND_smoothstep_float"
-            float inputs:in.connect = </Root/StockDhLod/Dist.outputs:out>
-            float inputs:low.connect = </Root/StockDhLod.inputs:fogStart>
-            float inputs:high.connect = </Root/StockDhLod.inputs:fogEnd>
+            float inputs:in.connect = </Root/StockDhLod/DistSq.outputs:out>
+            float inputs:low.connect = </Root/StockDhLod/FogStartSq.outputs:out>
+            float inputs:high.connect = </Root/StockDhLod/FogEndSq.outputs:out>
             float outputs:out
         }
 

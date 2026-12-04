@@ -598,6 +598,90 @@ struct ControlPanelView: View {
                     .hoverEffect(.highlight)
                 }
             }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("HD Render Center")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    if sceneManager.isBaseAnchorActiveForCurrentDim, let c = sceneManager.baseAnchorCoord {
+                        Text("Base (\(c.x), \(c.y), \(c.z))")
+                            .font(.caption2.monospacedDigit().bold())
+                            .foregroundStyle(Color.mint)
+                    } else {
+                        Text("Follows Player")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        sceneManager.hdAnchorToBase = false
+                        bridge.sendCameraFocus(
+                            dim: sceneManager.currentDimension,
+                            x: 0, y: 8, z: 0,
+                            immersive: sceneManager.isImmersiveOpen,
+                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                            dhFlags: sceneManager.activeDhWireFlags(immersive: sceneManager.isImmersiveOpen)
+                        )
+                    } label: {
+                        Text("Player")
+                            .font(.caption.bold())
+                            .foregroundStyle(!sceneManager.hdAnchorToBase ? Color.black : Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(!sceneManager.hdAnchorToBase ? Color.cyan : Color.gray.opacity(0.32))
+                    .hoverEffect(.highlight)
+
+                    Button {
+                        if sceneManager.baseAnchorCoord == nil || sceneManager.baseAnchorDim != sceneManager.currentDimension {
+                            sceneManager.setBaseAnchorHere()
+                        } else {
+                            sceneManager.hdAnchorToBase = true
+                        }
+                        bridge.sendCameraFocus(
+                            dim: sceneManager.currentDimension,
+                            x: 0, y: 8, z: 0,
+                            immersive: sceneManager.isImmersiveOpen,
+                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                            dhFlags: sceneManager.activeDhWireFlags(immersive: sceneManager.isImmersiveOpen)
+                        )
+                    } label: {
+                        Text("Pin Base")
+                            .font(.caption.bold())
+                            .foregroundStyle(sceneManager.isBaseAnchorActiveForCurrentDim ? Color.black : Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.isBaseAnchorActiveForCurrentDim ? Color.mint : Color.gray.opacity(0.32))
+                    .hoverEffect(.highlight)
+
+                    Button {
+                        sceneManager.setBaseAnchorHere()
+                        bridge.sendCameraFocus(
+                            dim: sceneManager.currentDimension,
+                            x: 0, y: 8, z: 0,
+                            immersive: sceneManager.isImmersiveOpen,
+                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                            dhFlags: sceneManager.activeDhWireFlags(immersive: sceneManager.isImmersiveOpen)
+                        )
+                    } label: {
+                        Text("Set Here")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(Color.indigo.opacity(0.8))
+                    .hoverEffect(.highlight)
+                }
+            }
+            .padding(.top, 2)
             if sceneManager.isImmersiveOpen {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {

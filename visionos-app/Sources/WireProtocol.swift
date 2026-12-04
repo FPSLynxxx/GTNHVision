@@ -587,14 +587,16 @@ enum WireDecoder {
         z: Float,
         immersive: Bool,
         nearRadius: UInt8,
-        dhFlags: UInt8
+        dhFlags: UInt8,
+        useBaseAnchor: Bool = false
     ) -> Data {
         var payload = Data(capacity: 19)
         payload.appendLE(dim)
         payload.appendLE(x)
         payload.appendLE(y)
         payload.appendLE(z)
-        payload.append(immersive ? 1 : 0)
+        let modeByte: UInt8 = (immersive ? 0x01 : 0x00) | (useBaseAnchor ? 0x02 : 0x00)
+        payload.append(modeByte)
         payload.append(nearRadius)
         payload.append(dhFlags)
 

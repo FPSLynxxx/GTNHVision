@@ -85,6 +85,12 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private volatile int chunkRadius = 3;
     private volatile boolean pendingRadiusChange = false;
     private volatile boolean pendingRadiusShrinkEvict = false;
+    // Pinned Base Anchor (mode bit 0x02 on 0x07 CAMERA_FOCUS): locks HD sphere & DH rings to base coordinates
+    private volatile boolean pinBaseAnchor = false;
+    private volatile int baseAnchorDim = 0;
+    private volatile int baseAnchorX = 0;
+    private volatile int baseAnchorY = 64;
+    private volatile int baseAnchorZ = 0;
     private int subchunksPerFrame = 2;
 
     private boolean atlasExported = false;
@@ -273,7 +279,14 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             if (tickCounter % 40 == 0) {
                 int pwx = MathHelper.floor_double(mc.thePlayer.posX);
                 int pwz = MathHelper.floor_double(mc.thePlayer.posZ);
-                dhLodEngine.prewarmOnWorldJoin(mc.theWorld, dim, pwx, pwz, chunkRadius, loadedSubchunks);
+                boolean useBase = pinBaseAnchor && dim == baseAnchorDim;
+                dhLodEngine.prewarmOnWorldJoin(
+                        mc.theWorld,
+                        dim,
+                        useBase ? baseAnchorX : pwx,
+                        useBase ? baseAnchorZ : pwz,
+                        chunkRadius,
+                        loadedSubchunks);
             }
             return;
         }
@@ -283,6 +296,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int px = MathHelper.floor_double(mc.thePlayer.posX);
         int py = MathHelper.floor_double(mc.thePlayer.posY);
         int pz = MathHelper.floor_double(mc.thePlayer.posZ);
+        boolean basePinnedNow = pinBaseAnchor && dim == baseAnchorDim;
+        int ax = basePinnedNow ? baseAnchorX : px;
+        int ay = basePinnedNow ? baseAnchorY : py;
+        int az = basePinnedNow ? baseAnchorZ : pz;
 
         // 1. Live Player Beacon + Crosshair Target Block at 10 Hz (every 2 ticks) — encoded locally for 100% hot-reload safety
         if (justConnected || dimChanged || tickCounter % 2 == 0) {
@@ -312,10 +329,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     wsServer.setHelloAtlas(freshHello);
                 }
             }
-            enqueueNewNearbySubchunks(mc.theWorld, px, py, pz);
-            evictFarSubchunks(dim, px >> 4, pz >> 4);
-            scanFluidChanges(mc.theWorld, px >> 4, pz >> 4);
-            scanDisplayTileChanges(mc.theWorld, px >> 4, pz >> 4);
+            enqueueNewNearbySubchunks(mc.theWorld, ax, ay, az);
+            evictFarSubchunks(dim, ax >> 4, az >> 4);
+            scanFluidChanges(mc.theWorld, ax >> 4, az >> 4);
+            scanDisplayTileChanges(mc.theWorld, ax >> 4, az >> 4);
 
             String dimName = resolveDimensionName(mc.theWorld, dim);
             String envFields = sampleEnvironmentFieldsJson(mc.theWorld, px, py, pz);
@@ -357,7 +374,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         // so polling TileEntityCropSticks every 4 ticks (~200ms) guarantees live updates on
         // seed place, seed break/harvest, cross-crop toggle, sickness, and every growth stage!
         if (tickCounter % 4 == 0) {
-            scanCropChanges(mc.theWorld, px >> 4, pz >> 4);
+            scanCropChanges(mc.theWorld, ax >> 4, az >> 4);
         }
 
         // 2c. Live animated textures (water, lava, flowing pipe fluids, active GTNH machines, conduits) at ~2.5 Hz
@@ -405,9 +422,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (justConnected && dhLodEngine.isDhEnabled()) {
             dhLodEngine.replayCachedTiles(wsServer);
         }
-        dhLodEngine.onClientTick(mc.theWorld, dim, px, pz, chunkRadius, loadedSubchunks, wsServer);
+        dhLodEngine.onClientTick(mc.theWorld, dim, ax, az, chunkRadius, loadedSubchunks, wsServer);
         if (!dhLodEngine.isDhEnabled() && tickCounter % 40 == 0) {
-            dhLodEngine.prewarmOnWorldJoin(mc.theWorld, dim, px, pz, chunkRadius, loadedSubchunks);
+            dhLodEngine.prewarmOnWorldJoin(mc.theWorld, dim, ax, az, chunkRadius, loadedSubchunks);
         }
 
         // 6. Minimized / unfocused window fallback: if Minecraft's render loop is throttled (< ~8 FPS) while the user
@@ -605,8 +622,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (cy < 0 || cy > 15 || wsServer == null || !wsServer.hasClients()) return;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null) return;
-        int pcx = ((int) mc.thePlayer.posX) >> 4;
-        int pcz = ((int) mc.thePlayer.posZ) >> 4;
+        boolean basePinnedNow = pinBaseAnchor && dim == baseAnchorDim;
+        int pcx = (basePinnedNow ? baseAnchorX : MathHelper.floor_double(mc.thePlayer.posX)) >> 4;
+        int pcz = (basePinnedNow ? baseAnchorZ : MathHelper.floor_double(mc.thePlayer.posZ)) >> 4;
         int r = chunkRadius;
         int ddx = cx - pcx;
         int ddz = cz - pcz;
@@ -3355,7 +3373,43 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private void onIncomingClientBinary(byte[] data) {
         if (data == null || data.length < 5) return;
         byte msgType = data[0];
-        if (msgType == 0x07 && data.length >= 24) { // CAMERA_FOCUS: honor live nearRadius (1..5 chunks) & dhEnabled flag
+        if (msgType == 0x07 && data.length >= 24) { // CAMERA_FOCUS: honor Base Anchor (mode bit 0x02), nearRadius (1..5), DH flags
+            int focusDim = (data[5] & 0xFF)
+                    | ((data[6] & 0xFF) << 8)
+                    | ((data[7] & 0xFF) << 16)
+                    | ((data[8] & 0xFF) << 24);
+            float fx = Float.intBitsToFloat((data[9] & 0xFF)
+                    | ((data[10] & 0xFF) << 8)
+                    | ((data[11] & 0xFF) << 16)
+                    | ((data[12] & 0xFF) << 24));
+            float fy = Float.intBitsToFloat((data[13] & 0xFF)
+                    | ((data[14] & 0xFF) << 8)
+                    | ((data[15] & 0xFF) << 16)
+                    | ((data[16] & 0xFF) << 24));
+            float fz = Float.intBitsToFloat((data[17] & 0xFF)
+                    | ((data[18] & 0xFF) << 8)
+                    | ((data[19] & 0xFF) << 16)
+                    | ((data[20] & 0xFF) << 24));
+            int modeFlags = data[21] & 0xFF;
+            boolean wantBaseAnchor = (modeFlags & 0x02) != 0
+                    && Float.isFinite(fx) && Float.isFinite(fy) && Float.isFinite(fz);
+            int nextAx = MathHelper.floor_float(fx);
+            int nextAy = MathHelper.floor_float(fy);
+            int nextAz = MathHelper.floor_float(fz);
+            if (wantBaseAnchor != pinBaseAnchor
+                    || (wantBaseAnchor && (focusDim != baseAnchorDim
+                            || nextAx != baseAnchorX || nextAy != baseAnchorY || nextAz != baseAnchorZ))) {
+                pinBaseAnchor = wantBaseAnchor;
+                if (wantBaseAnchor) {
+                    baseAnchorDim = focusDim;
+                    baseAnchorX = nextAx;
+                    baseAnchorY = nextAy;
+                    baseAnchorZ = nextAz;
+                }
+                pendingRadiusShrinkEvict = true;
+                pendingRadiusChange = true;
+            }
+
             int requestedRadius = data[22] & 0xFF;
             if (requestedRadius >= 1 && requestedRadius <= 5) {
                 int clamped = Math.min(5, requestedRadius);

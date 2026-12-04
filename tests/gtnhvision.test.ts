@@ -733,5 +733,18 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dhJava).toContain("GRID_RES_HIGH = 32");
     expect(dhJava).toContain("TIER4_RADIUS_ULTRA");
     expect(dhJava).toContain("public void setDhConfig");
+    expect(dhJava).toContain("private static int resolveGridRes");
+
+    // 4 Tier Mega-Meshes, 16-byte DH vertex, zero-sqrt fog shader, anti-stutter animation default & Pinned Base Anchor
+    const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
+    const capJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "ClientCaptureEngine.java"), "utf8");
+    expect(usda).toContain('info:id = "ND_dotproduct_vector3"');
+    expect(smSwift).toContain("private var dhRingEntities: [UInt8: ModelEntity]");
+    expect(smSwift).toContain("func buildMergedDhRingMesh");
+    expect(smSwift).toContain("@Published var animatedTexturesEnabled: Bool = false");
+    expect(smSwift).toContain("@Published var hdAnchorToBase: Bool = false");
+    expect(cpSwift).toContain("HD Render Center");
+    expect(cpSwift).toContain("Pin Base");
+    expect(capJava).toContain("pinBaseAnchor");
   });
 });

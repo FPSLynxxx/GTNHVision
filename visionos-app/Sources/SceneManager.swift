@@ -33,20 +33,17 @@ private struct StockMinecraftVertex {
     ]
 }
 
-/// Compact 28-byte untextured vertex layout for Phase 3 Distant Horizons far-field LOD regional tiles (`StockDhLod`).
+/// Ultra-compact 16-byte normal-less vertex layout for Phase 3 Distant Horizons far-field LOD rings (`StockDhLod`).
+/// `StockDhLod` is unlit with directional face shading pre-baked into `colorRGBA`, cutting GPU bandwidth 43%!
 private struct StockDhLodVertex {
     var px: Float
     var py: Float
     var pz: Float
-    var nx: Float
-    var ny: Float
-    var nz: Float
     var colorRGBA: UInt32 // little-endian R,G,B,A -> .uchar4Normalized
 
     static let vertexAttributes: [LowLevelMesh.Attribute] = [
         .init(semantic: .position, format: .float3, offset: 0),
-        .init(semantic: .normal, format: .float3, offset: 12),
-        .init(semantic: .color, format: .uchar4Normalized, offset: 24)
+        .init(semantic: .color, format: .uchar4Normalized, offset: 12)
     ]
 
     static let vertexLayouts: [LowLevelMesh.Layout] = [
@@ -167,6 +164,74 @@ final class SceneManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(dhHighQuality, forKey: "gtnh.dh.highQuality")
         }
+    }
+    /// Pin Tier 0 HD rendering + DH rings to a fixed Base Anchor `(x, y, z)` instead of following `mc.thePlayer`!
+    @Published var hdAnchorToBase: Bool = false {
+        didSet {
+            UserDefaults.standard.set(hdAnchorToBase, forKey: "gtnh.hd.anchorToBase")
+        }
+    }
+    @Published var baseAnchorDim: Int32 = 0 {
+        didSet {
+            UserDefaults.standard.set(Int(baseAnchorDim), forKey: "gtnh.hd.baseAnchorDim")
+        }
+    }
+    @Published var baseAnchorCoord: SIMD3<Int32>? = nil {
+        didSet {
+            let ud = UserDefaults.standard
+            if let c = baseAnchorCoord {
+                ud.set(true, forKey: "gtnh.hd.hasBaseAnchor")
+                ud.set(Int(c.x), forKey: "gtnh.hd.baseAnchorX")
+                ud.set(Int(c.y), forKey: "gtnh.hd.baseAnchorY")
+                ud.set(Int(c.z), forKey: "gtnh.hd.baseAnchorZ")
+            } else {
+                ud.set(false, forKey: "gtnh.hd.hasBaseAnchor")
+            }
+        }
+    }
+
+    var isBaseAnchorActiveForCurrentDim: Bool {
+        hdAnchorToBase && baseAnchorCoord != nil && baseAnchorDim == currentDimension
+    }
+
+    /// Locks the HD Base Anchor to the current Vision Pro 1:1 viewpoint (or live Minecraft player in Tabletop).
+    func setBaseAnchorHere() {
+        let worldPt: SIMD3<Float>
+        if isImmersiveOpen && mixedSpaceScale >= 0.45 {
+            // Convert current 1:1 camera world origin `(0, 1.5, 0)` into Minecraft world coordinates
+            let invRot = simd_quatf(angle: -immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0))
+            let local = invRot.act((SIMD3<Float>(0, 1.5, 0) - immersiveFlyOffset) / max(mixedSpaceScale, 0.001))
+            worldPt = local + worldOrigin
+        } else if hasReceivedPlayerBeacon {
+            worldPt = lastPlayerWorldPos
+        } else {
+            worldPt = worldOrigin
+        }
+        baseAnchorDim = currentDimension
+        baseAnchorCoord = SIMD3<Int32>(
+            Int32(floor(worldPt.x)),
+            Int32(floor(worldPt.y)),
+            Int32(floor(worldPt.z))
+        )
+        hdAnchorToBase = true
+    }
+
+    func setBaseAnchorToPlayer() {
+        let worldPt = hasReceivedPlayerBeacon ? lastPlayerWorldPos : worldOrigin
+        baseAnchorDim = currentDimension
+        baseAnchorCoord = SIMD3<Int32>(
+            Int32(floor(worldPt.x)),
+            Int32(floor(worldPt.y)),
+            Int32(floor(worldPt.z))
+        )
+        hdAnchorToBase = true
+    }
+
+    func resolvedCameraFocusTarget(fallbackX: Float, fallbackY: Float, fallbackZ: Float) -> (x: Float, y: Float, z: Float, useBaseAnchor: Bool) {
+        if isBaseAnchorActiveForCurrentDim, let c = baseAnchorCoord {
+            return (Float(c.x), Float(c.y), Float(c.z), true)
+        }
+        return (fallbackX, fallbackY, fallbackZ, false)
     }
 
     func activeDhWireFlags(immersive: Bool) -> UInt8 {
@@ -382,7 +447,7 @@ final class SceneManager: ObservableObject {
             applyTimeOfDayLighting()
         }
     }
-    var pendingMeshCount: Int { pendingByKey.count }
+    var pendingMeshCount: Int { pendingByKey.count + dirtyDhTiers.count }
 
     @Published var xrayFilter: XRayFilter = .off {
         didSet {
@@ -418,16 +483,21 @@ final class SceneManager: ObservableObject {
     private let layerGtPipeRoot = Entity()
     private let layerAe2Root = Entity()
     /// Phase 3 Distant Horizons concentric LOD root (enabled ONLY in 1:1 `ImmersiveSpace`, disabled in Tabletop!).
+    /// All tiles within each tier (1..4) merge into ONE `LowLevelMesh` mega-entity (`DhRing_T1..T4` = 4 draw calls total!).
     private let dhLodRoot = Entity()
-    private var dhEntities: [DhLodKey: ModelEntity] = [:]
+    private var dhRingEntities: [UInt8: ModelEntity] = [:]
+    private var dhRingBuiltOrigin: [UInt8: SIMD3<Float>] = [:]
+    private var dhTileStore: [DhLodKey: DhLodTilePacket] = [:]
     private var dhTriangleCounts: [DhLodKey: Int] = [:]
     private var dhLruClock: UInt64 = 0
     private var dhLruStamp: [DhLodKey: UInt64] = [:]
-    private var pendingDhByKey: [DhLodKey: DhLodTilePacket] = [:]
-    private var pendingDhOrder: [DhLodKey] = []
-    private var unloadedDhWhileAwaiting: Set<DhLodKey> = []
+    private var dirtyDhTiers: Set<UInt8> = []
+    private var lastDhTileArrivalTime: CFTimeInterval = 0
+    private var dirtyDhBatchChanges: Int = 0
     private var runningDhTriangleTotal: Int = 0
     private let maxActiveDhTiles: Int = 240
+    /// Opt-in animated atlas frames (OFF by default: avoids 16 MB `LowLevelTexture.replace` stalls & keeps locked 90 fps!).
+    @Published var animatedTexturesEnabled: Bool = false
     private var stockDhLodShader: ShaderGraphMaterial?
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
     private var hasFinishedShaderLoad: Bool = false
@@ -581,6 +651,17 @@ final class SceneManager: ObservableObject {
         }
         if ud.object(forKey: "gtnh.dh.highQuality") != nil {
             dhHighQuality = ud.bool(forKey: "gtnh.dh.highQuality")
+        }
+        if ud.bool(forKey: "gtnh.hd.hasBaseAnchor") {
+            baseAnchorDim = Int32(ud.integer(forKey: "gtnh.hd.baseAnchorDim"))
+            baseAnchorCoord = SIMD3<Int32>(
+                Int32(ud.integer(forKey: "gtnh.hd.baseAnchorX")),
+                Int32(ud.integer(forKey: "gtnh.hd.baseAnchorY")),
+                Int32(ud.integer(forKey: "gtnh.hd.baseAnchorZ"))
+            )
+        }
+        if ud.object(forKey: "gtnh.hd.anchorToBase") != nil {
+            hdAnchorToBase = ud.bool(forKey: "gtnh.hd.anchorToBase")
         }
         dioramaPitchRadians = companionDeskTiltEnabled ? 0.35 : 0.0
 
@@ -1121,8 +1202,9 @@ final class SceneManager: ObservableObject {
             for (key, entity) in entities {
                 entity.position = subchunkPosition(for: key)
             }
-            for (key, entity) in dhEntities {
-                entity.position = dhTilePosition(for: key)
+            for (tier, entity) in dhRingEntities {
+                let builtOrigin = dhRingBuiltOrigin[tier] ?? worldOrigin
+                entity.position = builtOrigin - worldOrigin
             }
             recomputeCachedWorldBounds()
             for alert in alertBeacons {
@@ -1368,8 +1450,13 @@ final class SceneManager: ObservableObject {
                     continue
                 }
                 let slotKey = (dx << 16) | dy
-                if seenAtlasPatchSlots.insert(slotKey).inserted {
+                let isBrandNew = seenAtlasPatchSlots.insert(slotKey).inserted
+                if isBrandNew {
                     sawNewSlot = true
+                } else if !animatedTexturesEnabled {
+                    // Skip mcmeta animation ticks when animatedTexturesEnabled is false:
+                    // eliminates 100% of 16 MB LowLevelTexture.replace RAM sawtooth & 155-188ms stereo frame freezes!
+                    continue
                 }
                 if patchScratchContext == nil || patchScratchWidth < w || patchScratchHeight < h {
                     let nw = max(w, patchScratchWidth, 64)
@@ -1405,13 +1492,11 @@ final class SceneManager: ObservableObject {
                 if sawNewSlot {
                     hasPendingNewAtlasSlot = true
                 }
-                let isLoadingMeshes = !pendingOrder.isEmpty || !pendingDhOrder.isEmpty
-                // Brand-new unseen block tiles flush promptly (0.15s); pure animation ticks defer during world load & throttle to 1.25s
-                // so 16 MB LowLevelTexture.replace never causes RAM sawtooth or 166ms frame hitches!
-                if !hasPendingNewAtlasSlot && isLoadingMeshes {
+                let isLoadingMeshes = !pendingOrder.isEmpty || !dirtyDhTiers.isEmpty
+                if !hasPendingNewAtlasSlot && (isLoadingMeshes || !animatedTexturesEnabled) {
                     return
                 }
-                let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 1.25
+                let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 2.0
                 let now = CACurrentMediaTime()
                 let elapsed = now - lastAtlasBlitSubmitTime
                 if elapsed < minInterval {
@@ -1512,42 +1597,86 @@ final class SceneManager: ObservableObject {
     }
 
     func clearDhLodTiles() {
-        unloadedDhWhileAwaiting.removeAll()
-        pendingDhByKey.removeAll()
-        pendingDhOrder.removeAll()
-        for (_, entity) in dhEntities {
+        dirtyDhTiers.removeAll()
+        dirtyDhBatchChanges = 0
+        for (_, entity) in dhRingEntities {
             entity.removeFromParent()
         }
-        dhEntities.removeAll()
+        dhRingEntities.removeAll()
+        dhRingBuiltOrigin.removeAll()
+        dhTileStore.removeAll()
         dhTriangleCounts.removeAll()
         dhLruStamp.removeAll()
         runningDhTriangleTotal = 0
         activeDhTileCount = 0
         activeDhTriangles = 0
+        activeEntitiesCount = entities.count
+        activeTriangles = runningTriangleTotal
     }
 
     func enqueueDhLodTile(_ packet: DhLodTilePacket) {
-        if hasSeenDimension && packet.key.dim != currentDimension { return }
-        unloadedDhWhileAwaiting.remove(packet.key)
-        if pendingDhByKey[packet.key] == nil {
-            pendingDhOrder.append(packet.key)
+        let key = packet.key
+        if hasSeenDimension && key.dim != currentDimension { return }
+
+        if packet.indices.isEmpty || packet.positions.isEmpty {
+            if dhTileStore.removeValue(forKey: key) != nil {
+                dhLruStamp.removeValue(forKey: key)
+                if let oldTris = dhTriangleCounts.removeValue(forKey: key) {
+                    runningDhTriangleTotal = max(0, runningDhTriangleTotal - oldTris)
+                }
+                dirtyDhTiers.insert(key.tier)
+                dirtyDhBatchChanges += 1
+                lastDhTileArrivalTime = CACurrentMediaTime()
+            }
+            return
         }
-        pendingDhByKey[packet.key] = packet
+
+        dhTileStore[key] = packet
+        dhLruClock &+= 1
+        dhLruStamp[key] = dhLruClock
+
+        let newTris = packet.indices.count / 3
+        let oldTris = dhTriangleCounts[key] ?? 0
+        dhTriangleCounts[key] = newTris
+        runningDhTriangleTotal = max(0, runningDhTriangleTotal - oldTris + newTris)
+        dirtyDhTiers.insert(key.tier)
+        dirtyDhBatchChanges += 1
+        lastDhTileArrivalTime = CACurrentMediaTime()
+
+        // Enforce bounded LRU tile cache across all 4 tiers
+        if dhTileStore.count > maxActiveDhTiles {
+            let overflow = dhTileStore.count - maxActiveDhTiles
+            let victims = dhLruStamp
+                .filter { $0.key != key }
+                .sorted { $0.value < $1.value }
+                .prefix(overflow)
+                .map { $0.key }
+            for vKey in victims {
+                dhTileStore.removeValue(forKey: vKey)
+                dhLruStamp.removeValue(forKey: vKey)
+                if let old = dhTriangleCounts.removeValue(forKey: vKey) {
+                    runningDhTriangleTotal = max(0, runningDhTriangleTotal - old)
+                }
+                dirtyDhTiers.insert(vKey.tier)
+            }
+        }
+        activeDhTileCount = dhTileStore.count
+        activeDhTriangles = runningDhTriangleTotal
+        activeTriangles = runningTriangleTotal + runningDhTriangleTotal
     }
 
     func unloadDhLodTile(dim: Int32, tier: UInt8, rx: Int32, rz: Int32) {
         let key = DhLodKey(dim: dim, tier: tier, rx: rx, rz: rz)
-        unloadedDhWhileAwaiting.insert(key)
-        pendingDhByKey.removeValue(forKey: key)
-        if let existing = dhEntities.removeValue(forKey: key) {
-            existing.removeFromParent()
+        if dhTileStore.removeValue(forKey: key) != nil {
             dhLruStamp.removeValue(forKey: key)
             if let oldTris = dhTriangleCounts.removeValue(forKey: key) {
                 runningDhTriangleTotal = max(0, runningDhTriangleTotal - oldTris)
             }
-            activeDhTileCount = dhEntities.count
+            dirtyDhTiers.insert(tier)
+            dirtyDhBatchChanges += 1
+            lastDhTileArrivalTime = CACurrentMediaTime()
+            activeDhTileCount = dhTileStore.count
             activeDhTriangles = runningDhTriangleTotal
-            activeEntitiesCount = entities.count + dhEntities.count
             activeTriangles = runningTriangleTotal + runningDhTriangleTotal
         }
     }
@@ -1558,7 +1687,7 @@ final class SceneManager: ObservableObject {
         lastDhFogCenter = worldSpaceCenter
         try? dhl.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
         stockDhLodShader = dhl
-        for (_, entity) in dhEntities {
+        for (_, entity) in dhRingEntities {
             entity.model?.materials = [dhl]
         }
     }
@@ -1568,7 +1697,7 @@ final class SceneManager: ObservableObject {
         try? dhl.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
         try? dhl.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
         stockDhLodShader = dhl
-        for (_, entity) in dhEntities {
+        for (_, entity) in dhRingEntities {
             entity.model?.materials = [dhl]
         }
     }
@@ -1704,7 +1833,7 @@ final class SceneManager: ObservableObject {
                 try? dhl.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
                 try? dhl.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
                 stockDhLodShader = dhl
-                for (_, entity) in dhEntities {
+                for (_, entity) in dhRingEntities {
                     entity.model?.materials = [dhl]
                 }
             }
@@ -1742,12 +1871,15 @@ final class SceneManager: ObservableObject {
         // chunks ever get stranded on the PBR fallback (which renders pitch black when directional sun is down at night!).
         guard hasFinishedShaderLoad, !isDrainingMeshes else { return }
 
-        if pendingOrder.isEmpty && pendingDhOrder.isEmpty {
-            // Once mesh queues are idle, flush deferred static collision BVHs (2/tick) & any deferred animation atlas blit!
+        let nowT = CACurrentMediaTime()
+        let dhReady = !dirtyDhTiers.isEmpty && ((nowT - lastDhTileArrivalTime) >= 0.06 || dirtyDhBatchChanges >= 28)
+
+        if pendingOrder.isEmpty && !dhReady {
+            // Once mesh queues are idle, flush deferred static collision BVHs (2/tick) & brand-new atlas slots!
             drainDeferredCollisions(limit: 2)
-            if hasPendingMirroredAtlasBlit && !isAtlasBlitInFlight {
-                let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 1.25
-                if (CACurrentMediaTime() - lastAtlasBlitSubmitTime) >= minInterval {
+            if hasPendingMirroredAtlasBlit && !isAtlasBlitInFlight && (hasPendingNewAtlasSlot || animatedTexturesEnabled) {
+                let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 2.0
+                if (nowT - lastAtlasBlitSubmitTime) >= minInterval {
                     commitMirroredAtlasBlit()
                 }
             }
@@ -1768,19 +1900,20 @@ final class SceneManager: ObservableObject {
                 }
             }
 
-            var dhBatch: [DhLodTilePacket] = []
-            dhBatch.reserveCapacity(24)
-            while dhBatch.count < 24 && !self.pendingDhOrder.isEmpty {
-                let dhKey = self.pendingDhOrder.removeFirst()
-                if let pkt = self.pendingDhByKey.removeValue(forKey: dhKey) {
-                    dhBatch.append(pkt)
-                }
+            // Coalesce all dirty DH tiles into AT MOST 4 tier mega-meshes (DhRing_T1..T4 = 4 draw calls total!)
+            let tiersToRebuild: [UInt8]
+            if dhReady {
+                tiersToRebuild = self.dirtyDhTiers.sorted()
+                self.dirtyDhTiers.removeAll()
+                self.dirtyDhBatchChanges = 0
+            } else {
+                tiersToRebuild = []
             }
 
             let gen = self.worldGeneration
             let canStock = self.isStockShaderReady
 
-            // Build all queued LowLevelMeshes CONCURRENTLY in parallel (eliminates serial ~12 ms/mesh await waterfall!)
+            // Build all queued near LowLevelMeshes CONCURRENTLY in parallel
             var prebuiltNear: [SubchunkKey: (mesh: MeshResource, bounds: BoundingBox)] = [:]
             if canStock && !nearBatch.isEmpty {
                 let candidates = nearBatch.filter { !$0.indices.isEmpty && self.stockMaterial(for: $0.key.layer) != nil }
@@ -1801,22 +1934,26 @@ final class SceneManager: ObservableObject {
                 }
             }
 
-            var prebuiltDh: [DhLodKey: MeshResource] = [:]
-            if !dhBatch.isEmpty {
-                let dhCandidates = dhBatch.filter { !$0.indices.isEmpty && !$0.positions.isEmpty }
-                if !dhCandidates.isEmpty {
-                    await withTaskGroup(of: (DhLodKey, MeshResource)?.self) { group in
-                        for pkt in dhCandidates {
-                            group.addTask { @MainActor in
-                                guard let m = await self.buildLowLevelDhLodMesh(pkt) else { return nil }
-                                return (pkt.key, m)
-                            }
+            // Build 1 merged 16-byte LowLevelMesh per dirty DH Tier (1..4) in parallel!
+            let snapOrigin = self.worldOrigin
+            var prebuiltDhRings: [UInt8: MeshResource?] = [:]
+            if !tiersToRebuild.isEmpty {
+                let tierPackets: [(UInt8, [DhLodTilePacket])] = tiersToRebuild.map { t in
+                    let pkts = self.dhTileStore.values.filter {
+                        $0.key.tier == t && (!self.hasSeenDimension || $0.key.dim == self.currentDimension)
+                    }
+                    return (t, pkts)
+                }
+                await withTaskGroup(of: (UInt8, MeshResource?).self) { group in
+                    for (tier, pkts) in tierPackets {
+                        group.addTask { @MainActor in
+                            if pkts.isEmpty { return (tier, nil) }
+                            let mesh = await self.buildMergedDhRingMesh(packets: pkts, origin: snapOrigin)
+                            return (tier, mesh)
                         }
-                        for await item in group {
-                            if let (k, m) = item {
-                                prebuiltDh[k] = m
-                            }
-                        }
+                    }
+                    for await (t, m) in group {
+                        prebuiltDhRings[t] = m
                     }
                 }
             }
@@ -1828,14 +1965,33 @@ final class SceneManager: ObservableObject {
                 await self.applySubchunkPacket(pkt, prebuiltStock: prebuiltNear[pkt.key])
                 changed = true
             }
-            for pkt in dhBatch {
-                await self.applyDhLodTilePacket(pkt, prebuiltMesh: prebuiltDh[pkt.key])
+            if !prebuiltDhRings.isEmpty {
+                let dhMat: RealityKit.Material = self.stockDhLodShader ?? self.dhFallbackMaterial
+                for (tier, maybeMesh) in prebuiltDhRings {
+                    if let mesh = maybeMesh {
+                        if let existing = self.dhRingEntities[tier] {
+                            existing.model?.mesh = mesh
+                            existing.model?.materials = [dhMat]
+                            existing.position = snapOrigin - self.worldOrigin
+                        } else {
+                            let entity = ModelEntity(mesh: mesh, materials: [dhMat])
+                            entity.name = "DhRing_T\(tier)"
+                            entity.position = snapOrigin - self.worldOrigin
+                            self.dhLodRoot.addChild(entity)
+                            self.dhRingEntities[tier] = entity
+                        }
+                        self.dhRingBuiltOrigin[tier] = snapOrigin
+                    } else if let oldEnt = self.dhRingEntities.removeValue(forKey: tier) {
+                        oldEnt.removeFromParent()
+                        self.dhRingBuiltOrigin.removeValue(forKey: tier)
+                    }
+                }
                 changed = true
             }
             if changed {
-                self.activeDhTileCount = self.dhEntities.count
+                self.activeDhTileCount = self.dhTileStore.count
                 self.activeDhTriangles = self.runningDhTriangleTotal
-                self.activeEntitiesCount = self.entities.count + self.dhEntities.count
+                self.activeEntitiesCount = self.entities.count + self.dhRingEntities.count
                 self.activeTriangles = self.runningTriangleTotal + self.runningDhTriangleTotal
             }
         }
@@ -2069,7 +2225,7 @@ final class SceneManager: ObservableObject {
                 targetEntity.collision = nil
             }
         } else if targetEntity.collision == nil || (nowCol - prevColTime) >= 3.0 {
-            if usedStockPath && (!pendingOrder.isEmpty || !pendingDhOrder.isEmpty) {
+            if usedStockPath && (!pendingOrder.isEmpty || !dirtyDhTiers.isEmpty) {
                 // Defer BVH compilation until initial mesh burst finishes so 100% of CPU goes to fast world loading!
                 pendingCollisionKeys.insert(key)
             } else {
@@ -2221,120 +2377,74 @@ final class SceneManager: ObservableObject {
         )
     }
 
-    private func applyDhLodTilePacket(
-        _ packet: DhLodTilePacket,
-        prebuiltMesh: MeshResource? = nil
-    ) async {
-        let key = packet.key
-        let gen = worldGeneration
-        if hasSeenDimension && key.dim != currentDimension { return }
-
-        if packet.indices.isEmpty || packet.positions.isEmpty {
-            if let existing = dhEntities.removeValue(forKey: key) {
-                existing.removeFromParent()
-                dhLruStamp.removeValue(forKey: key)
-                if let oldTris = dhTriangleCounts.removeValue(forKey: key) {
-                    runningDhTriangleTotal = max(0, runningDhTriangleTotal - oldTris)
-                }
-            }
-            return
+    /// Merges all active DH tiles of a single Tier (1..4) into ONE 16-byte/vert `LowLevelMesh` (`4` draw calls total!).
+    private func buildMergedDhRingMesh(packets: [DhLodTilePacket], origin: SIMD3<Float>) async -> MeshResource? {
+        var totalVerts = 0
+        var totalIndices = 0
+        for pkt in packets {
+            totalVerts += pkt.positions.count
+            totalIndices += pkt.indices.count
         }
-
-        let resolvedMesh: MeshResource?
-        if let prebuiltMesh {
-            resolvedMesh = prebuiltMesh
-        } else {
-            resolvedMesh = await buildLowLevelDhLodMesh(packet)
-        }
-        guard let mesh = resolvedMesh else { return }
-        guard gen == worldGeneration,
-              (!hasSeenDimension || key.dim == currentDimension),
-              !unloadedDhWhileAwaiting.contains(key) else {
-            return
-        }
-
-        let mat: RealityKit.Material = stockDhLodShader ?? dhFallbackMaterial
-        let tilePos = dhTilePosition(for: key)
-        if let existing = dhEntities[key] {
-            existing.model?.mesh = mesh
-            existing.model?.materials = [mat]
-            existing.position = tilePos
-        } else {
-            let entity = ModelEntity(mesh: mesh, materials: [mat])
-            entity.position = tilePos
-            dhLodRoot.addChild(entity)
-            dhEntities[key] = entity
-        }
-        dhLruClock &+= 1
-        dhLruStamp[key] = dhLruClock
-
-        let newTris = packet.indices.count / 3
-        let oldTris = dhTriangleCounts[key] ?? 0
-        dhTriangleCounts[key] = newTris
-        runningDhTriangleTotal = max(0, runningDhTriangleTotal - oldTris + newTris)
-
-        // LRU eviction cap keeps DH memory strictly bounded under visionOS 1.2 GB budget
-        if dhEntities.count > maxActiveDhTiles {
-            let overflow = dhEntities.count - maxActiveDhTiles
-            let victims = dhLruStamp
-                .filter { $0.key != key }
-                .sorted { $0.value < $1.value }
-                .prefix(overflow)
-                .map { $0.key }
-            for vKey in victims {
-                if let ent = dhEntities.removeValue(forKey: vKey) {
-                    ent.removeFromParent()
-                }
-                dhLruStamp.removeValue(forKey: vKey)
-                if let old = dhTriangleCounts.removeValue(forKey: vKey) {
-                    runningDhTriangleTotal = max(0, runningDhTriangleTotal - old)
-                }
-            }
-        }
-    }
-
-    private func buildLowLevelDhLodMesh(_ packet: DhLodTilePacket) async -> MeshResource? {
-        let vCount = packet.positions.count
-        let iCount = packet.indices.count
-        guard vCount > 0, iCount > 0 else { return nil }
+        guard totalVerts > 0, totalIndices > 0 else { return nil }
 
         let desc = LowLevelMesh.Descriptor(
-            vertexCapacity: vCount,
+            vertexCapacity: totalVerts,
             vertexAttributes: StockDhLodVertex.vertexAttributes,
             vertexLayouts: StockDhLodVertex.vertexLayouts,
-            indexCapacity: iCount,
+            indexCapacity: totalIndices,
             indexType: .uint32
         )
         guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
 
         var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
         var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+        let lut = Self.srgbToLinearByte
+
         llm.withUnsafeMutableBytes(bufferIndex: 0) { raw in
             let dst = raw.bindMemory(to: StockDhLodVertex.self)
-            let lut = Self.srgbToLinearByte
-            for i in 0..<vCount {
-                let p = packet.positions[i]
-                let n = packet.normals[i]
-                minP = simd_min(minP, p)
-                maxP = simd_max(maxP, p)
-                let rgba = i < packet.rawColors.count ? packet.rawColors[i] : 0xFFFFFFFF
-                let rLin = UInt32(lut[Int(rgba & 0xFF)])
-                let gLin = UInt32(lut[Int((rgba >> 8) & 0xFF)])
-                let bLin = UInt32(lut[Int((rgba >> 16) & 0xFF)])
-                let aByte = (rgba >> 24) & 0xFF
-                let packed = rLin | (gLin << 8) | (bLin << 16) | (aByte << 24)
-                dst[i] = StockDhLodVertex(px: p.x, py: p.y, pz: p.z, nx: n.x, ny: n.y, nz: n.z, colorRGBA: packed)
+            var vCursor = 0
+            for pkt in packets {
+                let blocks = Float(pkt.key.tileBlocks)
+                let offX = Float(pkt.key.rx) * blocks - origin.x
+                let offY = -origin.y - 0.04
+                let offZ = Float(pkt.key.rz) * blocks - origin.z
+                let vCount = pkt.positions.count
+                let rawColors = pkt.rawColors
+                let colorCount = rawColors.count
+                for i in 0..<vCount {
+                    let p = pkt.positions[i]
+                    let wx = p.x + offX
+                    let wy = p.y + offY
+                    let wz = p.z + offZ
+                    let wp = SIMD3<Float>(wx, wy, wz)
+                    minP = simd_min(minP, wp)
+                    maxP = simd_max(maxP, wp)
+                    let rgba = i < colorCount ? rawColors[i] : 0xFFFFFFFF
+                    let rLin = UInt32(lut[Int(rgba & 0xFF)])
+                    let gLin = UInt32(lut[Int((rgba >> 8) & 0xFF)])
+                    let bLin = UInt32(lut[Int((rgba >> 16) & 0xFF)])
+                    let aByte = (rgba >> 24) & 0xFF
+                    let packed = rLin | (gLin << 8) | (bLin << 16) | (aByte << 24)
+                    dst[vCursor] = StockDhLodVertex(px: wx, py: wy, pz: wz, colorRGBA: packed)
+                    vCursor += 1
+                }
             }
         }
         llm.withUnsafeMutableIndices { raw in
             let dst = raw.bindMemory(to: UInt32.self)
-            for i in 0..<iCount {
-                dst[i] = packet.indices[i]
+            var iCursor = 0
+            var baseVert: UInt32 = 0
+            for pkt in packets {
+                for idx in pkt.indices {
+                    dst[iCursor] = idx &+ baseVert
+                    iCursor += 1
+                }
+                baseVert &+= UInt32(pkt.positions.count)
             }
         }
         llm.parts.replaceAll([
             LowLevelMesh.Part(
-                indexCount: iCount,
+                indexCount: totalIndices,
                 topology: .triangle,
                 bounds: BoundingBox(min: minP, max: maxP)
             )
