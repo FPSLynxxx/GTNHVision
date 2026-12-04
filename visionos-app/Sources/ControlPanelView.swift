@@ -599,37 +599,77 @@ struct ControlPanelView: View {
                 }
             }
             if sceneManager.isImmersiveOpen {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Distant Horizons Far Terrain")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Distant Horizons Range")
                             .font(.caption.bold())
                             .foregroundStyle(Color.white)
-                        Text("\(sceneManager.activeDhTileCount) LOD tiles · \(sceneManager.activeDhTriangles / 1000)k tris")
+                        Spacer()
+                        Text("\(sceneManager.dhDistancePreset.rangeDescription) · \(sceneManager.activeDhTileCount) tiles · \(sceneManager.activeDhTriangles / 1000)k tris")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(Color.secondary)
+                            .foregroundStyle(sceneManager.dhLodEnabled ? Color.cyan : Color.secondary)
                     }
-                    Spacer()
-                    Button {
-                        sceneManager.dhLodEnabled.toggle()
-                        bridge.sendCameraFocus(
-                            dim: sceneManager.currentDimension,
-                            x: 0, y: 8, z: 0,
-                            immersive: true,
-                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                            dhEnabled: sceneManager.dhLodEnabled
-                        )
-                    } label: {
-                        Text(sceneManager.dhLodEnabled ? "DH: On" : "DH: Off")
-                            .font(.caption.bold())
-                            .foregroundStyle(sceneManager.dhLodEnabled ? Color.black : Color.white)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
+
+                    HStack(spacing: 6) {
+                        ForEach(DhDistancePreset.allCases) { preset in
+                            let active = sceneManager.dhDistancePreset == preset
+                            Button {
+                                sceneManager.dhDistancePreset = preset
+                                bridge.sendCameraFocus(
+                                    dim: sceneManager.currentDimension,
+                                    x: 0, y: 8, z: 0,
+                                    immersive: true,
+                                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                                    dhFlags: sceneManager.activeDhWireFlags(immersive: true)
+                                )
+                            } label: {
+                                Text(preset.shortLabel)
+                                    .font(.caption.bold())
+                                    .foregroundStyle(active ? (preset == .off ? Color.white : Color.black) : Color.white)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .frame(maxWidth: .infinity, minHeight: 38)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .tint(active ? (preset == .off ? Color.red.opacity(0.65) : Color.cyan) : Color.gray.opacity(0.32))
+                            .hoverEffect(.highlight)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    .tint(sceneManager.dhLodEnabled ? Color.cyan : Color.gray.opacity(0.35))
-                    .hoverEffect(.highlight)
+
+                    if sceneManager.dhDistancePreset != .off {
+                        HStack(spacing: 8) {
+                            Text("LOD Detail Quality")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.secondary)
+                            Spacer()
+                            ForEach([(false, "16×16 Fast"), (true, "32×32 High")], id: \.0) { q in
+                                let active = sceneManager.dhHighQuality == q.0
+                                Button {
+                                    sceneManager.dhHighQuality = q.0
+                                    bridge.sendCameraFocus(
+                                        dim: sceneManager.currentDimension,
+                                        x: 0, y: 8, z: 0,
+                                        immersive: true,
+                                        nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                                        dhFlags: sceneManager.activeDhWireFlags(immersive: true)
+                                    )
+                                } label: {
+                                    Text(q.1)
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(active ? Color.black : Color.white)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 34)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .buttonBorderShape(.capsule)
+                                .tint(active ? Color.mint : Color.gray.opacity(0.32))
+                                .hoverEffect(.highlight)
+                            }
+                        }
+                    }
                 }
+                .padding(.top, 4)
             }
         }
     }

@@ -153,7 +153,15 @@ final class BridgeClient: ObservableObject {
         }
     }
 
-    func sendCameraFocus(dim: Int32, x: Float, y: Float, z: Float, immersive: Bool, nearRadius: UInt8, dhEnabled: Bool) {
+    func sendCameraFocus(
+        dim: Int32,
+        x: Float,
+        y: Float,
+        z: Float,
+        immersive: Bool,
+        nearRadius: UInt8,
+        dhFlags: UInt8
+    ) {
         guard let wsTask, isConnected else { return }
         let frame = WireDecoder.encodeCameraFocus(
             dim: dim,
@@ -162,9 +170,14 @@ final class BridgeClient: ObservableObject {
             z: z,
             immersive: immersive,
             nearRadius: nearRadius,
-            dhEnabled: dhEnabled
+            dhFlags: dhFlags
         )
         wsTask.send(.data(frame)) { _ in }
+    }
+
+    func sendCameraFocus(dim: Int32, x: Float, y: Float, z: Float, immersive: Bool, nearRadius: UInt8, dhEnabled: Bool) {
+        let flags: UInt8 = dhEnabled ? sceneManager.activeDhWireFlags(immersive: immersive) : 0
+        sendCameraFocus(dim: dim, x: x, y: y, z: z, immersive: immersive, nearRadius: nearRadius, dhFlags: flags)
     }
 
     func sendClientPerf(_ snapshot: ClientPerfSnapshot) {

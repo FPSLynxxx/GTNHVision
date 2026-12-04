@@ -702,4 +702,36 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dhJava).toContain("encodeDhLodTileMesh");
     expect(dhJava).not.toContain("org.lwjgl");
   });
+
+  test("Sky Dome clears Ultra Tier 4 DH horizon & Controls expose 5-level DH range + 16x16/32x32 quality toggles", () => {
+    const skySwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SkyDomeBuilder.swift"), "utf8");
+    const wireSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WireProtocol.swift"), "utf8");
+    const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
+    const cpSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ControlPanelView.swift"), "utf8");
+    const dhJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "DistantHorizonsLodEngine.java"), "utf8");
+    const wsJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "LanWebSocketServer.java"), "utf8");
+
+    const radiusMatch = skySwift.match(/generateSphere\(radius:\s*([0-9.]+)\)/);
+    expect(radiusMatch).not.toBeNull();
+    expect(parseFloat(radiusMatch![1])).toBeGreaterThanOrEqual(2500);
+
+    const tileCapMatch = smSwift.match(/maxActiveDhTiles:\s*Int\s*=\s*(\d+)/);
+    expect(tileCapMatch).not.toBeNull();
+    expect(parseInt(tileCapMatch![1], 10)).toBeGreaterThanOrEqual(240);
+
+    const qCapMatch = wsJava.match(/OUTBOUND_QUEUE_CAPACITY\s*=\s*(\d+)/);
+    expect(qCapMatch).not.toBeNull();
+    expect(parseInt(qCapMatch![1], 10)).toBeGreaterThanOrEqual(2048);
+
+    expect(wireSwift).toContain("enum DhDistancePreset");
+    expect(wireSwift).toContain("case ultra = 4");
+    expect(smSwift).toContain("func activeDhWireFlags");
+    expect(smSwift).toContain("func updateDhFogRange");
+    expect(cpSwift).toContain("Distant Horizons Range");
+    expect(cpSwift).toContain("LOD Detail Quality");
+    expect(cpSwift).toContain("32×32 High");
+    expect(dhJava).toContain("GRID_RES_HIGH = 32");
+    expect(dhJava).toContain("TIER4_RADIUS_ULTRA");
+    expect(dhJava).toContain("public void setDhConfig");
+  });
 });

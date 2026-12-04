@@ -584,8 +584,8 @@ def Xform "Root"
         color3f inputs:dayTint = (1, 1, 1)
         color3f inputs:fogColor = (0.58, 0.76, 0.96)
         float3 inputs:fogCenter = (0, 0, 0)
-        float inputs:fogStart = 120.0
-        float inputs:fogEnd = 760.0
+        float inputs:fogStart = 240.0
+        float inputs:fogEnd = 880.0
         token outputs:mtlx:surface.connect = </Root/StockDhLod/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 

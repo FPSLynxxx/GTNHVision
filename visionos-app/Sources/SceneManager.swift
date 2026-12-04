@@ -151,6 +151,28 @@ final class SceneManager: ObservableObject {
             dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled
         }
     }
+    /// Distant Horizons multi-ring render distance preset (`Off`, `Near`, `Med`, `Far`, `Ultra`).
+    @Published var dhDistancePreset: DhDistancePreset = .med {
+        didSet {
+            UserDefaults.standard.set(Int(dhDistancePreset.rawValue), forKey: "gtnh.dh.distancePreset")
+            let enabled = (dhDistancePreset != .off)
+            if dhLodEnabled != enabled {
+                dhLodEnabled = enabled
+            }
+            updateDhFogRange()
+        }
+    }
+    /// Distant Horizons LOD mesh detail quality (`false` = 16x16 Fast, `true` = 32x32 High Detail).
+    @Published var dhHighQuality: Bool = false {
+        didSet {
+            UserDefaults.standard.set(dhHighQuality, forKey: "gtnh.dh.highQuality")
+        }
+    }
+
+    func activeDhWireFlags(immersive: Bool) -> UInt8 {
+        guard immersive, dhLodEnabled, dhDistancePreset != .off else { return 0 }
+        return (dhDistancePreset.rawValue & 0x0F) | (dhHighQuality ? 0x10 : 0x00)
+    }
     /// Active Phase 3 Distant Horizons regional LOD tile count (for HUD / Perf Overlay).
     private(set) var activeDhTileCount: Int = 0
     private(set) var activeDhTriangles: Int = 0
@@ -405,7 +427,7 @@ final class SceneManager: ObservableObject {
     private var pendingDhOrder: [DhLodKey] = []
     private var unloadedDhWhileAwaiting: Set<DhLodKey> = []
     private var runningDhTriangleTotal: Int = 0
-    private let maxActiveDhTiles: Int = 160
+    private let maxActiveDhTiles: Int = 240
     private var stockDhLodShader: ShaderGraphMaterial?
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
     private var hasFinishedShaderLoad: Bool = false
@@ -552,6 +574,14 @@ final class SceneManager: ObservableObject {
         if ud.object(forKey: "gtnh.companion.crosshairWaila") != nil {
             companionCrosshairWailaSync = ud.bool(forKey: "gtnh.companion.crosshairWaila")
         }
+        if ud.object(forKey: "gtnh.dh.distancePreset") != nil,
+           let savedPreset = DhDistancePreset(rawValue: UInt8(clamping: ud.integer(forKey: "gtnh.dh.distancePreset"))) {
+            dhDistancePreset = savedPreset
+            dhLodEnabled = (savedPreset != .off)
+        }
+        if ud.object(forKey: "gtnh.dh.highQuality") != nil {
+            dhHighQuality = ud.bool(forKey: "gtnh.dh.highQuality")
+        }
         dioramaPitchRadians = companionDeskTiltEnabled ? 0.35 : 0.0
 
         // Glowing cyan live player beacon + crisp directional look-heading nose (visible in both North-Up & Heading-Up!)
@@ -599,10 +629,10 @@ final class SceneManager: ObservableObject {
             await self?.loadStockMinecraftShaders()
         }
 
-        // Drain up to 8 near subchunks + 10 DH tiles concurrently per wave (~60Hz) for ultra-fast world loading at 90fps!
+        // Drain up to 12 near subchunks + 24 DH tiles concurrently per wave (~60Hz) for ultra-fast world loading at 90fps!
         drainTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.triggerFlushPendingMeshes(limit: 8)
+                self?.triggerFlushPendingMeshes(limit: 12)
             }
         }
     }
@@ -613,7 +643,7 @@ final class SceneManager: ObservableObject {
     private func loadStockMinecraftShaders() async {
         defer {
             hasFinishedShaderLoad = true
-            triggerFlushPendingMeshes(limit: 8)
+            triggerFlushPendingMeshes(limit: 12)
         }
         do {
             var opq = try await ShaderGraphMaterial(named: "/Root/StockOpaque", from: "StockMinecraftMaterials.usda", in: .main)
@@ -1533,6 +1563,16 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    func updateDhFogRange() {
+        guard var dhl = stockDhLodShader else { return }
+        try? dhl.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
+        try? dhl.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
+        stockDhLodShader = dhl
+        for (_, entity) in dhEntities {
+            entity.model?.materials = [dhl]
+        }
+    }
+
     private func recomputeCachedWorldBounds() {
         var acc: BoundingBox? = nil
         for (key, localBox) in chunkLocalBounds where Int(key.cy) <= maxSubchunkY {
@@ -1661,6 +1701,8 @@ final class SceneManager: ObservableObject {
                 try? dhl.setParameter(name: "dayTint", value: .color(dayTint))
                 try? dhl.setParameter(name: "fogColor", value: .color(fogColor))
                 try? dhl.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
+                try? dhl.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
+                try? dhl.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
                 stockDhLodShader = dhl
                 for (_, entity) in dhEntities {
                     entity.model?.materials = [dhl]
@@ -1727,8 +1769,8 @@ final class SceneManager: ObservableObject {
             }
 
             var dhBatch: [DhLodTilePacket] = []
-            dhBatch.reserveCapacity(10)
-            while dhBatch.count < 10 && !self.pendingDhOrder.isEmpty {
+            dhBatch.reserveCapacity(24)
+            while dhBatch.count < 24 && !self.pendingDhOrder.isEmpty {
                 let dhKey = self.pendingDhOrder.removeFirst()
                 if let pkt = self.pendingDhByKey.removeValue(forKey: dhKey) {
                     dhBatch.append(pkt)

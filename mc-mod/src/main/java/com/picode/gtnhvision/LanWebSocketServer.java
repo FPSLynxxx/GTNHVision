@@ -34,7 +34,7 @@ public final class LanWebSocketServer {
     private static final int MAX_INCOMING_FRAME_BYTES = 1024 * 1024; // 1 MB max client->server frame
     private static final int MAX_HEADER_LINES = 64;
     private static final int MAX_LINE_LENGTH = 4096;
-    private static final int OUTBOUND_QUEUE_CAPACITY = 512;
+    private static final int OUTBOUND_QUEUE_CAPACITY = 2048;
     private static final long MAX_TELEMETRY_LOG_BYTES = 10L * 1024L * 1024L;
 
     private final int port;

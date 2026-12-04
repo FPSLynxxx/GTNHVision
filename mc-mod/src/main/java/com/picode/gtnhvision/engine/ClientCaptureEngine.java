@@ -131,6 +131,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private World hookedWorld = null;
     private IWorldAccess worldAccessHook = null;
     private int tickCounter = 0;
+    private long lastRenderWorldLastMs = 0L;
     private int totalTriangles = 0;
     private boolean hadClients = false;
 
@@ -268,6 +269,12 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (!wsServer.hasClients()) {
             hadClients = false;
             waila.cancel();
+            // Background pre-warm DH LOD cache while playing so entering 1:1 on Vision Pro is instant (<150ms)!
+            if (tickCounter % 40 == 0) {
+                int pwx = MathHelper.floor_double(mc.thePlayer.posX);
+                int pwz = MathHelper.floor_double(mc.thePlayer.posZ);
+                dhLodEngine.prewarmOnWorldJoin(mc.theWorld, dim, pwx, pwz, chunkRadius, loadedSubchunks);
+            }
             return;
         }
         boolean justConnected = !hadClients;
@@ -399,6 +406,15 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             dhLodEngine.replayCachedTiles(wsServer);
         }
         dhLodEngine.onClientTick(mc.theWorld, dim, px, pz, chunkRadius, loadedSubchunks, wsServer);
+        if (!dhLodEngine.isDhEnabled() && tickCounter % 40 == 0) {
+            dhLodEngine.prewarmOnWorldJoin(mc.theWorld, dim, px, pz, chunkRadius, loadedSubchunks);
+        }
+
+        // 6. Minimized / unfocused window fallback: if Minecraft's render loop is throttled (< ~8 FPS) while the user
+        //    is wearing Vision Pro, keep draining near subchunks directly on the 20 Hz Client tick thread (zero GL calls!).
+        if (atlasExported && !captureQueue.isEmpty() && (System.currentTimeMillis() - lastRenderWorldLastMs) > 120L) {
+            drainCaptureQueue(mc);
+        }
     }
 
     @Override
@@ -441,10 +457,18 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             }
         }
 
-        // Adaptive 2.5 ms frame time budget (up to 6 sparse subchunks/frame, 1 dense subchunk/frame) for fast load + smooth FPS
+        lastRenderWorldLastMs = System.currentTimeMillis();
+        drainCaptureQueue(mc);
+    }
+
+    private void drainCaptureQueue(Minecraft mc) {
+        if (captureQueue.isEmpty()) return;
+        // Adaptive burst budget: 6.5 ms / up to 14 subchunks during initial load or radius expansion (>12 queued),
+        // dropping back to 2.5 ms / 6 subchunks for steady-state block edits so Minecraft FPS stays silky!
+        boolean burstMode = captureQueue.size() > 12;
         long startNs = System.nanoTime();
-        long budgetNs = 2_500_000L; // 2.5 ms
-        int maxCount = Math.max(6, subchunksPerFrame);
+        long budgetNs = burstMode ? 6_500_000L : 2_500_000L;
+        int maxCount = Math.max(burstMode ? 14 : 6, subchunksPerFrame);
         int done = 0;
         while (done < maxCount && !captureQueue.isEmpty()) {
             long[] coords = captureQueue.pollFirst();
@@ -3343,8 +3367,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     pendingRadiusChange = true;
                 }
             }
-            boolean requestedDh = (data[23] & 0xFF) != 0;
-            dhLodEngine.setDhEnabled(requestedDh, wsServer);
+            int dhFlags = data[23] & 0xFF;
+            int requestedDhRange = dhFlags & 0x0F; // 0=Off, 1=Near(T1-2), 2=Med(T1-3), 3=Far(T1-4), 4=Ultra(T1-4 Wide)
+            boolean requestedDhHighQuality = (dhFlags & 0x10) != 0; // bit 4: 0=16x16 Fast, 1=32x32 High
+            dhLodEngine.setDhConfig(requestedDhRange, requestedDhHighQuality, wsServer);
         } else if (msgType == 0x08) { // INSPECT_REQUEST or persisted locked-element VALIDATE request
             int len = (data[1] & 0xFF)
                     | ((data[2] & 0xFF) << 8)

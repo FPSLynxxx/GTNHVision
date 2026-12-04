@@ -64,6 +64,57 @@ enum XRayFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Phase 3 Distant Horizons multi-ring far-field range presets (packed into low nibble of `0x07` byte 23).
+enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
+    case off = 0
+    case near = 1   // Tier 1-2 (~448 m radius / 56 ch across)
+    case med = 2    // Tier 1-3 (~896 m radius / 112 ch across)
+    case far = 3    // Tier 1-4 (~1,792 m radius / 224 ch across)
+    case ultra = 4  // Tier 1-4 Wide (~2,304 m radius / 288 ch across)
+
+    var id: UInt8 { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .near: return "Near"
+        case .med: return "Med"
+        case .far: return "Far"
+        case .ultra: return "Ultra"
+        }
+    }
+
+    var rangeDescription: String {
+        switch self {
+        case .off: return "Off"
+        case .near: return "~450m · 56ch"
+        case .med: return "~900m · 112ch"
+        case .far: return "~1.8km · 224ch"
+        case .ultra: return "~2.3km · 288ch"
+        }
+    }
+
+    var fogStartMeters: Float {
+        switch self {
+        case .off: return 240.0
+        case .near: return 180.0
+        case .med: return 260.0
+        case .far: return 420.0
+        case .ultra: return 550.0
+        }
+    }
+
+    var fogEndMeters: Float {
+        switch self {
+        case .off: return 880.0
+        case .near: return 460.0
+        case .med: return 880.0
+        case .far: return 1720.0
+        case .ultra: return 2280.0
+        }
+    }
+}
+
 struct SubchunkKey: Hashable {
     let dim: Int32
     let cx: Int32
@@ -536,7 +587,7 @@ enum WireDecoder {
         z: Float,
         immersive: Bool,
         nearRadius: UInt8,
-        dhEnabled: Bool
+        dhFlags: UInt8
     ) -> Data {
         var payload = Data(capacity: 19)
         payload.appendLE(dim)
@@ -545,7 +596,7 @@ enum WireDecoder {
         payload.appendLE(z)
         payload.append(immersive ? 1 : 0)
         payload.append(nearRadius)
-        payload.append(dhEnabled ? 1 : 0)
+        payload.append(dhFlags)
 
         var frame = Data(capacity: 5 + payload.count)
         frame.append(WireMsgType.cameraFocus.rawValue)

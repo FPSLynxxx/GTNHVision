@@ -258,7 +258,9 @@ enum SkyDomeBuilder {
     }
 
     static func makeSkyDomeEntity() -> ModelEntity {
-        let mesh = MeshResource.generateSphere(radius: 120.0)
+        // 2800 m sky sphere clears all 4 Distant Horizons rings including Ultra Tier 4 (~2430 m corners + flying headroom);
+        // visionOS RealityKit uses reverse-Z infinite far plane so large domes stay crisp with zero horizon clipping!
+        let mesh = MeshResource.generateSphere(radius: 2800.0)
         var mat = UnlitMaterial(color: .white)
         mat.faceCulling = .none
         let dome = ModelEntity(mesh: mesh, materials: [mat])

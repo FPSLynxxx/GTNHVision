@@ -210,9 +210,12 @@ struct ImmersiveWorldView: View {
                             windowRig.updateLazyFollowStatusBar(headPos: hPos, headForwardXZ: fwd, headYaw: hYaw)
                         }
                     }
-                    // Keep weather emitter centered smoothly above the user so rain/snow always falls around you
+                    // Keep weather emitter & 1500m sky dome centered smoothly on the user's head
                     if rs.weatherEmitterRoot.isEnabled {
                         rs.weatherEmitterRoot.position = SIMD3<Float>(hPos.x, hPos.y + 5.8, hPos.z)
+                    }
+                    if let dome = rs.skyDome, dome.isEnabled {
+                        dome.position = hPos
                     }
                 }
 
@@ -328,9 +331,23 @@ struct ImmersiveWorldView: View {
             }
             bridge.onConnected = {
                 windowManager.validatePersistedLockedElements(using: bridge)
+                bridge.sendCameraFocus(
+                    dim: sceneManager.currentDimension,
+                    x: 0, y: 8, z: 0,
+                    immersive: true,
+                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                    dhEnabled: sceneManager.dhLodEnabled
+                )
             }
             if bridge.isConnected {
                 windowManager.validatePersistedLockedElements(using: bridge)
+                bridge.sendCameraFocus(
+                    dim: sceneManager.currentDimension,
+                    x: 0, y: 8, z: 0,
+                    immersive: true,
+                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                    dhEnabled: sceneManager.dhLodEnabled
+                )
             } else {
                 bridge.connect()
             }
