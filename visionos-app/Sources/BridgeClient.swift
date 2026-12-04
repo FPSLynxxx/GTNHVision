@@ -72,6 +72,7 @@ final class BridgeClient: ObservableObject {
         let gen = connectionGen
         hasInstalledAtlasForSession = false
         preAtlasPatchQueue.removeAll()
+        sceneManager.clearWorld()
         sceneManager.resetWorldOriginLock()
         var cleaned = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.lowercased().hasPrefix("ws://") {
@@ -329,12 +330,15 @@ final class BridgeClient: ObservableObject {
                 }
             }
         case .nearSubchunkMesh:
-            // Decode binary mesh buffers on a bounded FIFO background queue (preserves order & avoids thread-pool storm!)
+            // Decode binary mesh buffers on a bounded FIFO background queue; hand off via serial DispatchQueue.main.async
+            // so 0x02 / 0x03 / 0x04 / 0x0C preserve strict wire FIFO order on MainActor (zero zombie tiles!).
             wireDecodeQueue.async { [weak self] in
                 guard let packet = WireDecoder.decodeNearSubchunk(payload) else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.connectionGen == gen else { return }
-                    self.sceneManager.enqueueSubchunk(packet)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.connectionGen == gen else { return }
+                        self.sceneManager.enqueueSubchunk(packet)
+                    }
                 }
             }
         case .dhLodTileMesh:
@@ -342,29 +346,40 @@ final class BridgeClient: ObservableObject {
             wireDecodeQueue.async { [weak self] in
                 if let atlasPng = WireDecoder.decodeDhBlockAtlas(payload) {
                     guard let uiImg = UIImage(data: atlasPng), let cgImg = uiImg.cgImage else { return }
-                    Task { @MainActor [weak self] in
-                        guard let self, self.connectionGen == gen else { return }
-                        self.sceneManager.installDhBlockAtlas(cgImage: cgImg)
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.connectionGen == gen else { return }
+                            self.sceneManager.installDhBlockAtlas(cgImage: cgImg)
+                        }
                     }
                     return
                 }
                 guard let packet = WireDecoder.decodeDhLodTileMesh(payload) else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.connectionGen == gen else { return }
-                    self.sceneManager.enqueueDhLodTile(packet)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.connectionGen == gen else { return }
+                        self.sceneManager.enqueueDhLodTile(packet)
+                    }
                 }
             }
         case .meshUnload:
-            if let packet = WireDecoder.decodeMeshUnload(payload) {
-                if packet.kind == 0 {
-                    sceneManager.unloadSubchunk(dim: packet.dim, cx: packet.x, cy: packet.yOrTier, cz: packet.z)
-                } else if packet.kind == 1 {
-                    sceneManager.unloadDhLodTile(
-                        dim: packet.dim,
-                        tier: UInt8(clamping: packet.yOrTier),
-                        rx: packet.x,
-                        rz: packet.z
-                    )
+            // Route unloads through wireDecodeQueue + DispatchQueue.main.async so an unload NEVER overtakes a queued tile!
+            wireDecodeQueue.async { [weak self] in
+                guard let packet = WireDecoder.decodeMeshUnload(payload) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.connectionGen == gen else { return }
+                        if packet.kind == 0 {
+                            self.sceneManager.unloadSubchunk(dim: packet.dim, cx: packet.x, cy: packet.yOrTier, cz: packet.z)
+                        } else if packet.kind == 1 {
+                            self.sceneManager.unloadDhLodTile(
+                                dim: packet.dim,
+                                tier: UInt8(clamping: packet.yOrTier),
+                                rx: packet.x,
+                                rz: packet.z
+                            )
+                        }
+                    }
                 }
             }
         case .entityBatch:
@@ -385,13 +400,13 @@ final class BridgeClient: ObservableObject {
                     || telemetry?.dimName != tick.dimName
                     || telemetry?.nearSubchunks != tick.nearSubchunks
                     || telemetry?.dhTiles != tick.dhTiles
-                    || abs((telemetry?.tps ?? -1) - tick.tps) >= 0.2 {
+                    || abs((telemetry?.tps ?? -1) - tick.tps) >= 0.5 {
                     telemetry = tick
                 }
-                if abs(tpsDisplay - tick.tps) >= 0.1 {
+                if abs(tpsDisplay - tick.tps) >= 0.5 {
                     tpsDisplay = tick.tps
                 }
-                if abs(msptDisplay - tick.mspt) >= 0.2 {
+                if abs(msptDisplay - tick.mspt) >= 1.5 {
                     msptDisplay = tick.mspt
                 }
                 if let dn = tick.dimName, !dn.isEmpty, dimensionName != dn {
@@ -450,12 +465,14 @@ final class BridgeClient: ObservableObject {
                     }
                 }
                 guard !decoded.isEmpty else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.connectionGen == gen else { return }
-                    if self.hasInstalledAtlasForSession {
-                        self.sceneManager.applyAtlasTilePatches(decoded)
-                    } else if self.preAtlasPatchQueue.count < 32 {
-                        self.preAtlasPatchQueue.append(decoded)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.connectionGen == gen else { return }
+                        if self.hasInstalledAtlasForSession {
+                            self.sceneManager.applyAtlasTilePatches(decoded)
+                        } else if self.preAtlasPatchQueue.count < 32 {
+                            self.preAtlasPatchQueue.append(decoded)
+                        }
                     }
                 }
             }

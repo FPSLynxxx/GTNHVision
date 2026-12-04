@@ -1,6 +1,7 @@
 import Foundation
 import RealityKit
 import CoreGraphics
+import UIKit
 import simd
 
 /// Generates 360-degree equirectangular procedural sky textures (Day, Sunset, Night)
@@ -21,6 +22,48 @@ enum SkyDomeBuilder {
         else if dimension == 1 || dimension < -1 { dimTheme = "space" }
         else { dimTheme = "ow_b\(bucket)_\(weather.rawValue)" }
         return (dimTheme, bucket)
+    }
+
+    /// Exact horizon color (`elev == 0`) matching `renderSkyCGImage` for the same 1500-tick solar bucket,
+    /// weather, and dimension so `StockDhLod`/`StockDhLodFar` fog dissolves seamlessly into `StockSkyDome`.
+    nonisolated static func horizonColor(forTicks ticks: Float, weather: WeatherKind, dimension: Int32 = 0) -> UIColor {
+        if dimension == -1 {
+            return UIColor(red: 0.28, green: 0.06, blue: 0.05, alpha: 1.0)
+        }
+        if dimension == 1 || dimension < -1 {
+            return UIColor(red: 0.05, green: 0.05, blue: 0.10, alpha: 1.0)
+        }
+        let wrapped = ticks.truncatingRemainder(dividingBy: 24000.0)
+        let normTicks = wrapped < 0 ? wrapped + 24000.0 : wrapped
+        let bucket = Int(round(normTicks / 1500.0)) % 16
+        let bucketTicks = Float(bucket) * 1500.0
+        let angle = (bucketTicks / 24000.0) * Float.pi * 2.0
+        let sunElev = sin(angle)
+        let overcast: Float = (weather == .storm ? 0.72 : (weather == .rain || weather == .snow ? 0.48 : 0.0))
+
+        let dayFactor = min(max((sunElev + 0.12) / 0.42, 0.0), 1.0)
+        let duskFactor = max(0.0, 1.0 - abs(sunElev) / 0.34) * (1.0 - overcast * 0.65)
+
+        // Exact horizon (`elev = 0 -> t = 0`) base palette from `continuousSkyColor`
+        var r = mix(0.08, 0.74, dayFactor)
+        var g = mix(0.11, 0.86, dayFactor)
+        var b = mix(0.22, 0.98, dayFactor)
+        r = mix(r, 0.96, duskFactor * 0.72)
+        g = mix(g, 0.46, duskFactor * 0.72)
+        b = mix(b, 0.24, duskFactor * 0.72)
+
+        if overcast > 0.01 {
+            let luma = (r * 0.3 + g * 0.59 + b * 0.11) * (1.0 - overcast * 0.48)
+            r = mix(r, luma * 0.92, overcast)
+            g = mix(g, luma * 0.95, overcast)
+            b = mix(b, luma * 1.05, overcast)
+        }
+        return UIColor(
+            red: CGFloat(min(max(r, 0.0), 1.0)),
+            green: CGFloat(min(max(g, 0.0), 1.0)),
+            blue: CGFloat(min(max(b, 0.0), 1.0)),
+            alpha: 1.0
+        )
     }
 
     static func makeSkyTexture(for time: TimeOfDay, dimension: Int32 = 0) -> TextureResource? {
@@ -258,9 +301,9 @@ enum SkyDomeBuilder {
     }
 
     static func makeSkyDomeEntity() -> ModelEntity {
-        // 2800 m sky sphere clears all 4 Distant Horizons rings including Ultra Tier 4 (~2430 m corners + flying headroom);
+        // 10.5 km sky sphere clears all 6 Distant Horizons rings including 8km Tier 6 (~9.2 km radius + flying headroom);
         // visionOS RealityKit uses reverse-Z infinite far plane so large domes stay crisp with zero horizon clipping!
-        let mesh = MeshResource.generateSphere(radius: 2800.0)
+        let mesh = MeshResource.generateSphere(radius: 10500.0)
         var mat = UnlitMaterial(color: .white)
         mat.faceCulling = .none
         let dome = ModelEntity(mesh: mesh, materials: [mat])

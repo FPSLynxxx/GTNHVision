@@ -37,6 +37,7 @@ private final class ImmersiveRenderState {
     var lastAppliedShadows: Bool? = nil
     var lastAppliedPassthrough: Bool? = nil
     var lastAppliedDim: Int32? = nil
+    var lastAppliedStockShaderReady: Bool = false
     var lastAppliedSunPos: SIMD3<Float>? = nil
     var hasInitializedPose: Bool = false
     var latestHeadWorldPos: SIMD3<Float> = SIMD3<Float>(0, 1.45, 0)
@@ -310,10 +311,13 @@ struct ImmersiveWorldView: View {
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
-                dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
-                let assigned = dashboardStore.allAssignedBlockCoords
-                if !assigned.isEmpty {
-                    bridge.sendWidgetPoll(coords: assigned)
+                let hasOpenDash = windowManager.visibleWindows.contains { $0.kind == .dashboards }
+                if hasOpenDash {
+                    dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
+                    let assigned = dashboardStore.allAssignedBlockCoords
+                    if !assigned.isEmpty {
+                        bridge.sendWidgetPoll(coords: assigned)
+                    }
                 }
                 windowManager.pollNextLivePinnedWaila(using: bridge)
             }
@@ -804,17 +808,16 @@ struct ImmersiveWorldView: View {
         }
 
         // Skip Sky Dome texture generation entirely in Passthrough mode; build asynchronously off-main-thread when Sky Dome is active!
+        let shaderReady = sceneManager.isStockShaderReady
         if force || rs.lastAppliedPassthrough != passthrough || rs.lastAppliedTimeBucket != bucket
-            || rs.lastAppliedWeather != weather || rs.lastAppliedDim != dim {
+            || rs.lastAppliedWeather != weather || rs.lastAppliedDim != dim || rs.lastAppliedStockShaderReady != shaderReady {
             rs.skyDome?.isEnabled = !passthrough
             if !passthrough, let dome = rs.skyDome {
                 rs.skyLoadTask?.cancel()
                 rs.skyLoadTask = Task { @MainActor in
                     guard let tex = await SkyDomeBuilder.makeSkyTextureAsync(forTicks: ticks, weather: weather, dimension: dim),
                           !Task.isCancelled else { return }
-                    var mat = UnlitMaterial(color: .white)
-                    mat.faceCulling = .none
-                    mat.color = .init(texture: .init(tex))
+                    let mat = sceneManager.makeSkyDomeMaterial(texture: tex)
                     dome.model?.materials = [mat]
                 }
             }
@@ -830,6 +833,7 @@ struct ImmersiveWorldView: View {
         rs.lastAppliedShadows = shadows
         rs.lastAppliedPassthrough = passthrough
         rs.lastAppliedDim = dim
+        rs.lastAppliedStockShaderReady = shaderReady
     }
 }
 

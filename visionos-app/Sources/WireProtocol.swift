@@ -67,10 +67,12 @@ enum XRayFilter: String, CaseIterable, Identifiable {
 /// Phase 3 Distant Horizons multi-ring far-field range presets (packed into low nibble of `0x07` byte 23).
 enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
     case off = 0
-    case near = 1   // Tier 1-2 (~448 m radius / 56 ch across)
-    case med = 2    // Tier 1-3 (~896 m radius / 112 ch across)
-    case far = 3    // Tier 1-4 (~1,792 m radius / 224 ch across)
-    case ultra = 4  // Tier 1-4 Wide (~2,304 m radius / 288 ch across)
+    case near = 1      // Tier 1-2 (~448 m radius / 56 ch across)
+    case med = 2       // Tier 1-3 (~896 m radius / 112 ch across)
+    case far = 3       // Tier 1-4 (~1.8 km radius / 224 ch across)
+    case ultra = 4     // Tier 1-4 Wide (~2.3 km radius / 288 ch across)
+    case mega512 = 5   // Tier 1-5 (~4.6 km radius / 576 ch across -> 512x512+ chunks!)
+    case horizon8k = 6 // Tier 1-6 (~9.2 km radius / 1152 ch across -> 512ch+ radius!)
 
     var id: UInt8 { rawValue }
 
@@ -81,6 +83,8 @@ enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
         case .med: return "Med"
         case .far: return "Far"
         case .ultra: return "Ultra"
+        case .mega512: return "512ch"
+        case .horizon8k: return "8km"
         }
     }
 
@@ -91,6 +95,8 @@ enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
         case .med: return "~900m · 112ch"
         case .far: return "~1.8km · 224ch"
         case .ultra: return "~2.3km · 288ch"
+        case .mega512: return "~4.6km · 576ch"
+        case .horizon8k: return "~9.2km · 1152ch"
         }
     }
 
@@ -101,6 +107,8 @@ enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
         case .med: return 260.0
         case .far: return 420.0
         case .ultra: return 550.0
+        case .mega512: return 1150.0
+        case .horizon8k: return 2200.0
         }
     }
 
@@ -111,6 +119,8 @@ enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
         case .med: return 880.0
         case .far: return 1720.0
         case .ultra: return 2280.0
+        case .mega512: return 4480.0
+        case .horizon8k: return 8960.0
         }
     }
 }
@@ -170,17 +180,29 @@ struct DhLodKey: Hashable {
     }
 }
 
+/// Compact 24-byte (4-byte aligned) normal-less vertex layout for Distant Horizons LOD rings (`StockDhLod` / `StockDhLodFar`):
+/// - `position` (offset 0: Float3), `color` (offset 12: IEC 2.2 linear RGBA8 -> `.uchar4Normalized`)
+/// - `uv0` (offset 16: Half2 `u = blockLight (0..1)`, `v = texTileId (0..255)` or `-1.0` water sentinel)
+/// - `uv1` (offset 20: Half2 tile-local block `(u, v)` repeating 1.0/block across greedy quads; exact for integers <= 2048)
+struct StockDhLodVertex {
+    var px: Float
+    var py: Float
+    var pz: Float
+    var colorRGBA: UInt32
+    var u0: Float16
+    var v0: Float16
+    var u1: Float16
+    var v1: Float16
+}
+
 struct DhLodTilePacket {
     let key: DhLodKey
-    let positions: [SIMD3<Float>]
-    let normals: [SIMD3<Float>]
-    /// Packed RGBA8 colors (R in low byte, G, B, A)
-    let rawColors: [UInt32]
-    /// `u0 = blockLight (0..1)` for night glow (#3), `v0 = Float(texTileId) (0..255)` for ratio atlas (#7)
-    let uv0: [SIMD2<Float>]
-    /// World-block local `(u, v)` coordinates repeating 1.0 per block across greedy quads (#7)
-    let uv1: [SIMD2<Float>]
-    let indices: [UInt32]
+    /// Pre-packed 24-byte `StockDhLodVertex` buffer decoded off-main-thread on `wireDecodeQueue` (drops dead normals & indices!).
+    let vertices: [StockDhLodVertex]
+    /// Number of quads (`vertices.count / 4`) for compact index-less streams.
+    let quadCount: Int
+    /// Optional explicit index list ONLY for deprecated legacy v1 Vertex28 streams (`nil` for all compact quad streams).
+    let legacyIndices: [UInt32]?
 }
 
 struct PlayerBeaconPacket {
@@ -316,6 +338,13 @@ enum WireDecoder {
     static let maxAtlasPatchesPerFrame = 4_096
     static let dhCompactQuadFlag: UInt32 = 0x8000_0000
     static let dhAtlasTierMarker: UInt8 = 0xFF
+
+    /// Exact IEC 61966-2-1 sRGB -> linear byte LUT for DH vertex colors so Tier 1 matches Tier 0 `.rgba8Unorm_srgb` hardware decode 1:1!
+    static let dhSrgbToLinearByte: [UInt8] = (0..<256).map { i in
+        let s = Double(i) / 255.0
+        let lin = (s <= 0.04045) ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+        return UInt8(min(255, max(0, Int((lin * 255.0).rounded()))))
+    }
 
     static func decodeHeader(_ data: Data) -> (UInt8, Data)? {
         guard data.count >= 5 else { return nil }
@@ -482,13 +511,14 @@ enum WireDecoder {
         return payload.withUnsafeBytes { raw -> DhLodTilePacket? in
             let dim = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian)
             let tier = raw.load(fromByteOffset: 4, as: UInt8.self)
-            guard tier >= 1 && tier <= 4 else { return nil }
+            guard tier >= 1 && tier <= 6 else { return nil }
             let rx = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 5, as: UInt32.self).littleEndian)
             let rz = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 9, as: UInt32.self).littleEndian)
             let vCountRaw = raw.loadUnaligned(fromByteOffset: 13, as: UInt32.self).littleEndian
             let iCountRaw = raw.loadUnaligned(fromByteOffset: 17, as: UInt32.self).littleEndian
 
             // Rank #3: 12-byte/vertex index-less Compact Quad Stream (`indexCount` high bit set!)
+            // Pre-packs directly into 24-byte `StockDhLodVertex` on `wireDecodeQueue` (zero normals, zero indices, IEC 2.2 linear RGB!).
             if (iCountRaw & dhCompactQuadFlag) != 0 {
                 let quadCount = Int(iCountRaw & 0x7FFF_FFFF)
                 let vCount = Int(vCountRaw)
@@ -500,26 +530,12 @@ enum WireDecoder {
                     return nil
                 }
 
-                var positions: [SIMD3<Float>] = []
-                var normals: [SIMD3<Float>] = []
-                var rawColors: [UInt32] = []
-                var uv0: [SIMD2<Float>] = []
-                var uv1: [SIMD2<Float>] = []
-                var indices: [UInt32] = []
-                positions.reserveCapacity(vCount)
-                normals.reserveCapacity(vCount)
-                rawColors.reserveCapacity(vCount)
-                uv0.reserveCapacity(vCount)
-                uv1.reserveCapacity(vCount)
-                indices.reserveCapacity(iCount)
+                var vertices: [StockDhLodVertex] = []
+                vertices.reserveCapacity(vCount)
 
                 // Exact vanilla Minecraft directional face shading (UP=1.0, DOWN=0.5, NS=0.8, EW=0.6)
-                let dirNormals: [SIMD3<Float>] = [
-                    SIMD3<Float>(0, 1, 0), SIMD3<Float>(0, -1, 0),
-                    SIMD3<Float>(0, 0, 1), SIMD3<Float>(0, 0, -1),
-                    SIMD3<Float>(1, 0, 0), SIMD3<Float>(-1, 0, 0)
-                ]
                 let dirShades: [Float] = [1.0, 0.5, 0.8, 0.8, 0.6, 0.6]
+                let lut = dhSrgbToLinearByte
 
                 var off = 21
                 for _ in 0..<vCount {
@@ -544,47 +560,48 @@ enum WireDecoder {
                     let fx = Float(ix) + ox
                     let fy = Float(iy)
                     let fz = Float(iz) + oz
-                    positions.append(SIMD3<Float>(fx, fy, fz))
-                    normals.append(dirNormals[normalIdx])
 
                     let skyNorm = Float(packedLight >> 4) / 15.0
                     let blkNorm = Float(packedLight & 0x0F) / 15.0
                     let skyBright = 0.44 + 0.56 * skyNorm
                     let shade = dirShades[normalIdx] * max(skyBright, blkNorm)
-                    let sr = UInt32(min(255, max(0, Int(rByte * shade))))
-                    let sg = UInt32(min(255, max(0, Int(gByte * shade))))
-                    let sb = UInt32(min(255, max(0, Int(bByte * shade))))
-                    rawColors.append(sr | (sg << 8) | (sb << 16) | 0xFF00_0000)
+                    let sr = min(255, max(0, Int(rByte * shade)))
+                    let sg = min(255, max(0, Int(gByte * shade)))
+                    let sb = min(255, max(0, Int(bByte * shade)))
+                    let rLin = UInt32(lut[sr])
+                    let gLin = UInt32(lut[sg])
+                    let bLin = UInt32(lut[sb])
+                    let packedColor = rLin | (gLin << 8) | (bLin << 16) | 0xFF00_0000
 
-                    uv0.append(SIMD2<Float>(blkNorm, isWater ? 0.0 : Float(texTileId)))
+                    let u1Val: Float16
+                    let v1Val: Float16
                     switch normalIdx {
                     case 0, 1:
-                        uv1.append(SIMD2<Float>(Float(ix), Float(iz)))
+                        u1Val = Float16(ix)
+                        v1Val = Float16(iz)
                     case 2, 3:
-                        uv1.append(SIMD2<Float>(Float(ix), Float(-Int(iy))))
+                        u1Val = Float16(ix)
+                        v1Val = Float16(-Int(iy))
                     default:
-                        uv1.append(SIMD2<Float>(Float(iz), Float(-Int(iy))))
+                        u1Val = Float16(iz)
+                        v1Val = Float16(-Int(iy))
                     }
-                }
 
-                for q in 0..<quadCount {
-                    let base = UInt32(q * 4)
-                    indices.append(base)
-                    indices.append(base + 1)
-                    indices.append(base + 2)
-                    indices.append(base)
-                    indices.append(base + 2)
-                    indices.append(base + 3)
+                    vertices.append(StockDhLodVertex(
+                        px: fx, py: fy, pz: fz,
+                        colorRGBA: packedColor,
+                        u0: Float16(blkNorm),
+                        v0: isWater ? Float16(-1.0) : Float16(texTileId),
+                        u1: u1Val,
+                        v1: v1Val
+                    ))
                 }
 
                 return DhLodTilePacket(
                     key: DhLodKey(dim: dim, tier: tier, rx: rx, rz: rz),
-                    positions: positions,
-                    normals: normals,
-                    rawColors: rawColors,
-                    uv0: uv0,
-                    uv1: uv1,
-                    indices: indices
+                    vertices: vertices,
+                    quadCount: quadCount,
+                    legacyIndices: nil
                 )
             }
 
@@ -599,26 +616,27 @@ enum WireDecoder {
             let expectedBytes = 21 + vCount * 28 + iCount * 4
             guard payload.count >= expectedBytes else { return nil }
 
-            var positions: [SIMD3<Float>] = []
-            var normals: [SIMD3<Float>] = []
-            var rawColors: [UInt32] = []
-            positions.reserveCapacity(vCount)
-            normals.reserveCapacity(vCount)
-            rawColors.reserveCapacity(vCount)
+            var vertices: [StockDhLodVertex] = []
+            vertices.reserveCapacity(vCount)
+            let lut = dhSrgbToLinearByte
 
             var offset = 21
             for _ in 0..<vCount {
                 let px = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian)
                 let py = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self).littleEndian)
                 let pz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self).littleEndian)
-                let nx = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self).littleEndian)
-                let ny = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 16, as: UInt32.self).littleEndian)
-                let nz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 20, as: UInt32.self).littleEndian)
                 let rgba = raw.loadUnaligned(fromByteOffset: offset + 24, as: UInt32.self).littleEndian
                 guard px.isFinite && py.isFinite && pz.isFinite else { return nil }
-                positions.append(SIMD3<Float>(px, py, pz))
-                normals.append(SIMD3<Float>(nx, ny, nz))
-                rawColors.append(rgba)
+                let rLin = UInt32(lut[Int(rgba & 0xFF)])
+                let gLin = UInt32(lut[Int((rgba >> 8) & 0xFF)])
+                let bLin = UInt32(lut[Int((rgba >> 16) & 0xFF)])
+                let aByte = (rgba >> 24) & 0xFF
+                let packedColor = rLin | (gLin << 8) | (bLin << 16) | (aByte << 24)
+                vertices.append(StockDhLodVertex(
+                    px: px, py: py, pz: pz,
+                    colorRGBA: packedColor,
+                    u0: 0, v0: 0, u1: 0, v1: 0
+                ))
                 offset += 28
             }
 
@@ -631,15 +649,11 @@ enum WireDecoder {
                 offset += 4
             }
 
-            let zeroUV = [SIMD2<Float>](repeating: .zero, count: vCount)
             return DhLodTilePacket(
                 key: DhLodKey(dim: dim, tier: tier, rx: rx, rz: rz),
-                positions: positions,
-                normals: normals,
-                rawColors: rawColors,
-                uv0: zeroUV,
-                uv1: zeroUV,
-                indices: indices
+                vertices: vertices,
+                quadCount: iCount / 6,
+                legacyIndices: indices
             )
         }
     }

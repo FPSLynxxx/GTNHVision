@@ -609,22 +609,8 @@ final class SpatialWindowRig {
             hasActiveAnimations = stillMoving
         }
 
-        // Always keep every floating 1:1 panel smoothly facing the viewer's actual head pose (NEVER faced away!)
-        if isImmersive, let headPos = headWorldPos {
-            let localHead = workspaceRoot.convert(position: headPos, from: nil)
-            let faceAlpha = 1.0 - exp(-10.0 * clampedDt)
-            for win in manager.windows where win.isVisibleInSpace && win.pinMode == .floating {
-                guard let node = windowNodes[win.id] else { continue }
-                let desiredFacing = Self.facingRotation(from: node.position, toward: localHead)
-                targetOrientations[win.id] = desiredFacing
-                if manager.draggingWindowId == win.id {
-                    node.orientation = desiredFacing
-                } else if abs(simd_dot(node.orientation, desiredFacing)) < 0.9997 {
-                    let aligned = simd_dot(node.orientation, desiredFacing) < 0 ? -desiredFacing : desiredFacing
-                    node.orientation = simd_slerp(node.orientation, aligned, faceAlpha)
-                }
-            }
-        }
+        // Floating/docked panels stay 100% rock-solid stationary at rest (ZERO continuous head-follow or jitter!).
+        // Cylindrical cockpit orbit & inward-facing orientation (`projectToCockpit` / `orbitWorkspace`) apply ONLY during placement.
 
         if isImmersive, let headPos = headWorldPos, manager.hasWorldPinnedWindows {
             for win in manager.windows where win.isVisibleInSpace {

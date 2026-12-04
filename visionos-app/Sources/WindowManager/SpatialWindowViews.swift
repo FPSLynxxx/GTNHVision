@@ -6,7 +6,6 @@ struct SpatialManagedWindowView: View {
     let window: SpatialWindow
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
-    @EnvironmentObject private var profiler: PerfProfiler
     @EnvironmentObject private var windowManager: SpatialWindowManager
     @EnvironmentObject private var dashboardStore: CustomDashboardStore
 

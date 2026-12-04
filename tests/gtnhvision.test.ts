@@ -732,14 +732,15 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(cpSwift).toContain("32×32 High");
     expect(dhJava).toContain("GRID_RES_HIGH = 32");
     expect(dhJava).toContain("TIER4_RADIUS_ULTRA");
-    expect(dhJava).toContain("public void setDhConfig");
+    expect(dhJava).toContain("public synchronized void setDhConfig");
     expect(dhJava).toContain("private static int resolveGridRes");
 
-    // 4 Tier Mega-Meshes, 16-byte DH vertex, zero-sqrt fog shader, anti-stutter animation default & Pinned Base Anchor
+    // Spatial quadrant DH rings, 24-byte DH vertex, StockDhLodFar & StockSkyDome, anti-stutter animation default & Pinned Base Anchor
     const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
     const capJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "ClientCaptureEngine.java"), "utf8");
-    expect(usda).toContain('info:id = "ND_dotproduct_vector3"');
-    expect(smSwift).toContain("private var dhRingEntities: [UInt8: ModelEntity]");
+    expect(usda).toContain('def Material "StockDhLodFar"');
+    expect(usda).toContain('def Material "StockSkyDome"');
+    expect(smSwift).toContain("private var dhRingEntities: [DhRingKey: ModelEntity]");
     expect(smSwift).toContain("func buildMergedDhRingMesh");
     expect(smSwift).toContain("@Published var animatedTexturesEnabled: Bool = false");
     expect(smSwift).toContain("@Published var hdAnchorToBase: Bool = false");
@@ -761,11 +762,12 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dhJava).toContain("trySampleColumnRenderSource");
     expect(dhJava).toContain("subValid");
 
-    // #2 World-Locked Procedural Block Micro-Noise + Luminance Bell Curve (ZERO unsupported MaterialX nodes!)
+    // #2 World-Locked Sin-Free 1-Block Dave Hoskins hash13 Micro-Noise + Luminance Bell Curve (ZERO unsupported MaterialX nodes!)
     expect(usda).toContain("inputs:worldOriginOffset");
     expect(usda).toContain("inputs:noiseIntensity");
     expect(usda).toContain("inputs:noiseDropoff");
-    expect(usda).toContain('info:id = "ND_sin_float"');
+    expect(usda).toContain("0.1031");
+    expect(usda).not.toContain('info:id = "ND_sin_float"');
     expect(usda).toContain('info:id = "ND_floor_vector3"');
     expect(usda).not.toContain("ND_cellnoise3d_float");
     expect(usda).not.toContain("ND_modulo_float");
@@ -801,6 +803,110 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(bridgeSwift).toContain("installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("func installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("semantic: .raw");
-    expect(smSwift).toContain(".init(semantic: .uv1, format: .float2, offset: 24)");
+    expect(smSwift).toContain(".init(semantic: .uv1, format: .half2, offset: 20)");
+
+    // Placement-only orbit (no continuous head-follow jitter), DH Horizon Fog toggle, full-tier High Res & 1Hz stall fixes
+    const winEntSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowEntities.swift"), "utf8");
+    const cpSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ControlPanelView.swift"), "utf8");
+    const immSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ImmersiveWorldView.swift"), "utf8");
+    const dioSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
+
+    expect(winEntSwift).not.toContain("let localHead = workspaceRoot.convert(position: headPos, from: nil)");
+    expect(usda).toContain("float inputs:fogEnabled = 1.0");
+    expect(usda).toContain('def Shader "AppliedFogFactor"');
+    expect(smSwift).toContain("@Published var dhFogEnabled: Bool = true");
+    expect(cpSwift).toContain("DH Horizon Fog");
+    expect(dhJava).toContain("configEpoch");
+    expect(dhJava).toContain("lastDhAtlasFlushMs");
+    expect(dhJava).toMatch(/if \(highQuality\)\s*\{\s*return GRID_RES_HIGH;/);
+    expect(dhJava).toContain("TIER5_RADIUS_512CH");
+    expect(dhJava).toContain("TIER6_RADIUS_8KM");
+    expect(wireSwift).toContain("case mega512 = 5");
+    expect(wireSwift).toContain("case horizon8k = 6");
+    expect(wireSwift).toContain("guard tier >= 1 && tier <= 6");
+    const skySwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SkyDomeBuilder.swift"), "utf8");
+    expect(skySwift).toContain("generateSphere(radius: 10500.0)");
+    expect(immSwift).toContain("let hasOpenDash = windowManager.visibleWindows.contains");
+    expect(dioSwift).toContain("let hasOpenDash = windowManager.visibleWindows.contains");
+
+    // Batches A+B+C DH Audit Upgrades (Stability, Quality, Performance)
+    expect(dhJava).toContain("emittedTileCutSig");
+    expect(dhJava).toContain("resolveSetIdSlotsCached");
+    expect(dhJava).toContain("addSkirtQuad");
+    expect(dhJava).toContain("onAllClientsDisconnected");
+    expect(dhJava).toContain("trackedSoftCaches");
+    expect(dhJava).toContain("((long) (tier & 0xF)) << 60");
+    expect(dhJava).not.toContain("1099511628211L");
+    expect(wireSwift).toContain("dhSrgbToLinearByte");
+    expect(wireSwift).toContain("v0: isWater ? Float16(-1.0) : Float16(texTileId)");
+    expect(bridgeSwift).toContain("DispatchQueue.main.async");
+    expect(bridgeSwift).toContain("sceneManager.clearWorld()");
+    expect(skySwift).toContain("static func horizonColor(");
+    expect(immSwift).toContain("sceneManager.makeSkyDomeMaterial(texture: tex)");
+    expect(smSwift).toContain("nonisolated private static func buildMergedDhRingMesh");
+    expect(smSwift).toContain("nonisolated private static func buildLowLevelStockMesh");
+    expect(smSwift).toContain("useUInt16 ? .uint16 : .uint32");
+    expect(usda).toContain("WaterFresnel");
+  });
+
+  test("StockMinecraftMaterials.usda shader graph integrity (all connections stay intra-material & use proven MaterialX 1.38 nodes)", () => {
+    const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
+    const allowedNodeIds = new Set([
+      "ND_realitykit_unlit_surfaceshader",
+      "ND_geomcolor_color3",
+      "ND_texcoord_vector2",
+      "ND_position_vector3",
+      "ND_image_color4",
+      "ND_separate2_vector2",
+      "ND_separate3_vector3",
+      "ND_separate3_color3",
+      "ND_separate4_color4",
+      "ND_combine2_vector2",
+      "ND_combine3_color3",
+      "ND_add_float",
+      "ND_add_vector2",
+      "ND_add_vector3",
+      "ND_add_color3",
+      "ND_subtract_float",
+      "ND_subtract_vector2",
+      "ND_subtract_vector3",
+      "ND_subtract_color3",
+      "ND_multiply_float",
+      "ND_multiply_vector2",
+      "ND_multiply_vector3",
+      "ND_multiply_color3",
+      "ND_divide_float",
+      "ND_divide_vector2",
+      "ND_floor_float",
+      "ND_floor_vector2",
+      "ND_floor_vector3",
+      "ND_clamp_float",
+      "ND_clamp_color3",
+      "ND_max_float",
+      "ND_sqrt_float",
+      "ND_exp_float",
+      "ND_mix_color3",
+    ]);
+
+    const matBlocks = usda.split(/(?=    def Material ")/g).filter((b) => b.startsWith('    def Material "'));
+    expect(matBlocks.length).toBe(8);
+    for (const block of matBlocks) {
+      const matName = block.match(/def Material "([^"]+)"/)?.[1];
+      expect(matName).toBeDefined();
+      const shaderNames = new Set([...block.matchAll(/def Shader "([^"]+)"/g)].map((m) => m[1]));
+      const inputNames = new Set([...block.matchAll(/^\s+(?:asset|color3f|float2|float3|float)\s+inputs:([A-Za-z0-9_]+)/gm)].map((m) => m[1]));
+
+      for (const m of block.matchAll(/info:id = "([^"]+)"/g)) {
+        expect(allowedNodeIds.has(m[1])).toBe(true);
+      }
+      for (const m of block.matchAll(/\.connect = <\/Root\/([^/>\s]+)\/([^./>\s]+)\.(outputs|inputs):([^>\s]+)>/g)) {
+        expect(m[1]).toBe(matName);
+        expect(shaderNames.has(m[2])).toBe(true);
+      }
+      for (const m of block.matchAll(/\.connect = <\/Root\/([^./>\s]+)\.inputs:([^>\s]+)>/g)) {
+        expect(m[1]).toBe(matName);
+        expect(inputNames.has(m[2])).toBe(true);
+      }
+    }
   });
 });

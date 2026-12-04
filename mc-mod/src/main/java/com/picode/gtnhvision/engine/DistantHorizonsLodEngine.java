@@ -52,8 +52,11 @@ public final class DistantHorizonsLodEngine {
     private static final int TIER1_RADIUS = 2; // 5x5 tiles of 64x64 = 320x320 blocks (~10 chunks radius)
     private static final int TIER2_RADIUS = 3; // 7x7 tiles of 128x128 = 896x896 blocks (~28 chunks radius)
     private static final int TIER3_RADIUS = 3; // 7x7 tiles of 256x256 = 1792x1792 blocks (~56 chunks radius)
-    private static final int TIER4_RADIUS_FAR = 3;   // 7x7 rounded tiles of 512x512 = 3584x3584 (~112 ch radius)
+    private static final int TIER4_RADIUS_FAR = 3;   // 7x7 tiles of 512x512 = 3584x3584 (~112 ch radius)
     private static final int TIER4_RADIUS_ULTRA = 4; // 9x9 rounded tiles of 512x512 = 4608x4608 (~144 ch radius)
+    private static final int TIER5_RADIUS_FLUSH = 3; // 7x7 flush interior tiles of 1024x1024 = 7168x7168 (for Tier 6)
+    private static final int TIER5_RADIUS_512CH = 4; // 9x9 rounded tiles of 1024x1024 = 9216x9216 (~288 ch radius / 576ch across!)
+    private static final int TIER6_RADIUS_8KM = 4;   // 9x9 rounded tiles of 2048x2048 = 18432x18432 (~576 ch radius / 1152ch across!)
     private static final int PARALLEL_WORKERS = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
     private static final int IN_FLIGHT_WINDOW = PARALLEL_WORKERS * 3; // Streaming CompletionService window (zero wave blocking!)
     private static final long EMPTY_TILE_RETRY_MS = 6000L;
@@ -78,7 +81,8 @@ public final class DistantHorizonsLodEngine {
     private final AtomicInteger activeTileCount = new AtomicInteger(0);
 
     private volatile boolean dhEnabled = false;
-    /// 0 = Off, 1 = Near (T1-2 ~448m), 2 = Med (T1-3 ~896m), 3 = Far (T1-4 ~1792m), 4 = Ultra (T1-4 Wide ~2304m)
+    /// 0 = Off, 1 = Near (T1-2 ~448m), 2 = Med (T1-3 ~896m), 3 = Far (T1-4 ~1.8km), 4 = Ultra (T1-4 ~2.3km),
+    /// 5 = 512ch (T1-5 ~4.6km / 576ch across), 6 = 8km (T1-6 ~9.2km / 512ch+ radius / 1152ch across)
     private volatile int dhRangeLevel = 2;
     /// false = 16x16 Fast, true = 32x32 High Detail (4x denser surface grid)
     private volatile boolean dhHighQuality = false;
@@ -136,26 +140,37 @@ public final class DistantHorizonsLodEngine {
     private Field fCrsMaxSlices;
     private Field fCrsYOffset;
     private Field fCrsRenderData;
+    private Field fCrsTexPaletteIndices;
+    private Field fCrsTexPalette;
     private Method mCrsHasTexIds;
     private Method mCrsGetTexSetId;
+    private Method mByteListElements;
+    private Method mByteListSize;
+    private Method mShortListElements;
+    private Method mShortListSize;
     // Rank #7: DH BlockTextureRegistry ratio-encoded 16x16 block texture atlas
     private volatile boolean blockTexRegistryAvailable = false;
     private Object blockTexRegistryInstance;
     private Field fTexRegPixels;
     private Method mTexRegGetFaceTileIds;
     private final DhBlockAtlasPacker dhAtlasPacker = new DhBlockAtlasPacker();
+    private final Map<Integer, Integer> setIdToSlotsCache = new ConcurrentHashMap<>();
     private volatile byte[] lastDhAtlasFrame = null;
     private volatile int lastDhAtlasVersion = 0;
+    private volatile long lastDhAtlasFlushMs = 0L;
+    private final AtomicInteger configEpoch = new AtomicInteger(0);
+    private final AtomicInteger dimEpoch = new AtomicInteger(0);
     // Rank #6: Cross-tile border height cache eliminates buried interior tile-edge skirt curtains (~35% fewer skirts!)
     private final Map<Long, TileBorderHeights> tileBorderCache = new ConcurrentHashMap<>();
     private long lastPrewarmTriggerMs = 0L;
     private int lastPrewarmX = Integer.MIN_VALUE;
     private int lastPrewarmZ = Integer.MIN_VALUE;
 
-    // Per-worker-thread DH softCache (zero lock contention across 4 parallel worker threads!)
-    private final ThreadLocal<Object> workerSoftCache = new ThreadLocal<>();
+    // Per-worker-thread DH softCache with epoch & leak-free AutoCloseable tracking
+    private final ThreadLocal<WorkerSoftCacheSlot> workerSoftCache = new ThreadLocal<>();
+    private final Set<Object> trackedSoftCaches = ConcurrentHashMap.newKeySet();
 
-    // Fast canonical caches to eliminate repetitive Java reflection across 256 samples/tile
+    // Fast canonical caches to eliminate repetitive Java reflection across samples/tile
     private final Map<Object, Boolean> airCache = new ConcurrentHashMap<>();
     private final Map<Object, String> bsSerialCache = new ConcurrentHashMap<>();
     private final Map<Object, String> biomeSerialCache = new ConcurrentHashMap<>();
@@ -164,14 +179,20 @@ public final class DistantHorizonsLodEngine {
     // Coordinator-owned tile state + persistent encoded frame cache for instant warm/reconnect replay
     private final Map<Long, byte[]> cachedTileFrames = new ConcurrentHashMap<>();
     private final Map<Long, Integer> emittedTileHashes = new HashMap<>();
-    private final Map<Long, Integer> emittedTileOccVersions = new HashMap<>();
+    private final Map<Long, Long> emittedTileCutSig = new HashMap<>();
+    private final Set<Long> partialRetriedTiles = new HashSet<>();
     private final Map<Long, Long> emptyRetryAfterMs = new HashMap<>();
     private final Map<Long, int[]> emittedTileCoords = new HashMap<>(); // key -> {dim, tier, rx, rz}
     private final Set<Long> clientVisibleTiles = new HashSet<>();
 
-    private long lastWorkerTriggerMs = 0L;
-    private int lastNearOccupancyHash = 0;
+    private volatile long lastWorkerTriggerMs = 0L;
+    private long lastNearOccupancyHash = 0L;
     private volatile boolean pendingReplay = false;
+
+    private static final class WorkerSoftCacheSlot {
+        int epoch;
+        Object cache;
+    }
 
     public int getActiveTileCount() {
         return activeTileCount.get();
@@ -198,18 +219,19 @@ public final class DistantHorizonsLodEngine {
      * - `rangeLevel`: 0=Off, 1=Near (T1-2), 2=Med (T1-3), 3=Far (T1-4), 4=Ultra (T1-4 Wide)
      * - `highQuality`: false=16x16 Fast, true=32x32 High Detail
      */
-    public void setDhConfig(int rangeLevel, boolean highQuality, LanWebSocketServer wsServer) {
-        int clampedRange = Math.max(0, Math.min(4, rangeLevel));
+    public synchronized void setDhConfig(int rangeLevel, boolean highQuality, LanWebSocketServer wsServer) {
+        int clampedRange = Math.max(0, Math.min(6, rangeLevel));
         boolean enabled = clampedRange > 0;
         boolean wasEnabled = this.dhEnabled;
-        boolean qualityChanged = (this.dhHighQuality != highQuality);
-        boolean rangeChanged = (enabled && this.dhRangeLevel != clampedRange);
+        // H2 fix: NEVER clobber dhHighQuality when DH is disabled (preserves warm High cache across Immersive exit!)
+        boolean qualityChanged = enabled && (this.dhHighQuality != highQuality);
+        boolean rangeChanged = enabled && (this.dhRangeLevel != clampedRange);
 
         this.dhEnabled = enabled;
         if (enabled) {
             this.dhRangeLevel = clampedRange;
+            this.dhHighQuality = highQuality;
         }
-        this.dhHighQuality = highQuality;
 
         if (!enabled) {
             if (wsServer != null) {
@@ -218,12 +240,16 @@ public final class DistantHorizonsLodEngine {
             return;
         }
 
-        if (qualityChanged && wsServer != null) {
-            // Re-mesh all active tiles in-place at the new grid resolution (zero blank-out flash!)
+        if (qualityChanged) {
+            // H3 fix: bump epoch and run atomic clear on coordinator before next wave runs
+            final int targetEpoch = configEpoch.incrementAndGet();
             coordinator.execute(() -> {
+                if (configEpoch.get() != targetEpoch) return;
                 cachedTileFrames.clear();
+                tileBorderCache.clear();
                 emittedTileHashes.clear();
-                emittedTileOccVersions.clear();
+                emittedTileCutSig.clear();
+                partialRetriedTiles.clear();
                 emptyRetryAfterMs.clear();
             });
             pendingReplay = true;
@@ -234,13 +260,45 @@ public final class DistantHorizonsLodEngine {
         if (rangeChanged || !wasEnabled) {
             pendingReplay = true;
             lastWorkerTriggerMs = 0L;
-            if (wsServer != null && !wasEnabled && !cachedTileFrames.isEmpty()) {
-                replayCachedTiles(wsServer);
+            if (wsServer != null && !wasEnabled) {
+                if (!cachedTileFrames.isEmpty()) {
+                    replayCachedTiles(wsServer);
+                } else {
+                    sendBlockAtlasIfPresent(wsServer);
+                }
             }
-        } else if (wsServer != null && !cachedTileFrames.isEmpty()) {
-            // Client explicitly re-asserted enabled (e.g., reconnect into Immersive) -> replay cached tiles
-            replayCachedTiles(wsServer);
         }
+        // Note: unchanged 0x07 CAMERA_FOCUS (e.g. changing nearChunkRadius or Base Anchor) no longer blasts a redundant 20MB replay!
+    }
+
+    /**
+     * M3 fix: When all Vision Pro clients disconnect, reset client visibility & disable active streaming
+     * while preserving warm `cachedTileFrames` so reconnecting in Tabletop never blasts unwanted DH tiles!
+     */
+    public synchronized void onAllClientsDisconnected() {
+        this.dhEnabled = false;
+        coordinator.execute(() -> {
+            clientVisibleTiles.clear();
+            activeTileCount.set(0);
+        });
+    }
+
+    /**
+     * H4 fix: Guarantees a reconnecting Vision Pro always receives the 256x256 DH ratio-encoded block texture atlas
+     * even when `cachedTileFrames` is currently empty.
+     */
+    public void sendBlockAtlasIfPresent(LanWebSocketServer wsServer) {
+        if (shutdownFlag.get() || wsServer == null || !wsServer.hasClients()) return;
+        coordinator.execute(() -> {
+            if (shutdownFlag.get() || !wsServer.hasClients()) return;
+            boolean flushed = flushDhBlockAtlasIfDirty(wsServer, true);
+            if (!flushed) {
+                byte[] atlasFrame = lastDhAtlasFrame;
+                if (atlasFrame != null) {
+                    wsServer.broadcast(atlasFrame);
+                }
+            }
+        });
     }
 
     /**
@@ -304,7 +362,9 @@ public final class DistantHorizonsLodEngine {
 
     private void snapshotNearOccupancy(Set<Long> loadedSubchunks) {
         Set<Long> occ = new HashSet<>(Math.max(16, loadedSubchunks.size() / 4));
-        int occHash = 1;
+        // L1 fix: commutative order-independent hash prevents spurious HashSet-rehash Tier 1 rebuilds!
+        long occXor = 0L;
+        long occSum = 0L;
         for (Long subKey : loadedSubchunks) {
             long k = subKey.longValue();
             int rawCx = (int) ((k >>> 24) & 0xFFFFFL);
@@ -313,11 +373,14 @@ public final class DistantHorizonsLodEngine {
             int cz = (rawCz & 0x80000) != 0 ? (rawCz | 0xFFF00000) : rawCz;
             long col = packChunkCol(cx, cz);
             if (occ.add(col)) {
-                occHash = 31 * occHash + (int) (col ^ (col >>> 32));
+                long mix = (col ^ (col >>> 33)) * 0xff51afd7ed558ccdL;
+                occXor ^= mix;
+                occSum += col;
             }
         }
-        if (occHash != lastNearOccupancyHash) {
-            lastNearOccupancyHash = occHash;
+        long combined = occXor ^ Long.rotateLeft(occSum, 17) ^ (((long) occ.size()) << 48);
+        if (combined != lastNearOccupancyHash) {
+            lastNearOccupancyHash = combined;
             nearChunkOccupancy = occ;
             nearOccupancyVersion++;
         }
@@ -337,7 +400,8 @@ public final class DistantHorizonsLodEngine {
             LanWebSocketServer wsServer) {
         if (shutdownFlag.get() || wsServer == null || !wsServer.hasClients()) return;
         if (!dhEnabled) {
-            if (!clientVisibleTiles.isEmpty() && coordinatorBusy.compareAndSet(false, true)) {
+            // H3 fix: read AtomicInteger activeTileCount instead of unsynchronized HashSet clientVisibleTiles on MC thread!
+            if (activeTileCount.get() > 0 && coordinatorBusy.compareAndSet(false, true)) {
                 coordinator.execute(() -> {
                     try {
                         hideAllTilesOnClient(wsServer);
@@ -378,8 +442,24 @@ public final class DistantHorizonsLodEngine {
     public void shutdown() {
         shutdownFlag.set(true);
         dhEnabled = false;
+        configEpoch.incrementAndGet();
         coordinator.shutdownNow();
         tilePool.shutdownNow();
+        // M2 fix: close all tracked IDhApiTerrainDataCache instances & clear strong wrapper references on hot-reload!
+        for (Object cache : trackedSoftCaches) {
+            if (cache instanceof AutoCloseable) {
+                try {
+                    ((AutoCloseable) cache).close();
+                } catch (Throwable ignored) {}
+            }
+        }
+        trackedSoftCaches.clear();
+        airCache.clear();
+        bsSerialCache.clear();
+        biomeSerialCache.clear();
+        colorCache.clear();
+        setIdToSlotsCache.clear();
+        tileBorderCache.clear();
     }
 
     private void ensureApiResolved() {
@@ -485,9 +565,17 @@ public final class DistantHorizonsLodEngine {
                 try {
                     mCrsHasTexIds = cCrs.getMethod("hasTextureSetIds");
                     mCrsGetTexSetId = cCrs.getMethod("getTextureSetId", int.class, int.class, int.class);
+                    fCrsTexPaletteIndices = cCrs.getField("textureSetPaletteIndices");
+                    fCrsTexPalette = cCrs.getField("texturePalette");
+                    Class<?> cByteList = Class.forName("DistantHorizons.libraries.unimi.dsi.fastutil.bytes.ByteArrayList");
+                    mByteListElements = cByteList.getMethod("elements");
+                    mByteListSize = cByteList.getMethod("size");
+                    Class<?> cShortList = Class.forName("DistantHorizons.libraries.unimi.dsi.fastutil.shorts.ShortArrayList");
+                    mShortListElements = cShortList.getMethod("elements");
+                    mShortListSize = cShortList.getMethod("size");
                 } catch (Throwable ignored) {
-                    mCrsHasTexIds = null;
-                    mCrsGetTexSetId = null;
+                    fCrsTexPaletteIndices = null;
+                    fCrsTexPalette = null;
                 }
                 renderSourceAvailable = true;
             } catch (Throwable ignored) {
@@ -527,11 +615,9 @@ public final class DistantHorizonsLodEngine {
         if (!Boolean.TRUE.equals(mWorldLoaded.invoke(worldProxy))) return null;
         Iterable<?> levels = (Iterable<?>) mGetAllLoadedLevels.invoke(worldProxy);
         if (levels == null) return null;
-        Object fallback = null;
         String dimTag = "@@" + dim;
         for (Object lvl : levels) {
             if (lvl == null) continue;
-            if (fallback == null) fallback = lvl;
             try {
                 if (mcWorld != null && mGetWrappedMcObject.invoke(lvl) == mcWorld) {
                     return lvl;
@@ -546,7 +632,8 @@ public final class DistantHorizonsLodEngine {
                 }
             } catch (Throwable ignored) {}
         }
-        return fallback;
+        // H6 fix: NEVER fall back to Overworld for an unloaded modded dimension (retry cleanly on next tick!)
+        return null;
     }
 
     private void processAllPendingWaves(World mcWorld, LanWebSocketServer wsServer, boolean prewarmOnly) throws Exception {
@@ -574,8 +661,8 @@ public final class DistantHorizonsLodEngine {
         }
         final int minHeight = resolvedMinHeight;
 
-        // First push any already-cached tiles not yet visible on the connected client (instant warm restore!)
-        if (!prewarmOnly && !cachedTileFrames.isEmpty() && clientVisibleTiles.size() < cachedTileFrames.size()) {
+        // First push any already-cached tiles for this dimension/range that aren't yet visible on the client (instant warm restore!)
+        if (!prewarmOnly && !cachedTileFrames.isEmpty()) {
             replayCachedTilesInternal(wsServer);
         }
 
@@ -585,10 +672,9 @@ public final class DistantHorizonsLodEngine {
         final int rangeLevel = prewarmOnly ? Math.max(2, dhRangeLevel) : dhRangeLevel;
         final int gridRes = dhHighQuality ? GRID_RES_HIGH : GRID_RES_FAST;
         final Set<Long> nearOcc = nearChunkOccupancy;
-        final int occVer = nearOccupancyVersion;
         final long nowMs = System.currentTimeMillis();
 
-        // Compute desired concentric ring tiles around player (Tier 1 -> Tier 2 -> Tier 3 -> Tier 4)
+        // Compute desired concentric ring tiles around player (Tier 1 -> Tier 6, up to ~9.2 km / 1152ch across!)
         int t1Cx = Math.floorDiv(px, 64);
         int t1Cz = Math.floorDiv(pz, 64);
         int t2Cx = Math.floorDiv(px, 128);
@@ -597,6 +683,10 @@ public final class DistantHorizonsLodEngine {
         int t3Cz = Math.floorDiv(pz, 256);
         int t4Cx = Math.floorDiv(px, 512);
         int t4Cz = Math.floorDiv(pz, 512);
+        int t5Cx = Math.floorDiv(px, 1024);
+        int t5Cz = Math.floorDiv(pz, 1024);
+        int t6Cx = Math.floorDiv(px, 2048);
+        int t6Cz = Math.floorDiv(pz, 2048);
 
         int t1MinX = (t1Cx - TIER1_RADIUS) * 64;
         int t1MaxX = (t1Cx + TIER1_RADIUS + 1) * 64;
@@ -613,21 +703,40 @@ public final class DistantHorizonsLodEngine {
         int t3MinZ = (t3Cz - TIER3_RADIUS) * 256;
         int t3MaxZ = (t3Cz + TIER3_RADIUS + 1) * 256;
 
-        Set<Long> desiredKeys = new HashSet<>(256);
-        List<int[]> pendingWork = new ArrayList<>(256);
+        int t4MinX = (t4Cx - TIER4_RADIUS_FAR) * 512;
+        int t4MaxX = (t4Cx + TIER4_RADIUS_FAR + 1) * 512;
+        int t4MinZ = (t4Cz - TIER4_RADIUS_FAR) * 512;
+        int t4MaxZ = (t4Cz + TIER4_RADIUS_FAR + 1) * 512;
+
+        int t5MinX = (t5Cx - TIER5_RADIUS_FLUSH) * 1024;
+        int t5MaxX = (t5Cx + TIER5_RADIUS_FLUSH + 1) * 1024;
+        int t5MinZ = (t5Cz - TIER5_RADIUS_FLUSH) * 1024;
+        int t5MaxZ = (t5Cz + TIER5_RADIUS_FLUSH + 1) * 1024;
+
+        Set<Long> desiredKeys = new HashSet<>(384);
+        List<long[]> pendingWork = new ArrayList<>(384); // {tier, rx, rz, d2, cutSig}
 
         // Keep every INTERIOR ring strictly rectangular (flush seams, zero corner holes); round only the OUTERMOST ring!
-        collectRingTiles(dim, 1, t1Cx, t1Cz, TIER1_RADIUS, false, desiredKeys, pendingWork, occVer, nowMs);
-        collectRingTiles(dim, 2, t2Cx, t2Cz, TIER2_RADIUS, rangeLevel == 1, desiredKeys, pendingWork, occVer, nowMs);
+        // S1 + P5 fix: pass exact inner box / nearOcc into collectRingTiles so interior-covered tiles skip early & moved cutouts rebuild!
+        collectRingTiles(dim, 1, t1Cx, t1Cz, TIER1_RADIUS, false, nearOcc, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, desiredKeys, pendingWork, nowMs, wsServer);
+        collectRingTiles(dim, 2, t2Cx, t2Cz, TIER2_RADIUS, rangeLevel == 1, nearOcc, t1MinX, t1MaxX, t1MinZ, t1MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
         if (rangeLevel >= 2) {
-            collectRingTiles(dim, 3, t3Cx, t3Cz, TIER3_RADIUS, rangeLevel == 2, desiredKeys, pendingWork, occVer, nowMs);
+            collectRingTiles(dim, 3, t3Cx, t3Cz, TIER3_RADIUS, rangeLevel == 2, nearOcc, t2MinX, t2MaxX, t2MinZ, t2MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
         }
         if (rangeLevel >= 3) {
-            int t4Rad = (rangeLevel >= 4) ? TIER4_RADIUS_ULTRA : TIER4_RADIUS_FAR;
-            collectRingTiles(dim, 4, t4Cx, t4Cz, t4Rad, true, desiredKeys, pendingWork, occVer, nowMs);
+            int t4Rad = (rangeLevel == 4) ? TIER4_RADIUS_ULTRA : TIER4_RADIUS_FAR;
+            boolean t4Outer = (rangeLevel == 3 || rangeLevel == 4);
+            collectRingTiles(dim, 4, t4Cx, t4Cz, t4Rad, t4Outer, nearOcc, t3MinX, t3MaxX, t3MinZ, t3MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
+        }
+        if (rangeLevel >= 5) {
+            int t5Rad = (rangeLevel == 5) ? TIER5_RADIUS_512CH : TIER5_RADIUS_FLUSH;
+            collectRingTiles(dim, 5, t5Cx, t5Cz, t5Rad, rangeLevel == 5, nearOcc, t4MinX, t4MaxX, t4MinZ, t4MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
+        }
+        if (rangeLevel >= 6) {
+            collectRingTiles(dim, 6, t6Cx, t6Cz, TIER6_RADIUS_8KM, true, nearOcc, t5MinX, t5MaxX, t5MinZ, t5MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
         }
 
-        // Evict out-of-range or old-dimension tiles immediately (`0x04` kind=1)
+        // Evict out-of-range or old-dimension tiles immediately (`0x04` kind=1) + clean tileBorderCache (M1 fix!)
         Iterator<Map.Entry<Long, int[]>> it = emittedTileCoords.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Long, int[]> e = it.next();
@@ -637,8 +746,10 @@ public final class DistantHorizonsLodEngine {
                     wsServer.broadcast(encodeMeshUnload(1, c[0], c[2], c[1], c[3]));
                 }
                 cachedTileFrames.remove(e.getKey());
+                tileBorderCache.remove(e.getKey());
                 emittedTileHashes.remove(e.getKey());
-                emittedTileOccVersions.remove(e.getKey());
+                emittedTileCutSig.remove(e.getKey());
+                partialRetriedTiles.remove(e.getKey());
                 emptyRetryAfterMs.remove(e.getKey());
                 it.remove();
             }
@@ -647,101 +758,160 @@ public final class DistantHorizonsLodEngine {
 
         if (pendingWork.isEmpty()) return;
 
-        // Sort strictly concentric outward: Tier 1 nearest first, then Tier 2, Tier 3, Tier 4
+        // Sort strictly concentric outward: Tier 1 nearest first, then Tier 2..6
         pendingWork.sort(Comparator
-                .comparingInt((int[] a) -> a[0])
-                .thenComparingInt(a -> a[3]));
+                .comparingLong((long[] a) -> a[0])
+                .thenComparingLong(a -> a[3]));
 
         // Stream tiles as each finishes via CompletionService (zero head-of-line wave blocking!)
+        final int waveEpoch = configEpoch.get();
+        final int waveDimEpoch = dimEpoch.get();
         CompletionService<TileBuildResult> ecs = new ExecutorCompletionService<>(tilePool);
+        Set<Future<TileBuildResult>> activeFutures = new HashSet<>(IN_FLIGHT_WINDOW * 2);
         int nextSubmit = 0;
         int inFlight = 0;
+        int liveBurstCount = 0;
         final int totalJobs = pendingWork.size();
 
-        while ((nextSubmit < totalJobs || inFlight > 0) && !shutdownFlag.get() && dim == currentDim) {
-            boolean liveActive = !prewarmOnly
-                    && dhEnabled
-                    && wsServer != null
-                    && wsServer.hasClients()
-                    && dhRangeLevel == rangeLevel
-                    && (dhHighQuality ? GRID_RES_HIGH : GRID_RES_FAST) == gridRes;
-            boolean prewarmActive = prewarmOnly && !dhEnabled;
-            if (!liveActive && !prewarmActive) {
-                break;
-            }
-
-            while (nextSubmit < totalJobs && inFlight < IN_FLIGHT_WINDOW) {
-                final int[] job = pendingWork.get(nextSubmit++);
-                final int tier = job[0];
-                final int rx = job[1];
-                final int rz = job[2];
-                final long key = packTileKey(dim, tier, rx, rz);
-                final int innerMinX = (tier == 2) ? t1MinX : (tier == 3 ? t2MinX : (tier == 4 ? t3MinX : Integer.MAX_VALUE));
-                final int innerMaxX = (tier == 2) ? t1MaxX : (tier == 3 ? t2MaxX : (tier == 4 ? t3MaxX : Integer.MIN_VALUE));
-                final int innerMinZ = (tier == 2) ? t1MinZ : (tier == 3 ? t2MinZ : (tier == 4 ? t3MinZ : Integer.MAX_VALUE));
-                final int innerMaxZ = (tier == 2) ? t1MaxZ : (tier == 3 ? t2MaxZ : (tier == 4 ? t3MaxZ : Integer.MIN_VALUE));
-
-                ecs.submit(() -> {
-                    if (shutdownFlag.get() || dim != currentDim || (prewarmOnly && dhEnabled) || (!prewarmOnly && !dhEnabled)) {
-                        return new TileBuildResult(key, dim, tier, rx, rz, null, true);
-                    }
-                    Object cache = workerSoftCache.get();
-                    if (cache == null) {
-                        cache = mCreateSoftCache.invoke(terrainRepo);
-                        workerSoftCache.set(cache);
-                    }
-                    int tileGridRes = resolveGridRes(tier, gridRes == GRID_RES_HIGH);
-                    return buildRegionalTileMesh(
-                            terrainRepo, fullDataProvider, level, cache, minHeight, dim, tier, rx, rz, tileGridRes, nearOcc,
-                            innerMinX, innerMaxX, innerMinZ, innerMaxZ);
-                });
-                inFlight++;
-            }
-
-            Future<TileBuildResult> completed = ecs.take();
-            inFlight--;
-            TileBuildResult res;
-            try {
-                res = completed.get();
-            } catch (Throwable ignored) {
-                continue;
-            }
-            if (res == null) continue;
-
-            if (res.frame != null) {
-                emittedTileOccVersions.put(res.key, occVer);
-                emptyRetryAfterMs.remove(res.key);
-                int h = java.util.Arrays.hashCode(res.frame);
-                Integer prevH = emittedTileHashes.get(res.key);
-                cachedTileFrames.put(res.key, res.frame);
-                emittedTileCoords.put(res.key, new int[] {res.dim, res.tier, res.rx, res.rz});
-                if (!prewarmOnly && dhEnabled && wsServer != null && wsServer.hasClients()) {
-                    flushDhBlockAtlasIfDirty(wsServer);
-                    if (prevH == null || prevH.intValue() != h || !clientVisibleTiles.contains(res.key)) {
-                        emittedTileHashes.put(res.key, h);
-                        clientVisibleTiles.add(res.key);
-                        wsServer.broadcast(res.frame);
-                    }
+        try {
+            while ((nextSubmit < totalJobs || inFlight > 0)
+                    && !shutdownFlag.get()
+                    && dim == currentDim
+                    && waveEpoch == configEpoch.get()) {
+                boolean liveActive = !prewarmOnly
+                        && dhEnabled
+                        && wsServer != null
+                        && wsServer.hasClients()
+                        && dhRangeLevel == rangeLevel
+                        && (dhHighQuality ? GRID_RES_HIGH : GRID_RES_FAST) == gridRes;
+                boolean prewarmActive = prewarmOnly && !dhEnabled;
+                if (!liveActive && !prewarmActive) {
+                    break;
                 }
-            } else {
-                if (res.fullyCulled) {
-                    emittedTileOccVersions.put(res.key, occVer);
-                    emptyRetryAfterMs.remove(res.key);
+
+                while (nextSubmit < totalJobs && inFlight < IN_FLIGHT_WINDOW) {
+                    final long[] job = pendingWork.get(nextSubmit++);
+                    final int tier = (int) job[0];
+                    final int rx = (int) job[1];
+                    final int rz = (int) job[2];
+                    final long cutSig = job[4];
+                    final long key = packTileKey(dim, tier, rx, rz);
+                    final int innerMinX = (tier == 2) ? t1MinX : (tier == 3 ? t2MinX : (tier == 4 ? t3MinX : (tier == 5 ? t4MinX : (tier == 6 ? t5MinX : Integer.MAX_VALUE))));
+                    final int innerMaxX = (tier == 2) ? t1MaxX : (tier == 3 ? t2MaxX : (tier == 4 ? t3MaxX : (tier == 5 ? t4MaxX : (tier == 6 ? t5MaxX : Integer.MIN_VALUE))));
+                    final int innerMinZ = (tier == 2) ? t1MinZ : (tier == 3 ? t2MinZ : (tier == 4 ? t3MinZ : (tier == 5 ? t4MinZ : (tier == 6 ? t5MinZ : Integer.MAX_VALUE))));
+                    final int innerMaxZ = (tier == 2) ? t1MaxZ : (tier == 3 ? t2MaxZ : (tier == 4 ? t3MaxZ : (tier == 5 ? t4MaxZ : (tier == 6 ? t5MaxZ : Integer.MIN_VALUE))));
+
+                    Future<TileBuildResult> fut = ecs.submit(() -> {
+                        if (shutdownFlag.get() || dim != currentDim || waveEpoch != configEpoch.get()
+                                || (prewarmOnly && dhEnabled) || (!prewarmOnly && !dhEnabled)) {
+                            // S2 fix: explicit cancelled=true so aborted workers NEVER poison emittedTileCutSig!
+                            return TileBuildResult.cancelled(key, dim, tier, rx, rz);
+                        }
+                        Object cache = getOrRefreshWorkerSoftCache(terrainRepo, waveDimEpoch);
+                        int tileGridRes = resolveGridRes(tier, gridRes == GRID_RES_HIGH);
+                        return buildRegionalTileMesh(
+                                terrainRepo, fullDataProvider, level, cache, minHeight, dim, tier, rx, rz, tileGridRes,
+                                nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ, cutSig);
+                    });
+                    activeFutures.add(fut);
+                    inFlight++;
+                }
+
+                Future<TileBuildResult> completed = ecs.take();
+                activeFutures.remove(completed);
+                inFlight--;
+                if (waveEpoch != configEpoch.get()) {
+                    break;
+                }
+                TileBuildResult res;
+                try {
+                    res = completed.get();
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (res == null || res.cancelled) continue;
+
+                if (res.frame != null) {
+                    emittedTileCutSig.put(res.key, res.cutSig);
+                    // H6 fix: if freshly fetched tile had <85% coverage (DH still generating), allow one 12s re-check!
+                    if (res.partialCoverage && partialRetriedTiles.add(res.key)) {
+                        emptyRetryAfterMs.put(res.key, System.currentTimeMillis() + 12000L);
+                    } else {
+                        emptyRetryAfterMs.remove(res.key);
+                    }
+                    int h = java.util.Arrays.hashCode(res.frame);
+                    Integer prevH = emittedTileHashes.get(res.key);
+                    cachedTileFrames.put(res.key, res.frame);
+                    emittedTileCoords.put(res.key, new int[] {res.dim, res.tier, res.rx, res.rz});
+                    if (!prewarmOnly && dhEnabled && wsServer != null && wsServer.hasClients()) {
+                        flushDhBlockAtlasIfDirty(wsServer, false);
+                        if (prevH == null || prevH.intValue() != h || !clientVisibleTiles.contains(res.key)) {
+                            emittedTileHashes.put(res.key, h);
+                            clientVisibleTiles.add(res.key);
+                            wsServer.broadcast(res.frame);
+                            // S5 fix: gentle burst pacing (10 ms every 24 tiles) prevents WebSocket head-of-queue drops!
+                            if (++liveBurstCount >= 24) {
+                                liveBurstCount = 0;
+                                try {
+                                    Thread.sleep(10L);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    emptyRetryAfterMs.put(res.key, System.currentTimeMillis() + EMPTY_TILE_RETRY_MS);
+                    if (res.fullyCulled) {
+                        emittedTileCutSig.put(res.key, res.cutSig);
+                        emptyRetryAfterMs.remove(res.key);
+                    } else {
+                        emptyRetryAfterMs.put(res.key, System.currentTimeMillis() + EMPTY_TILE_RETRY_MS);
+                    }
+                    cachedTileFrames.remove(res.key);
+                    emittedTileHashes.remove(res.key);
+                    if (clientVisibleTiles.remove(res.key) && wsServer != null) {
+                        wsServer.broadcast(encodeMeshUnload(1, res.dim, res.rx, res.tier, res.rz));
+                    }
+                    emittedTileCoords.remove(res.key);
                 }
-                cachedTileFrames.remove(res.key);
-                emittedTileHashes.remove(res.key);
-                if (clientVisibleTiles.remove(res.key) && wsServer != null) {
-                    wsServer.broadcast(encodeMeshUnload(1, res.dim, res.rx, res.tier, res.rz));
-                }
-                emittedTileCoords.remove(res.key);
+                activeTileCount.set(clientVisibleTiles.size());
             }
-            activeTileCount.set(clientVisibleTiles.size());
+        } finally {
+            // S2 fix: cancel any leftover queued futures on early exit so stale workers stop mutating caches!
+            for (Future<TileBuildResult> f : activeFutures) {
+                f.cancel(false);
+            }
+            activeFutures.clear();
         }
         if (!prewarmOnly && dhEnabled && wsServer != null && wsServer.hasClients()) {
-            flushDhBlockAtlasIfDirty(wsServer);
+            flushDhBlockAtlasIfDirty(wsServer, true);
         }
+    }
+
+    private Object getOrRefreshWorkerSoftCache(Object terrainRepo, int expectedDimEpoch) throws Exception {
+        WorkerSoftCacheSlot slot = workerSoftCache.get();
+        if (slot == null) {
+            slot = new WorkerSoftCacheSlot();
+            slot.epoch = -1;
+            workerSoftCache.set(slot);
+        }
+        if (slot.cache == null || slot.epoch != expectedDimEpoch) {
+            if (slot.cache != null) {
+                trackedSoftCaches.remove(slot.cache);
+                if (slot.cache instanceof AutoCloseable) {
+                    try {
+                        ((AutoCloseable) slot.cache).close();
+                    } catch (Throwable ignored) {}
+                }
+            }
+            slot.cache = mCreateSoftCache.invoke(terrainRepo);
+            slot.epoch = expectedDimEpoch;
+            if (slot.cache != null) {
+                trackedSoftCaches.add(slot.cache);
+            }
+        }
+        return slot.cache;
     }
 
     private void collectRingTiles(
@@ -751,37 +921,98 @@ public final class DistantHorizonsLodEngine {
             int centerRz,
             int radius,
             boolean roundOuterCorners,
+            Set<Long> nearOcc,
+            int innerMinX,
+            int innerMaxX,
+            int innerMinZ,
+            int innerMaxZ,
             Set<Long> desiredKeys,
-            List<int[]> pendingWork,
-            int occVer,
-            long nowMs) {
+            List<long[]> pendingWork,
+            long nowMs,
+            LanWebSocketServer wsServer) {
         int maxDistSq = radius * radius + 2;
+        int tileBlocks = 64 << (tier - 1);
         for (int drx = -radius; drx <= radius; drx++) {
             for (int drz = -radius; drz <= radius; drz++) {
                 int d2 = drx * drx + drz * drz;
-                // Keep inner rings (Tier 1 & Tier 2) strictly rectangular so they tile 100% flush with Tier 2 & 3 inner boxes
                 if (roundOuterCorners && d2 > maxDistSq) continue;
                 int rx = centerRx + drx;
                 int rz = centerRz + drz;
+                int baseX = rx * tileBlocks;
+                int baseZ = rz * tileBlocks;
                 long key = packTileKey(dim, tier, rx, rz);
                 desiredKeys.add(key);
 
-                Long retryAt = emptyRetryAfterMs.get(key);
-                if (retryAt != null) {
-                    if (nowMs >= retryAt.longValue()) {
-                        pendingWork.add(new int[] {tier, rx, rz, d2});
+                // P5 fix: early AABB skip for interior tiles 100% covered by inner ring (zero wasted SQLite+transform jobs!)
+                if (tier >= 2 && baseX >= innerMinX && (baseX + tileBlocks) <= innerMaxX
+                        && baseZ >= innerMinZ && (baseZ + tileBlocks) <= innerMaxZ) {
+                    long fullCutSig = computeTileCutSignature(tier, rx, rz, tileBlocks, nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ);
+                    emittedTileCutSig.put(key, fullCutSig);
+                    emptyRetryAfterMs.remove(key);
+                    cachedTileFrames.remove(key);
+                    emittedTileHashes.remove(key);
+                    if (clientVisibleTiles.remove(key) && wsServer != null) {
+                        wsServer.broadcast(encodeMeshUnload(1, dim, rx, tier, rz));
                     }
+                    emittedTileCoords.remove(key);
                     continue;
                 }
 
-                boolean neverBuilt = !emittedTileOccVersions.containsKey(key);
-                // Re-evaluate inner Tier 1 seam tiles whenever near-chunk occupancy changes
-                boolean seamStale = (tier == 1 && d2 <= 4 && emittedTileOccVersions.getOrDefault(key, -1) != occVer);
-                if (neverBuilt || seamStale) {
-                    pendingWork.add(new int[] {tier, rx, rz, d2});
+                long cutSig = computeTileCutSignature(tier, rx, rz, tileBlocks, nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ);
+
+                Long prevSig = emittedTileCutSig.get(key);
+                boolean cutChanged = (prevSig == null || prevSig.longValue() != cutSig);
+                if (cutChanged) {
+                    emptyRetryAfterMs.remove(key);
+                    pendingWork.add(new long[] {tier, rx, rz, d2, cutSig});
+                    continue;
+                }
+
+                Long retryAt = emptyRetryAfterMs.get(key);
+                if (retryAt != null && nowMs >= retryAt.longValue()) {
+                    pendingWork.add(new long[] {tier, rx, rz, d2, cutSig});
                 }
             }
         }
+    }
+
+    /**
+     * S1 + P5: Computes an exact, deterministic cut-mask signature for a tile:
+     * - Tier 1: exact 16-bit chunk occupancy mask for this tile's 4x4 chunk footprint (checks ALL 25 T1 tiles, rebuilds ONLY changed tiles!)
+     * - Tiers 2-6: exact clipped intersection with the inner ring's `[innerMinX..MaxX) x [innerMinZ..MaxZ)` exclusion box!
+     */
+    private static long computeTileCutSignature(
+            int tier, int rx, int rz, int tileBlocks, Set<Long> nearOcc,
+            int innerMinX, int innerMaxX, int innerMinZ, int innerMaxZ) {
+        if (tier == 1) {
+            int baseCx = rx * 4;
+            int baseCz = rz * 4;
+            int mask = 0;
+            for (int dz = 0; dz < 4; dz++) {
+                for (int dx = 0; dx < 4; dx++) {
+                    if (nearOcc.contains(packChunkCol(baseCx + dx, baseCz + dz))) {
+                        mask |= (1 << ((dz << 2) | dx));
+                    }
+                }
+            }
+            return 0x100000000L | (mask & 0xFFFFL);
+        }
+        int baseX = rx * tileBlocks;
+        int baseZ = rz * tileBlocks;
+        int endX = baseX + tileBlocks;
+        int endZ = baseZ + tileBlocks;
+        int cMinX = Math.max(baseX, innerMinX);
+        int cMaxX = Math.min(endX, innerMaxX);
+        int cMinZ = Math.max(baseZ, innerMinZ);
+        int cMaxZ = Math.min(endZ, innerMaxZ);
+        if (cMinX >= cMaxX || cMinZ >= cMaxZ) {
+            return 0x200000000L; // disjoint from inner ring
+        }
+        long lx0 = (cMinX - baseX) & 0xFFFFL;
+        long lx1 = (cMaxX - baseX) & 0xFFFFL;
+        long lz0 = (cMinZ - baseZ) & 0xFFFFL;
+        long lz1 = (cMaxZ - baseZ) & 0xFFFFL;
+        return 0x3000000000000000L | (lx0) | (lx1 << 14) | (lz0 << 28) | (lz1 << 42);
     }
 
     /**
@@ -800,42 +1031,59 @@ public final class DistantHorizonsLodEngine {
         activeTileCount.set(0);
     }
 
-    private void flushDhBlockAtlasIfDirty(LanWebSocketServer wsServer) {
-        if (wsServer == null || !wsServer.hasClients()) return;
+    private boolean flushDhBlockAtlasIfDirty(LanWebSocketServer wsServer, boolean force) {
+        if (wsServer == null || !wsServer.hasClients()) return false;
         int ver = dhAtlasPacker.getVersion();
-        if (ver <= 0 || ver == lastDhAtlasVersion) return;
+        if (ver <= 0 || ver == lastDhAtlasVersion) return false;
+        long nowMs = System.currentTimeMillis();
+        // Fast initial flush (~250ms so Tier 1 gets textures immediately), then 1200ms mid-wave coalesce + wave-end force!
+        long minInterval = (lastDhAtlasFrame == null) ? 250L : 1200L;
+        if (!force && (nowMs - lastDhAtlasFlushMs) < minInterval) return false;
         byte[] png = dhAtlasPacker.encodePng();
-        if (png == null || png.length == 0) return;
+        if (png == null || png.length == 0) return false;
         byte[] frame = encodeDhBlockAtlasFrame(png);
         lastDhAtlasFrame = frame;
         lastDhAtlasVersion = ver;
+        lastDhAtlasFlushMs = nowMs;
         wsServer.broadcast(frame);
         GTNHVisionMod.LOG.info(
                 "Streamed DH ratio-encoded block texture atlas ({} tiles, {} bytes PNG, v{})",
                 dhAtlasPacker.getSlotCount(),
                 png.length,
                 ver);
+        return true;
+    }
+
+    private static int maxTierForRangeLevel(int rangeLevel) {
+        if (rangeLevel <= 1) return 2;
+        if (rangeLevel == 2) return 3;
+        if (rangeLevel <= 4) return 4;
+        return Math.min(6, rangeLevel);
     }
 
     private void replayCachedTilesInternal(LanWebSocketServer wsServer) {
-        if (cachedTileFrames.isEmpty()) return;
-        // Replay DH ratio-encoded block texture atlas first so reconnecting Vision Pro has textures before tiles render
-        flushDhBlockAtlasIfDirty(wsServer);
-        byte[] atlasFrame = lastDhAtlasFrame;
-        if (atlasFrame != null) {
-            wsServer.broadcast(atlasFrame);
+        // H4 fix: send DH block atlas ONCE (no double broadcast!) even if cachedTileFrames is empty
+        boolean sentAtlas = flushDhBlockAtlasIfDirty(wsServer, true);
+        if (!sentAtlas && clientVisibleTiles.isEmpty()) {
+            byte[] atlasFrame = lastDhAtlasFrame;
+            if (atlasFrame != null) {
+                wsServer.broadcast(atlasFrame);
+            }
         }
+        if (cachedTileFrames.isEmpty()) return;
+        int maxTier = maxTierForRangeLevel(dhRangeLevel);
         List<Map.Entry<Long, int[]>> sorted = new ArrayList<>(emittedTileCoords.entrySet());
-        sorted.sort(Comparator.comparingInt(e -> e.getValue()[1])); // Tier 1 -> Tier 2 -> Tier 3
+        sorted.sort(Comparator.comparingInt(e -> e.getValue()[1])); // Tier 1 -> Tier 6
         int sentInBurst = 0;
         for (Map.Entry<Long, int[]> e : sorted) {
             if (!dhEnabled || shutdownFlag.get() || !wsServer.hasClients()) break;
-            if (e.getValue()[0] != currentDim) continue;
+            if (clientVisibleTiles.contains(e.getKey())) continue;
+            int[] c = e.getValue();
+            if (c[0] != currentDim || c[1] > maxTier) continue;
             byte[] frame = cachedTileFrames.get(e.getKey());
             if (frame != null) {
                 clientVisibleTiles.add(e.getKey());
                 wsServer.broadcast(frame);
-                // Gently pace 16-tile bursts (~15 ms pause) so connect replay never overflows a 512-frame WS queue
                 if (++sentInBurst >= 16) {
                     sentInBurst = 0;
                     try {
@@ -851,13 +1099,22 @@ public final class DistantHorizonsLodEngine {
     }
 
     private void clearAllCachedTiles(LanWebSocketServer wsServer) {
+        configEpoch.incrementAndGet();
+        dimEpoch.incrementAndGet();
         hideAllTilesOnClient(wsServer);
         cachedTileFrames.clear();
         tileBorderCache.clear();
         emittedTileCoords.clear();
         emittedTileHashes.clear();
-        emittedTileOccVersions.clear();
+        emittedTileCutSig.clear();
+        partialRetriedTiles.clear();
         emptyRetryAfterMs.clear();
+        // H4 fix: reset DH ratio texture atlas & palette cache on dimension/world change so modded dims never starve!
+        dhAtlasPacker.reset();
+        setIdToSlotsCache.clear();
+        lastDhAtlasVersion = 0;
+        lastDhAtlasFrame = null;
+        lastDhAtlasFlushMs = 0L;
         activeTileCount.set(0);
     }
 
@@ -866,8 +1123,11 @@ public final class DistantHorizonsLodEngine {
         final int dim, tier, rx, rz;
         final byte[] frame;
         final boolean fullyCulled;
+        final boolean cancelled;
+        final boolean partialCoverage;
+        final long cutSig;
 
-        TileBuildResult(long key, int dim, int tier, int rx, int rz, byte[] frame, boolean fullyCulled) {
+        TileBuildResult(long key, int dim, int tier, int rx, int rz, byte[] frame, boolean fullyCulled, boolean cancelled, boolean partialCoverage, long cutSig) {
             this.key = key;
             this.dim = dim;
             this.tier = tier;
@@ -875,13 +1135,20 @@ public final class DistantHorizonsLodEngine {
             this.rz = rz;
             this.frame = frame;
             this.fullyCulled = fullyCulled;
+            this.cancelled = cancelled;
+            this.partialCoverage = partialCoverage;
+            this.cutSig = cutSig;
+        }
+
+        static TileBuildResult cancelled(long key, int dim, int tier, int rx, int rz) {
+            return new TileBuildResult(key, dim, tier, rx, rz, null, false, true, false, 0L);
         }
     }
 
     /**
-     * Samples a `gridRes x gridRes` (`16x16` Fast or `32x32` High) grid across the regional tile
-     * (`64x64`, `128x128`, `256x256`, or `512x512` blocks), preferring a single direct `FullDataSourceV2`
-     * section fetch (10x-25x faster!) with automatic fallback to `getColumnDataAtBlockPos`.
+     * Samples a `gridRes x gridRes` grid across the regional tile (`64`..`2048` blocks), preferring
+     * `FullDataToRenderDataTransformer -> ColumnRenderSource` with zero-reflection palette lookup,
+     * 2x2 anti-aliased downsampling, Beer-Lambert water, free cliff/crease AO, and fixed ring border skirts.
      */
     private TileBuildResult buildRegionalTileMesh(
             Object terrainRepo,
@@ -898,13 +1165,20 @@ public final class DistantHorizonsLodEngine {
             int innerMinX,
             int innerMaxX,
             int innerMinZ,
-            int innerMaxZ) throws Exception {
+            int innerMaxZ,
+            long cutSig) throws Exception {
         final long tileKey = packTileKey(dim, tier, rx, rz);
         final int tileBlocks = 64 << (tier - 1);
-        final int cell = tileBlocks / gridRes; // Fast: 4/8/16/32; High: 2/4/8/16
+        final int cell = tileBlocks / gridRes;
         final int baseX = rx * tileBlocks;
         final int baseZ = rz * tileBlocks;
         final int gridCells = gridRes * gridRes;
+
+        // P5 defense-in-depth early AABB skip before any DH SQLite read or transform
+        if (tier >= 2 && baseX >= innerMinX && (baseX + tileBlocks) <= innerMaxX
+                && baseZ >= innerMinZ && (baseZ + tileBlocks) <= innerMaxZ) {
+            return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true, false, false, cutSig);
+        }
 
         int[] topY = new int[gridCells];
         int[] bottomY = new int[gridCells];
@@ -916,35 +1190,38 @@ public final class DistantHorizonsLodEngine {
         boolean[] waterGrid = new boolean[gridCells];
         boolean[] valid = new boolean[gridCells];
 
-        // Multi-slice Layer 1 (trees over grass, bridges, overhangs, Nether ceiling + floor)
-        int[] subTopY = new int[gridCells];
-        int[] subRgb = new int[gridCells];
-        byte[] subSky = new byte[gridCells];
-        byte[] subBlk = new byte[gridCells];
-        byte[] subTopTex = new byte[gridCells];
-        boolean[] subValid = new boolean[gridCells];
+        // Multi-slice Layer 1 (trees over grass, overhangs, Nether floor): T1-2 Overworld, T1-3 Nether
+        final boolean wantSubLayer = (tier <= 2) || (dim == -1 && tier <= 3);
+        int[] subTopY = wantSubLayer ? new int[gridCells] : null;
+        int[] subRgb = wantSubLayer ? new int[gridCells] : null;
+        byte[] subSky = wantSubLayer ? new byte[gridCells] : null;
+        byte[] subBlk = wantSubLayer ? new byte[gridCells] : null;
+        byte[] subTopTex = wantSubLayer ? new byte[gridCells] : null;
+        boolean[] subValid = wantSubLayer ? new boolean[gridCells] : null;
 
         int validCount = 0;
         int queriedCells = 0;
+        boolean v2SectionReadByCrs = false;
 
-        // PRIORITY 1 (#1 + #5 + #7): Direct FullDataToRenderDataTransformer -> ColumnRenderSource
+        // PRIORITY 1: Direct FullDataToRenderDataTransformer -> ColumnRenderSource (zero-reflection palette + 2x2 downsample)
         if (fullDataProvider != null && renderSourceAvailable) {
             int[] crsCounts = trySampleColumnRenderSource(
-                    fullDataProvider, level, tier, rx, rz, gridRes, cell, baseX, baseZ,
+                    fullDataProvider, level, dim, tier, rx, rz, gridRes, cell, baseX, baseZ,
                     nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
                     topY, bottomY, rgbGrid, skyGrid, blkGrid, topTexGrid, sideTexGrid, waterGrid, valid,
                     subTopY, subRgb, subSky, subBlk, subTopTex, subValid);
             if (crsCounts != null) {
                 validCount = crsCounts[0];
                 queriedCells = crsCounts[1];
+                v2SectionReadByCrs = (crsCounts[2] != 0);
                 if (queriedCells == 0) {
-                    return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true);
+                    return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true, false, false, cutSig);
                 }
             }
         }
 
-        // PRIORITY 2: Direct FullDataSourceV2 section read (fallback if ColumnRenderSource unavailable)
-        if (validCount == 0 && fullDataProvider != null) {
+        // PRIORITY 2: Direct FullDataSourceV2 fallback (skip redundant DB lookup if Priority 1 already read same section!)
+        if (validCount == 0 && !v2SectionReadByCrs && fullDataProvider != null) {
             int[] v2Counts = trySampleFullDataSourceV2(
                     fullDataProvider, level, minHeight, tier, rx, rz, gridRes, tileBlocks, cell, baseX, baseZ,
                     nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
@@ -953,7 +1230,7 @@ public final class DistantHorizonsLodEngine {
                 validCount = v2Counts[0];
                 queriedCells = v2Counts[1];
                 if (queriedCells == 0) {
-                    return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true);
+                    return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true, false, false, cutSig);
                 }
             }
         }
@@ -970,7 +1247,8 @@ public final class DistantHorizonsLodEngine {
                         continue;
                     }
                     int cx = wx >> 4;
-                    if (tier == 1 && (nearOcc.contains(packChunkCol(cx, cz)) || isChunkInsideNearRadius(cx, cz))) {
+                    // S4 fix: cull Tier 1 strictly by actual captured Tier 0 chunks (never punch void holes!)
+                    if (tier == 1 && nearOcc.contains(packChunkCol(cx, cz))) {
                         continue;
                     }
                     queriedCells++;
@@ -1001,13 +1279,9 @@ public final class DistantHorizonsLodEngine {
                     int blkL = Math.max(0, Math.min(15, fPtBlockLight.getInt(topPt)));
                     int rawRgb = resolveColumnColor(level, fPtBlockState.get(topPt), fPtBiome.get(topPt), wx, ty, wz);
 
-                    int r = ((rawRgb >> 16) & 0xFF) & 0xFC;
-                    int g = ((rawRgb >> 8) & 0xFF) & 0xFC;
-                    int b = (rawRgb & 0xFF) & 0xFC;
-
                     topY[idx] = ty;
                     bottomY[idx] = Math.min(by, ty - 1);
-                    rgbGrid[idx] = (r << 16) | (g << 8) | b;
+                    rgbGrid[idx] = rawRgb & 0xFFFFFF;
                     skyGrid[idx] = (byte) skyL;
                     blkGrid[idx] = (byte) blkL;
                     valid[idx] = true;
@@ -1017,8 +1291,10 @@ public final class DistantHorizonsLodEngine {
         }
 
         if (validCount == 0) {
-            return new TileBuildResult(tileKey, dim, tier, rx, rz, null, queriedCells == 0);
+            return new TileBuildResult(tileKey, dim, tier, rx, rz, null, queriedCells == 0, false, false, cutSig);
         }
+
+        boolean partialCoverage = (queriedCells >= 16) && (validCount * 100 < queriedCells * 85);
 
         // #6: Publish this tile's 4 outer border height strips & query already-built same-tier neighbors
         TileBorderHeights myBorders = TileBorderHeights.fromGrid(gridRes, topY, valid);
@@ -1028,26 +1304,61 @@ public final class DistantHorizonsLodEngine {
         TileBorderHeights westNbr = tileBorderCache.get(packTileKey(dim, tier, rx - 1, rz));
         TileBorderHeights eastNbr = tileBorderCache.get(packTileKey(dim, tier, rx + 1, rz));
 
+        // B10: Bake 3-level discrete valley crease AO into top-face merge RGB (zero extra tris/wire/shader cost!)
+        // P4: Per-tier relaxed color/light quantization ONLY in merge keys preserves smooth 8-bit water gradients while merging far tiers!
+        final int rgbMergeMask = (tier <= 2) ? 0xFCFCFC : (tier <= 4 ? 0xF8F8F8 : 0xF0F0F0);
+        final int skyMask = (tier <= 2) ? 0x0F : 0x0C;
+        int[] topRgbAo = new int[gridCells];
+        int[] topMergeKey = new int[gridCells];
+        for (int gz = 0; gz < gridRes; gz++) {
+            for (int gx = 0; gx < gridRes; gx++) {
+                int idx = gz * gridRes + gx;
+                if (!valid[idx]) continue;
+                int y = topY[idx];
+                int raw = rgbGrid[idx];
+                if (!waterGrid[idx]) {
+                    int higher = 0;
+                    if (gz > 0 && valid[idx - gridRes] && topY[idx - gridRes] >= y + 2) higher++;
+                    if (gz + 1 < gridRes && valid[idx + gridRes] && topY[idx + gridRes] >= y + 2) higher++;
+                    if (gx > 0 && valid[idx - 1] && topY[idx - 1] >= y + 2) higher++;
+                    if (gx + 1 < gridRes && valid[idx + 1] && topY[idx + 1] >= y + 2) higher++;
+                    if (higher > 0) {
+                        float ao = (higher >= 3) ? 0.86f : 0.94f;
+                        int ar = clampByte(Math.round(((raw >> 16) & 0xFF) * ao));
+                        int ag = clampByte(Math.round(((raw >> 8) & 0xFF) * ao));
+                        int ab = clampByte(Math.round((raw & 0xFF) * ao));
+                        raw = (ar << 16) | (ag << 8) | ab;
+                    }
+                }
+                topRgbAo[idx] = raw;
+                topMergeKey[idx] = roundRgbMask(raw, rgbMergeMask);
+            }
+        }
+
         CompactQuadBuilder qb = new CompactQuadBuilder(validCount * 2);
         boolean[] visited = new boolean[gridCells];
 
-        // 1. Layer 0: 2D Greedy Top-Face Meshing (with #6 0.01m outer-edge micro-offset flags!)
+        // 1. Layer 0: 2D Greedy Top-Face Meshing (coplanar +-0.01m overlap removed now that border skirts seal seams!)
         for (int gz = 0; gz < gridRes; gz++) {
             for (int gx = 0; gx < gridRes; gx++) {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx] || visited[idx]) continue;
                 int y = topY[idx];
-                int rgb = rgbGrid[idx];
-                byte sky = skyGrid[idx];
-                byte blk = blkGrid[idx];
-                byte tex = topTexGrid[idx];
+                int mk = topMergeKey[idx];
+                int rgb = topRgbAo[idx];
+                int sky = skyGrid[idx] & skyMask;
+                int blk = quantizeBlockLightForTier(blkGrid[idx], tier);
+                byte tex = (tier >= 4) ? 0 : topTexGrid[idx];
                 boolean isW = waterGrid[idx];
 
                 int w = 1;
                 while (gx + w < gridRes) {
                     int n = gz * gridRes + (gx + w);
-                    if (!valid[n] || visited[n] || topY[n] != y || rgbGrid[n] != rgb
-                            || skyGrid[n] != sky || blkGrid[n] != blk || topTexGrid[n] != tex || waterGrid[n] != isW) {
+                    if (!valid[n] || visited[n] || topY[n] != y || topMergeKey[n] != mk
+                            || (skyGrid[n] & skyMask) != sky
+                            || quantizeBlockLightForTier(blkGrid[n], tier) != blk
+                            || ((tier >= 4) ? 0 : topTexGrid[n]) != tex
+                            || waterGrid[n] != isW) {
                         break;
                     }
                     w++;
@@ -1057,8 +1368,11 @@ public final class DistantHorizonsLodEngine {
                 while (gz + h < gridRes) {
                     for (int k = 0; k < w; k++) {
                         int n = (gz + h) * gridRes + (gx + k);
-                        if (!valid[n] || visited[n] || topY[n] != y || rgbGrid[n] != rgb
-                                || skyGrid[n] != sky || blkGrid[n] != blk || topTexGrid[n] != tex || waterGrid[n] != isW) {
+                        if (!valid[n] || visited[n] || topY[n] != y || topMergeKey[n] != mk
+                                || (skyGrid[n] & skyMask) != sky
+                                || quantizeBlockLightForTier(blkGrid[n], tier) != blk
+                                || ((tier >= 4) ? 0 : topTexGrid[n]) != tex
+                                || waterGrid[n] != isW) {
                             break outerH;
                         }
                     }
@@ -1075,81 +1389,106 @@ public final class DistantHorizonsLodEngine {
                 int z0 = gz * cell;
                 int z1 = (gz + h) * cell;
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
-                int waterBit = isW ? 0x80 : 0;
-                // Micro-offset outer tile edges outward by +/-0.01m to seal stereo-VR seam cracks (#6)
-                int mx0 = (gx == 0) ? 2 : 0;           // -0.01m on tile min-X
-                int mx1 = (gx + w == gridRes) ? 1 : 0; // +0.01m on tile max-X
-                int mz0 = (gz == 0) ? 2 : 0;           // -0.01m on tile min-Z
-                int mz1 = (gz + h == gridRes) ? 1 : 0; // +0.01m on tile max-Z
-                int f0 = (0) | (mx0 << 3) | (mz0 << 5) | waterBit;
-                int f1 = (0) | (mx0 << 3) | (mz1 << 5) | waterBit;
-                int f2 = (0) | (mx1 << 3) | (mz1 << 5) | waterBit;
-                int f3 = (0) | (mx1 << 3) | (mz0 << 5) | waterBit;
+                int fTop = isW ? 0x80 : 0;
 
                 qb.addQuad(
-                        x0, y, z0, f0,
-                        x0, y, z1, f1,
-                        x1, y, z1, f2,
-                        x1, y, z0, f3,
+                        x0, y, z0, fTop,
+                        x0, y, z1, fTop,
+                        x1, y, z1, fTop,
+                        x1, y, z0, fTop,
                         rgb, tex & 0xFF, packedLight);
             }
         }
 
-        // 1b. Layer 1 (#1 Multi-Slice): 2D Greedy Sub-Surface Quads (ground under trees/overhangs/Nether ceilings)
-        java.util.Arrays.fill(visited, false);
-        for (int gz = 0; gz < gridRes; gz++) {
-            for (int gx = 0; gx < gridRes; gx++) {
-                int idx = gz * gridRes + gx;
-                if (!subValid[idx] || visited[idx]) continue;
-                int y = subTopY[idx];
-                int rgb = subRgb[idx];
-                byte sky = subSky[idx];
-                byte blk = subBlk[idx];
-                byte tex = subTopTex[idx];
+        // 1b. Layer 1 (#1 Multi-Slice): 2D Greedy Sub-Surface Quads (T1-2 Overworld, T1-3 Nether + Nether floor skirts!)
+        if (wantSubLayer) {
+            java.util.Arrays.fill(visited, false);
+            for (int gz = 0; gz < gridRes; gz++) {
+                for (int gx = 0; gx < gridRes; gx++) {
+                    int idx = gz * gridRes + gx;
+                    if (!subValid[idx] || visited[idx]) continue;
+                    int y = subTopY[idx];
+                    int rgb = subRgb[idx];
+                    int mk = roundRgbMask(rgb, rgbMergeMask);
+                    byte sky = subSky[idx];
+                    byte blk = subBlk[idx];
+                    byte tex = subTopTex[idx];
 
-                int w = 1;
-                while (gx + w < gridRes) {
-                    int n = gz * gridRes + (gx + w);
-                    if (!subValid[n] || visited[n] || subTopY[n] != y || subRgb[n] != rgb
-                            || subSky[n] != sky || subBlk[n] != blk || subTopTex[n] != tex) {
-                        break;
-                    }
-                    w++;
-                }
-                int h = 1;
-                outerSubH:
-                while (gz + h < gridRes) {
-                    for (int k = 0; k < w; k++) {
-                        int n = (gz + h) * gridRes + (gx + k);
-                        if (!subValid[n] || visited[n] || subTopY[n] != y || subRgb[n] != rgb
+                    int w = 1;
+                    while (gx + w < gridRes) {
+                        int n = gz * gridRes + (gx + w);
+                        if (!subValid[n] || visited[n] || subTopY[n] != y || roundRgbMask(subRgb[n], rgbMergeMask) != mk
                                 || subSky[n] != sky || subBlk[n] != blk || subTopTex[n] != tex) {
-                            break outerSubH;
+                            break;
+                        }
+                        w++;
+                    }
+                    int h = 1;
+                    outerSubH:
+                    while (gz + h < gridRes) {
+                        for (int k = 0; k < w; k++) {
+                            int n = (gz + h) * gridRes + (gx + k);
+                            if (!subValid[n] || visited[n] || subTopY[n] != y || roundRgbMask(subRgb[n], rgbMergeMask) != mk
+                                    || subSky[n] != sky || subBlk[n] != blk || subTopTex[n] != tex) {
+                                break outerSubH;
+                            }
+                        }
+                        h++;
+                    }
+                    for (int dz = 0; dz < h; dz++) {
+                        for (int dx = 0; dx < w; dx++) {
+                            visited[(gz + dz) * gridRes + (gx + dx)] = true;
                         }
                     }
-                    h++;
+                    int x0 = gx * cell;
+                    int x1 = (gx + w) * cell;
+                    int z0 = gz * cell;
+                    int z1 = (gz + h) * cell;
+                    int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
+                    qb.addQuad(
+                            x0, y, z0, 0,
+                            x0, y, z1, 0,
+                            x1, y, z1, 0,
+                            x1, y, z0, 0,
+                            rgb, tex & 0xFF, packedLight);
                 }
-                for (int dz = 0; dz < h; dz++) {
-                    for (int dx = 0; dx < w; dx++) {
-                        visited[(gz + dz) * gridRes + (gx + dx)] = true;
+            }
+            // B12: Emit downward skirts on Nether Layer 1 floor so cavern elevation steps stay solid
+            if (dim == -1) {
+                int netherSkirt = 12;
+                for (int gz = 0; gz < gridRes; gz++) {
+                    for (int gx = 0; gx < gridRes; gx++) {
+                        int idx = gz * gridRes + gx;
+                        if (!subValid[idx]) continue;
+                        int y = subTopY[idx];
+                        int rgb = subRgb[idx];
+                        int pl = ((subSky[idx] & 0xF) << 4) | (subBlk[idx] & 0xF);
+                        int x0 = gx * cell, x1 = x0 + cell;
+                        int z0 = gz * cell, z1 = z0 + cell;
+                        if (gz + 1 < gridRes && subValid[idx + gridRes] && y - subTopY[idx + gridRes] >= 2) {
+                            int yb = Math.max(subTopY[idx + gridRes], y - netherSkirt);
+                            qb.addSkirtQuad(x0, y, z1, x0, yb, z1, x1, yb, z1, x1, y, z1, 2, rgb, 0, pl);
+                        }
+                        if (gz > 0 && subValid[idx - gridRes] && y - subTopY[idx - gridRes] >= 2) {
+                            int yb = Math.max(subTopY[idx - gridRes], y - netherSkirt);
+                            qb.addSkirtQuad(x1, y, z0, x1, yb, z0, x0, yb, z0, x0, y, z0, 3, rgb, 0, pl);
+                        }
+                        if (gx + 1 < gridRes && subValid[idx + 1] && y - subTopY[idx + 1] >= 2) {
+                            int yb = Math.max(subTopY[idx + 1], y - netherSkirt);
+                            qb.addSkirtQuad(x1, y, z1, x1, yb, z1, x1, yb, z0, x1, y, z0, 4, rgb, 0, pl);
+                        }
+                        if (gx > 0 && subValid[idx - 1] && y - subTopY[idx - 1] >= 2) {
+                            int yb = Math.max(subTopY[idx - 1], y - netherSkirt);
+                            qb.addSkirtQuad(x0, y, z0, x0, yb, z0, x0, yb, z1, x0, y, z1, 5, rgb, 0, pl);
+                        }
                     }
                 }
-                int x0 = gx * cell;
-                int x1 = (gx + w) * cell;
-                int z0 = gz * cell;
-                int z1 = (gz + h) * cell;
-                int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
-                qb.addQuad(
-                        x0, y, z0, 0,
-                        x0, y, z1, 0,
-                        x1, y, z1, 0,
-                        x1, y, z0, 0,
-                        rgb, tex & 0xFF, packedLight);
             }
         }
 
-        // 2. 1D Greedy Cliff-Skirt Merging with Cross-Tile Border Height Cache (#6)
-        int maxSkirt = (tier == 1) ? 12 : (tier == 2 ? 16 : (tier == 3 ? 20 : 24));
-        int minStep = (tier >= 3) ? 2 : 1; // skip invisible 1-block micro-skirts at 500-2300m distance
+        // 2. 1D Greedy Cliff-Skirt Merging with Fixed Border Skirts (B4), Free 0.80x Base AO (B10) & Far-Tier Relaxation (P4)
+        int maxSkirt = (tier == 1) ? 12 : (tier == 2 ? 16 : (tier == 3 ? 20 : (tier == 4 ? 24 : 32)));
+        int minStep = (tier <= 2) ? 1 : (tier == 3 ? 2 : (tier == 4 ? 3 : (tier == 5 ? 4 : 6)));
 
         // +Z (normalIdx=2) and -Z (normalIdx=3) faces (merge runs along gx)
         for (int gz = 0; gz < gridRes; gz++) {
@@ -1161,26 +1500,29 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gx++; continue; }
                 int y = topY[idx];
-                int ny = resolveSouthNeighborY(gx, gz, gridRes, topY, bottomY, valid, southNbr, y, maxSkirt);
+                int ny = resolveSouthNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, southNbr, y, maxSkirt);
                 if (y - ny < minStep) { gx++; continue; }
                 int yb = Math.max(ny, y - maxSkirt);
                 int rgb = rgbGrid[idx];
-                byte sky = skyGrid[idx];
-                byte blk = blkGrid[idx];
-                byte tex = sideTexGrid[idx];
+                int mk = roundRgbMask(rgb, rgbMergeMask);
+                int sky = skyGrid[idx] & skyMask;
+                int blk = quantizeBlockLightForTier(blkGrid[idx], tier);
+                byte tex = (tier >= 4) ? 0 : sideTexGrid[idx];
                 int run = 1;
                 while (gx + run < gridRes) {
                     int nIdx = gz * gridRes + (gx + run);
-                    if (!valid[nIdx] || topY[nIdx] != y || rgbGrid[nIdx] != rgb
-                            || skyGrid[nIdx] != sky || blkGrid[nIdx] != blk || sideTexGrid[nIdx] != tex) break;
-                    int nNy = resolveSouthNeighborY(gx + run, gz, gridRes, topY, bottomY, valid, southNbr, y, maxSkirt);
+                    if (!valid[nIdx] || topY[nIdx] != y || roundRgbMask(rgbGrid[nIdx], rgbMergeMask) != mk
+                            || (skyGrid[nIdx] & skyMask) != sky
+                            || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
+                            || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
+                    int nNy = resolveSouthNeighborY(gx + run, gz, gridRes, topY, bottomY, valid, subValid, southNbr, y, maxSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
                 int x0 = gx * cell;
                 int x1 = (gx + run) * cell;
-                qb.addQuad(x0, y, z1, 2, x0, yb, z1, 2, x1, yb, z1, 2, x1, y, z1, 2, rgb, tex & 0xFF, packedLight);
+                qb.addSkirtQuad(x0, y, z1, x0, yb, z1, x1, yb, z1, x1, y, z1, 2, rgb, tex & 0xFF, packedLight);
                 gx += run;
             }
             // -Z face
@@ -1189,26 +1531,29 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gx++; continue; }
                 int y = topY[idx];
-                int ny = resolveNorthNeighborY(gx, gz, gridRes, topY, bottomY, valid, northNbr, y, maxSkirt);
+                int ny = resolveNorthNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, northNbr, y, maxSkirt);
                 if (y - ny < minStep) { gx++; continue; }
                 int yb = Math.max(ny, y - maxSkirt);
                 int rgb = rgbGrid[idx];
-                byte sky = skyGrid[idx];
-                byte blk = blkGrid[idx];
-                byte tex = sideTexGrid[idx];
+                int mk = roundRgbMask(rgb, rgbMergeMask);
+                int sky = skyGrid[idx] & skyMask;
+                int blk = quantizeBlockLightForTier(blkGrid[idx], tier);
+                byte tex = (tier >= 4) ? 0 : sideTexGrid[idx];
                 int run = 1;
                 while (gx + run < gridRes) {
                     int nIdx = gz * gridRes + (gx + run);
-                    if (!valid[nIdx] || topY[nIdx] != y || rgbGrid[nIdx] != rgb
-                            || skyGrid[nIdx] != sky || blkGrid[nIdx] != blk || sideTexGrid[nIdx] != tex) break;
-                    int nNy = resolveNorthNeighborY(gx + run, gz, gridRes, topY, bottomY, valid, northNbr, y, maxSkirt);
+                    if (!valid[nIdx] || topY[nIdx] != y || roundRgbMask(rgbGrid[nIdx], rgbMergeMask) != mk
+                            || (skyGrid[nIdx] & skyMask) != sky
+                            || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
+                            || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
+                    int nNy = resolveNorthNeighborY(gx + run, gz, gridRes, topY, bottomY, valid, subValid, northNbr, y, maxSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
                 int x0 = gx * cell;
                 int x1 = (gx + run) * cell;
-                qb.addQuad(x1, y, z0, 3, x1, yb, z0, 3, x0, yb, z0, 3, x0, y, z0, 3, rgb, tex & 0xFF, packedLight);
+                qb.addSkirtQuad(x1, y, z0, x1, yb, z0, x0, yb, z0, x0, y, z0, 3, rgb, tex & 0xFF, packedLight);
                 gx += run;
             }
         }
@@ -1223,26 +1568,29 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gz++; continue; }
                 int y = topY[idx];
-                int ny = resolveEastNeighborY(gx, gz, gridRes, topY, bottomY, valid, eastNbr, y, maxSkirt);
+                int ny = resolveEastNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, eastNbr, y, maxSkirt);
                 if (y - ny < minStep) { gz++; continue; }
                 int yb = Math.max(ny, y - maxSkirt);
                 int rgb = rgbGrid[idx];
-                byte sky = skyGrid[idx];
-                byte blk = blkGrid[idx];
-                byte tex = sideTexGrid[idx];
+                int mk = roundRgbMask(rgb, rgbMergeMask);
+                int sky = skyGrid[idx] & skyMask;
+                int blk = quantizeBlockLightForTier(blkGrid[idx], tier);
+                byte tex = (tier >= 4) ? 0 : sideTexGrid[idx];
                 int run = 1;
                 while (gz + run < gridRes) {
                     int nIdx = (gz + run) * gridRes + gx;
-                    if (!valid[nIdx] || topY[nIdx] != y || rgbGrid[nIdx] != rgb
-                            || skyGrid[nIdx] != sky || blkGrid[nIdx] != blk || sideTexGrid[nIdx] != tex) break;
-                    int nNy = resolveEastNeighborY(gx, gz + run, gridRes, topY, bottomY, valid, eastNbr, y, maxSkirt);
+                    if (!valid[nIdx] || topY[nIdx] != y || roundRgbMask(rgbGrid[nIdx], rgbMergeMask) != mk
+                            || (skyGrid[nIdx] & skyMask) != sky
+                            || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
+                            || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
+                    int nNy = resolveEastNeighborY(gx, gz + run, gridRes, topY, bottomY, valid, subValid, eastNbr, y, maxSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
                 int z0 = gz * cell;
                 int z1 = (gz + run) * cell;
-                qb.addQuad(x1, y, z1, 4, x1, yb, z1, 4, x1, yb, z0, 4, x1, y, z0, 4, rgb, tex & 0xFF, packedLight);
+                qb.addSkirtQuad(x1, y, z1, x1, yb, z1, x1, yb, z0, x1, y, z0, 4, rgb, tex & 0xFF, packedLight);
                 gz += run;
             }
             // -X face
@@ -1251,103 +1599,134 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gz++; continue; }
                 int y = topY[idx];
-                int ny = resolveWestNeighborY(gx, gz, gridRes, topY, bottomY, valid, westNbr, y, maxSkirt);
+                int ny = resolveWestNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, westNbr, y, maxSkirt);
                 if (y - ny < minStep) { gz++; continue; }
                 int yb = Math.max(ny, y - maxSkirt);
                 int rgb = rgbGrid[idx];
-                byte sky = skyGrid[idx];
-                byte blk = blkGrid[idx];
-                byte tex = sideTexGrid[idx];
+                int mk = roundRgbMask(rgb, rgbMergeMask);
+                int sky = skyGrid[idx] & skyMask;
+                int blk = quantizeBlockLightForTier(blkGrid[idx], tier);
+                byte tex = (tier >= 4) ? 0 : sideTexGrid[idx];
                 int run = 1;
                 while (gz + run < gridRes) {
                     int nIdx = (gz + run) * gridRes + gx;
-                    if (!valid[nIdx] || topY[nIdx] != y || rgbGrid[nIdx] != rgb
-                            || skyGrid[nIdx] != sky || blkGrid[nIdx] != blk || sideTexGrid[nIdx] != tex) break;
-                    int nNy = resolveWestNeighborY(gx, gz + run, gridRes, topY, bottomY, valid, westNbr, y, maxSkirt);
+                    if (!valid[nIdx] || topY[nIdx] != y || roundRgbMask(rgbGrid[nIdx], rgbMergeMask) != mk
+                            || (skyGrid[nIdx] & skyMask) != sky
+                            || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
+                            || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
+                    int nNy = resolveWestNeighborY(gx, gz + run, gridRes, topY, bottomY, valid, subValid, westNbr, y, maxSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
                 int z0 = gz * cell;
                 int z1 = (gz + run) * cell;
-                qb.addQuad(x0, y, z0, 5, x0, yb, z0, 5, x0, yb, z1, 5, x0, y, z1, 5, rgb, tex & 0xFF, packedLight);
+                qb.addSkirtQuad(x0, y, z0, x0, yb, z0, x0, yb, z1, x0, y, z1, 5, rgb, tex & 0xFF, packedLight);
                 gz += run;
             }
         }
 
         if (qb.quadCount == 0) {
-            return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true);
+            return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true, false, false, cutSig);
         }
         byte[] frame = encodeDhLodCompactQuads(dim, tier, rx, rz, qb.rawBytes, qb.quadCount);
-        return new TileBuildResult(tileKey, dim, tier, rx, rz, frame, false);
+        return new TileBuildResult(tileKey, dim, tier, rx, rz, frame, false, false, partialCoverage, cutSig);
+    }
+
+    private static int quantizeBlockLightForTier(byte rawBlk, int tier) {
+        int b = rawBlk & 0x0F;
+        if (tier <= 1) return b;
+        return (b < 4) ? 0 : (b & 0x0C);
+    }
+
+    private static int roundRgbMask(int rgb, int mask) {
+        int step = (~mask) & 0xFF;
+        int half = (step + 1) >> 1;
+        int r = Math.min(255, ((rgb >> 16) & 0xFF) + half) & (mask >>> 16);
+        int g = Math.min(255, ((rgb >> 8) & 0xFF) + half) & ((mask >>> 8) & 0xFF);
+        int b = Math.min(255, (rgb & 0xFF) + half) & (mask & 0xFF);
+        return (r << 16) | (g << 8) | b;
+    }
+
+    // B4 fix: on missing/ring-edge neighbors drop full (y - maxSkirt) to seal ring seams cleanly;
+    // only clamp by bottomY when subValid[idx] is true (actual overhang/tree with air underneath!).
+    private static int clampSkirtForOverhang(int idx, int ny, int y, int maxSkirt, int[] bottomY, boolean[] subValid) {
+        if (subValid != null && subValid[idx]) {
+            return Math.max(ny, bottomY[idx]);
+        }
+        return ny;
     }
 
     private static int resolveSouthNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid,
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
             TileBorderHeights southNbr, int y, int maxSkirt) {
         int idx = gz * gridRes + gx;
         if (gz + 1 < gridRes) {
-            return valid[idx + gridRes] ? topY[idx + gridRes] : Math.max(bottomY[idx], y - maxSkirt);
+            int raw = valid[idx + gridRes] ? topY[idx + gridRes] : (y - maxSkirt);
+            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
         }
         if (southNbr != null) {
             int nY = southNbr.sampleNorth(gx, gridRes);
-            if (nY != Integer.MIN_VALUE) return nY;
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
         }
-        return Math.max(bottomY[idx], y - maxSkirt);
+        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
     }
 
     private static int resolveNorthNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid,
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
             TileBorderHeights northNbr, int y, int maxSkirt) {
         int idx = gz * gridRes + gx;
         if (gz - 1 >= 0) {
-            return valid[idx - gridRes] ? topY[idx - gridRes] : Math.max(bottomY[idx], y - maxSkirt);
+            int raw = valid[idx - gridRes] ? topY[idx - gridRes] : (y - maxSkirt);
+            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
         }
         if (northNbr != null) {
             int nY = northNbr.sampleSouth(gx, gridRes);
-            if (nY != Integer.MIN_VALUE) return nY;
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
         }
-        return Math.max(bottomY[idx], y - maxSkirt);
+        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
     }
 
     private static int resolveEastNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid,
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
             TileBorderHeights eastNbr, int y, int maxSkirt) {
         int idx = gz * gridRes + gx;
         if (gx + 1 < gridRes) {
-            return valid[idx + 1] ? topY[idx + 1] : Math.max(bottomY[idx], y - maxSkirt);
+            int raw = valid[idx + 1] ? topY[idx + 1] : (y - maxSkirt);
+            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
         }
         if (eastNbr != null) {
             int nY = eastNbr.sampleWest(gz, gridRes);
-            if (nY != Integer.MIN_VALUE) return nY;
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
         }
-        return Math.max(bottomY[idx], y - maxSkirt);
+        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
     }
 
     private static int resolveWestNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid,
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
             TileBorderHeights westNbr, int y, int maxSkirt) {
         int idx = gz * gridRes + gx;
         if (gx - 1 >= 0) {
-            return valid[idx - 1] ? topY[idx - 1] : Math.max(bottomY[idx], y - maxSkirt);
+            int raw = valid[idx - 1] ? topY[idx - 1] : (y - maxSkirt);
+            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
         }
         if (westNbr != null) {
             int nY = westNbr.sampleEast(gz, gridRes);
-            if (nY != Integer.MIN_VALUE) return nY;
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
         }
-        return Math.max(bottomY[idx], y - maxSkirt);
+        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
     }
 
     /**
-     * Rank #1 + #5 + #7: Direct DH `FullDataToRenderDataTransformer -> ColumnRenderSource` sampler.
-     * - Gives DH's exact linear-sRGB texture-averaged biome colors, snow/foliage cleanup & cave culling.
-     * - Computes Beer-Lambert depth-tinted water (`1 - exp(-depth * 0.22)`) over underlying seabed slices (#5).
-     * - Captures multi-slice Layer 1 surfaces (trees over grass, bridges, overhangs, Nether ceiling + floor) (#1).
-     * - Resolves DH `BlockTextureRegistry` face tile IDs into our 256x256 ratio-encoded atlas (#7).
+     * Rank #1 + #5 + #7 + P3 + B7 + B9:
+     * - Zero-reflection raw `textureSetPaletteIndices` + `texturePalette` + global `setIdToSlotsCache` (eliminates 8-thread global lock storm!)
+     * - 2x2 stratified downsampling (median height, class-separated land/water RGB averaging, footprint max(blockLight) for night glow!)
+     * - Blue-dominant water guard so ice/glaciers/GTNH glass roofs never get crushed by Beer-Lambert navy absorption!
      */
     private int[] trySampleColumnRenderSource(
             Object fullDataProvider,
             Object level,
+            int dim,
             int tier,
             int rx,
             int rz,
@@ -1383,157 +1762,248 @@ public final class DistantHorizonsLodEngine {
             if (ds == null) return null;
 
             crs = mTransformToRenderSource.invoke(null, ds, level);
-            if (crs == null) return null;
+            if (crs == null) return new int[] {0, 0, 1};
 
             int maxSlices = fCrsMaxSlices.getInt(crs);
             int yOffset = fCrsYOffset.getInt(crs);
             Object renderList = fCrsRenderData.get(crs);
-            if (maxSlices <= 0 || renderList == null) return null;
+            if (maxSlices <= 0 || renderList == null) return new int[] {0, 0, 1};
             int listSize = ((Integer) mLongListSize.invoke(renderList)).intValue();
             long[] arr = (long[]) mLongListElements.invoke(renderList);
-            if (arr == null || listSize < 4096 * maxSlices) return null;
+            if (arr == null || listSize < 4096 * maxSlices) return new int[] {0, 0, 1};
 
-            boolean hasTex = false;
-            if (mCrsHasTexIds != null && mCrsGetTexSetId != null && blockTexRegistryAvailable) {
+            // P3: Skip textures completely on T4-T6 (far beyond 175m texDropoff!) & pre-map palette with ZERO per-cell reflection!
+            byte[] texIdxArr = null;
+            byte[] palTopSlots = null;
+            byte[] palSideSlots = null;
+            if (tier <= 3 && blockTexRegistryAvailable && mCrsHasTexIds != null) {
                 try {
-                    hasTex = Boolean.TRUE.equals(mCrsHasTexIds.invoke(crs));
-                } catch (Throwable ignored) {}
+                    if (Boolean.TRUE.equals(mCrsHasTexIds.invoke(crs))
+                            && fCrsTexPaletteIndices != null && fCrsTexPalette != null) {
+                        Object idxList = fCrsTexPaletteIndices.get(crs);
+                        Object palList = fCrsTexPalette.get(crs);
+                        if (idxList != null && palList != null) {
+                            int idxLen = ((Integer) mByteListSize.invoke(idxList)).intValue();
+                            int palLen = ((Integer) mShortListSize.invoke(palList)).intValue();
+                            if (idxLen >= 4096 * maxSlices && palLen > 0) {
+                                texIdxArr = (byte[]) mByteListElements.invoke(idxList);
+                                short[] palSetIds = (short[]) mShortListElements.invoke(palList);
+                                palTopSlots = new byte[palLen];
+                                palSideSlots = new byte[palLen];
+                                for (int p = 0; p < palLen; p++) {
+                                    int packed = resolveSetIdSlotsCached(palSetIds[p] & 0xFFFF);
+                                    palTopSlots[p] = (byte) (packed & 0xFF);
+                                    palSideSlots[p] = (byte) ((packed >>> 8) & 0xFF);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    texIdxArr = null;
+                }
             }
 
             final int dsStep = 64 / gridRes;
-            final int dsHalf = dsStep >> 1;
+            final int q0 = dsStep >> 2;
+            final int q1 = Math.min(dsStep - 1, Math.max(q0, dsStep - 1 - q0));
+            final boolean use2x2 = (dsStep >= 2 && q1 > q0);
             int validCount = 0;
             int queriedCells = 0;
+
+            int[] tapY = new int[4];
+            int[] tapMinY = new int[4];
+            int[] tapRgb = new int[4];
+            int[] tapSky = new int[4];
+            int[] tapBlk = new int[4];
+            int[] tapColBase = new int[4];
+            int[] tapSlice = new int[4];
+            boolean[] tapWater = new boolean[4];
 
             for (int gz = 0; gz < gridRes; gz++) {
                 int wz = baseZ + gz * cell + (cell >> 1);
                 int cz = wz >> 4;
-                int relZ = gz * dsStep + dsHalf;
+                int baseRelZ = gz * dsStep;
                 for (int gx = 0; gx < gridRes; gx++) {
                     int wx = baseX + gx * cell + (cell >> 1);
                     if (wx >= innerMinX && wx < innerMaxX && wz >= innerMinZ && wz < innerMaxZ) {
                         continue;
                     }
                     int cx = wx >> 4;
-                    if (tier == 1 && (nearOcc.contains(packChunkCol(cx, cz)) || isChunkInsideNearRadius(cx, cz))) {
+                    if (tier == 1 && nearOcc.contains(packChunkCol(cx, cz))) {
                         continue;
                     }
                     queriedCells++;
 
-                    int relX = gx * dsStep + dsHalf;
-                    int colBase = ((relX * 64) + relZ) * maxSlices;
+                    int baseRelX = gx * dsStep;
+                    int tapCount = 0;
+                    int maxFootprintBlk = 0;
+                    int taps = use2x2 ? 4 : 1;
 
-                    // Scan slices: find highest slice (opaque or translucent water), highest seabed below water, and Layer 1 sub-surface
-                    int bestMaxY = Integer.MIN_VALUE;
-                    int bestMinY = 0;
-                    int bestRgb = 0;
-                    int bestAlpha = 0;
-                    int bestSky = 15;
-                    int bestBlk = 0;
-                    int bestSlice = -1;
+                    for (int t = 0; t < taps; t++) {
+                        int relX = baseRelX + (use2x2 ? ((t & 1) == 0 ? q0 : q1) : (dsStep >> 1));
+                        int relZ = baseRelZ + (use2x2 ? ((t & 2) == 0 ? q0 : q1) : (dsStep >> 1));
+                        int colBase = ((relX * 64) + relZ) * maxSlices;
 
-                    int seabedMaxY = Integer.MIN_VALUE;
-                    int seabedRgb = 0;
+                        int bestMaxY = Integer.MIN_VALUE;
+                        int bestMinY = 0;
+                        int bestRgb = 0;
+                        int bestAlpha = 0;
+                        int bestSky = 15;
+                        int bestBlk = 0;
+                        int bestSlice = -1;
+                        int seabedMaxY = Integer.MIN_VALUE;
+                        int seabedRgb = 0;
 
-                    for (int s = 0; s < maxSlices; s++) {
-                        long dp = arr[colBase + s];
-                        if (dp == 0L) continue;
-                        int a4 = (int) ((dp >>> 56) & 0xFL);
-                        if (a4 == 0) continue;
-                        int maxY = (int) ((dp >>> 20) & 0xFFFL) + yOffset;
-                        int minY = (int) ((dp >>> 8) & 0xFFFL) + yOffset;
-                        if (maxY <= minY) continue;
-                        int r = (int) ((dp >>> 48) & 0xFFL);
-                        int g = (int) ((dp >>> 40) & 0xFFL);
-                        int b = (int) ((dp >>> 32) & 0xFFL);
-                        int rgb = (r << 16) | (g << 8) | b;
-                        if (maxY > bestMaxY) {
-                            // Demote previous opaque top to seabed candidate if a translucent slice sits above it
-                            if (bestAlpha == 15 && bestMaxY > seabedMaxY) {
-                                seabedMaxY = bestMaxY;
-                                seabedRgb = bestRgb;
+                        for (int s = 0; s < maxSlices; s++) {
+                            long dp = arr[colBase + s];
+                            if (dp == 0L) continue;
+                            int a4 = (int) ((dp >>> 56) & 0xFL);
+                            if (a4 == 0) continue;
+                            int maxY = (int) ((dp >>> 20) & 0xFFFL) + yOffset;
+                            int minY = (int) ((dp >>> 8) & 0xFFFL) + yOffset;
+                            if (maxY <= minY) continue;
+                            int r = (int) ((dp >>> 48) & 0xFFL);
+                            int g = (int) ((dp >>> 40) & 0xFFL);
+                            int b = (int) ((dp >>> 32) & 0xFFL);
+                            int blk = (int) ((dp >>> 4) & 0xFL);
+                            int rgb = (r << 16) | (g << 8) | b;
+                            if (maxY > bestMaxY) {
+                                if (bestAlpha == 15 && bestMaxY > seabedMaxY) {
+                                    seabedMaxY = bestMaxY;
+                                    seabedRgb = bestRgb;
+                                }
+                                bestMaxY = maxY;
+                                bestMinY = minY;
+                                bestRgb = rgb;
+                                bestAlpha = a4;
+                                bestSky = (int) (dp & 0xFL);
+                                bestBlk = blk;
+                                bestSlice = s;
+                            } else if (a4 == 15 && maxY > seabedMaxY) {
+                                seabedMaxY = maxY;
+                                seabedRgb = rgb;
                             }
-                            bestMaxY = maxY;
-                            bestMinY = minY;
-                            bestRgb = rgb;
-                            bestAlpha = a4;
-                            bestSky = (int) (dp & 0xFL);
-                            bestBlk = (int) ((dp >>> 4) & 0xFL);
-                            bestSlice = s;
-                        } else if (a4 == 15 && maxY > seabedMaxY) {
-                            seabedMaxY = maxY;
-                            seabedRgb = rgb;
                         }
-                    }
+                        if (bestSlice < 0) continue;
+                        // Only take blockLight from the top visible surface slice (never bleed underground lava through hills!)
+                        if (bestBlk > maxFootprintBlk) maxFootprintBlk = bestBlk;
 
-                    if (bestSlice < 0) continue;
-
-                    int idx = gz * gridRes + gx;
-                    boolean isWater = (bestAlpha > 0 && bestAlpha < 15);
-                    int finalRgb = bestRgb;
-                    if (isWater && seabedMaxY != Integer.MIN_VALUE && seabedMaxY < bestMaxY) {
-                        // Rank #5: Beer-Lambert exponential water depth absorption over seabed!
-                        int waterDepth = Math.max(1, bestMaxY - seabedMaxY);
-                        float t = 1.0f - (float) Math.exp(-waterDepth * 0.22);
                         int wr = (bestRgb >> 16) & 0xFF;
                         int wg = (bestRgb >> 8) & 0xFF;
                         int wb = bestRgb & 0xFF;
-                        int sr = (seabedRgb >> 16) & 0xFF;
-                        int sg = (seabedRgb >> 8) & 0xFF;
-                        int sb = seabedRgb & 0xFF;
-                        // Shallow: 55% seabed + 45% water tint; Deep: rich deep-ocean water absorption
-                        float shallowR = sr * 0.52f + wr * 0.48f;
-                        float shallowG = sg * 0.52f + wg * 0.48f;
-                        float shallowB = sb * 0.50f + wb * 0.50f;
-                        float deepR = wr * 0.44f;
-                        float deepG = wg * 0.62f;
-                        float deepB = Math.min(255.0f, wb * 0.90f);
-                        int fr = clampByte(Math.round(shallowR + (deepR - shallowR) * t));
-                        int fg = clampByte(Math.round(shallowG + (deepG - shallowG) * t));
-                        int fb = clampByte(Math.round(shallowB + (deepB - shallowB) * t));
-                        finalRgb = (fr << 16) | (fg << 8) | fb;
+                        // B9 fix: blue-dominant liquid guard prevents ice/glaciers/glass roofs from being tinted as ocean water!
+                        boolean isWater = (bestAlpha > 0 && bestAlpha < 15 && wb > wr + 10 && wb >= wg - 5);
+                        int finalRgb = bestRgb;
+                        if (isWater && seabedMaxY != Integer.MIN_VALUE && seabedMaxY < bestMaxY) {
+                            int waterDepth = Math.max(1, bestMaxY - seabedMaxY);
+                            float absorb = 1.0f - (float) Math.exp(-waterDepth * 0.22);
+                            int sr = (seabedRgb >> 16) & 0xFF;
+                            int sg = (seabedRgb >> 8) & 0xFF;
+                            int sb = seabedRgb & 0xFF;
+                            float shallowR = sr * 0.52f + wr * 0.48f;
+                            float shallowG = sg * 0.52f + wg * 0.48f;
+                            float shallowB = sb * 0.50f + wb * 0.50f;
+                            float deepR = wr * 0.44f;
+                            float deepG = wg * 0.62f;
+                            float deepB = Math.min(255.0f, wb * 0.90f);
+                            int fr = clampByte(Math.round(shallowR + (deepR - shallowR) * absorb));
+                            int fg = clampByte(Math.round(shallowG + (deepG - shallowG) * absorb));
+                            int fb = clampByte(Math.round(shallowB + (deepB - shallowB) * absorb));
+                            finalRgb = (fr << 16) | (fg << 8) | fb;
+                        }
+
+                        tapY[tapCount] = bestMaxY;
+                        tapMinY[tapCount] = bestMinY;
+                        tapRgb[tapCount] = finalRgb;
+                        tapSky[tapCount] = bestSky;
+                        tapBlk[tapCount] = bestBlk;
+                        tapColBase[tapCount] = colBase;
+                        tapSlice[tapCount] = bestSlice;
+                        tapWater[tapCount] = isWater;
+                        tapCount++;
                     }
 
-                    int qr = ((finalRgb >> 16) & 0xFF) & 0xFC;
-                    int qg = ((finalRgb >> 8) & 0xFF) & 0xFC;
-                    int qb2 = (finalRgb & 0xFF) & 0xFC;
+                    if (tapCount == 0) continue;
 
-                    topY[idx] = bestMaxY;
-                    bottomY[idx] = Math.min(bestMinY, bestMaxY - 1);
-                    rgbGrid[idx] = (qr << 16) | (qg << 8) | qb2;
-                    skyGrid[idx] = (byte) bestSky;
-                    blkGrid[idx] = (byte) bestBlk;
-                    waterGrid[idx] = isWater;
+                    // Pick median-height representative tap (kills 1-block spikes while preserving hills & rivers!)
+                    int rep = 0;
+                    if (tapCount >= 3) {
+                        int bestRankDiff = Integer.MAX_VALUE;
+                        int targetRank = tapCount / 2;
+                        for (int a = 0; a < tapCount; a++) {
+                            int less = 0;
+                            for (int b = 0; b < tapCount; b++) {
+                                if (tapY[b] < tapY[a] || (tapY[b] == tapY[a] && b < a)) less++;
+                            }
+                            int diff = Math.abs(less - targetRank);
+                            if (diff < bestRankDiff) {
+                                bestRankDiff = diff;
+                                rep = a;
+                            }
+                        }
+                    }
+
+                    boolean repWater = tapWater[rep];
+                    int sumR = 0, sumG = 0, sumB = 0, sumSky = 0, sameClassCount = 0;
+                    for (int a = 0; a < tapCount; a++) {
+                        if (tapWater[a] == repWater) {
+                            int c = tapRgb[a];
+                            sumR += (c >> 16) & 0xFF;
+                            sumG += (c >> 8) & 0xFF;
+                            sumB += c & 0xFF;
+                            sumSky += tapSky[a];
+                            sameClassCount++;
+                        }
+                    }
+                    int avgR = sumR / sameClassCount;
+                    int avgG = sumG / sameClassCount;
+                    int avgB = sumB / sameClassCount;
+                    int avgSky = sumSky / sameClassCount;
+
+                    int idx = gz * gridRes + gx;
+                    topY[idx] = tapY[rep];
+                    bottomY[idx] = Math.min(tapMinY[rep], tapY[rep] - 1);
+                    rgbGrid[idx] = (avgR << 16) | (avgG << 8) | avgB;
+                    skyGrid[idx] = (byte) avgSky;
+                    blkGrid[idx] = (byte) maxFootprintBlk;
+                    waterGrid[idx] = repWater;
                     valid[idx] = true;
                     validCount++;
 
-                    if (hasTex && !isWater) {
-                        resolveSliceAtlasSlots(crs, relX, relZ, bestSlice, topTexGrid, sideTexGrid, idx);
+                    if (texIdxArr != null && !repWater) {
+                        int palIdx = texIdxArr[tapColBase[rep] + tapSlice[rep]] & 0xFF;
+                        if (palIdx < palTopSlots.length) {
+                            topTexGrid[idx] = palTopSlots[palIdx];
+                            sideTexGrid[idx] = palSideSlots[palIdx];
+                        }
                     }
 
-                    // Rank #1 Multi-Slice Layer 1: capture opaque sub-surface beneath trees/bridges/Nether ceiling (gap >= 3)
-                    if (!isWater && maxSlices > 1) {
+                    // Rank #1 Multi-Slice Layer 1 (restricted to T1-2 Overworld / T1-3 Nether)
+                    if (subValid != null && !repWater && maxSlices > 1) {
+                        int repColBase = tapColBase[rep];
+                        int repSlice = tapSlice[rep];
+                        int repMinY = tapMinY[rep];
                         int bestSubMaxY = Integer.MIN_VALUE;
                         int bestSubRgb = 0;
                         int bestSubSky = 15;
                         int bestSubBlk = 0;
                         int bestSubSlice = -1;
                         for (int s = 0; s < maxSlices; s++) {
-                            if (s == bestSlice) continue;
-                            long dp = arr[colBase + s];
+                            if (s == repSlice) continue;
+                            long dp = arr[repColBase + s];
                             if (dp == 0L) continue;
                             int a4 = (int) ((dp >>> 56) & 0xFL);
                             if (a4 < 15) continue;
                             int sMaxY = (int) ((dp >>> 20) & 0xFFFL) + yOffset;
                             int sMinY = (int) ((dp >>> 8) & 0xFFFL) + yOffset;
                             if (sMaxY <= sMinY) continue;
-                            if (bestMinY - sMaxY < 3) continue;
+                            if (repMinY - sMaxY < 3) continue;
                             if (sMaxY > bestSubMaxY) {
                                 bestSubMaxY = sMaxY;
                                 int r = (int) ((dp >>> 48) & 0xFFL);
                                 int g = (int) ((dp >>> 40) & 0xFFL);
                                 int b = (int) ((dp >>> 32) & 0xFFL);
-                                bestSubRgb = ((r & 0xFC) << 16) | ((g & 0xFC) << 8) | (b & 0xFC);
+                                bestSubRgb = (r << 16) | (g << 8) | b;
                                 bestSubSky = (int) (dp & 0xFL);
                                 bestSubBlk = (int) ((dp >>> 4) & 0xFL);
                                 bestSubSlice = s;
@@ -1545,14 +2015,17 @@ public final class DistantHorizonsLodEngine {
                             subSky[idx] = (byte) bestSubSky;
                             subBlk[idx] = (byte) bestSubBlk;
                             subValid[idx] = true;
-                            if (hasTex) {
-                                resolveSliceAtlasSlots(crs, relX, relZ, bestSubSlice, subTopTex, null, idx);
+                            if (texIdxArr != null) {
+                                int palIdx = texIdxArr[repColBase + bestSubSlice] & 0xFF;
+                                if (palIdx < palTopSlots.length) {
+                                    subTopTex[idx] = palTopSlots[palIdx];
+                                }
                             }
                         }
                     }
                 }
             }
-            return new int[] {validCount, queriedCells};
+            return new int[] {validCount, queriedCells, 1};
         } catch (Throwable ignored) {
             return null;
         } finally {
@@ -1569,36 +2042,43 @@ public final class DistantHorizonsLodEngine {
         }
     }
 
-    private void resolveSliceAtlasSlots(
-            Object crs, int relX, int relZ, int slice, byte[] topOut, byte[] sideOut, int idx) {
+    /**
+     * P3 fix: Lock-free cached lookup mapping DH `textureSetId` -> `(topAtlasSlot | (sideAtlasSlot << 8))`.
+     * Invokes synchronized `BlockTextureRegistry.getFaceTileIds` at most ONCE per unique block type per dimension!
+     */
+    private int resolveSetIdSlotsCached(int setId) {
+        if (setId <= 0 || !blockTexRegistryAvailable) return 0;
+        Integer cached = setIdToSlotsCache.get(setId);
+        if (cached != null) return cached.intValue();
+        int topSlot = 0;
+        int sideSlot = 0;
         try {
-            int setId = ((Number) mCrsGetTexSetId.invoke(crs, relX, relZ, slice)).intValue();
-            if (setId <= 0) return;
             short[] faceIds = (short[]) mTexRegGetFaceTileIds.invoke(blockTexRegistryInstance, setId);
-            if (faceIds == null || faceIds.length < 3) return;
-            // EDhDirection.faceIndex: 0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST
-            int upDhId = faceIds[1] & 0xFFFF;
-            if (topOut != null && upDhId > 0) {
-                topOut[idx] = (byte) dhAtlasPacker.registerDhTile(upDhId, blockTexRegistryInstance, fTexRegPixels);
-            }
-            if (sideOut != null) {
+            if (faceIds != null && faceIds.length >= 3) {
+                int upDhId = faceIds[1] & 0xFFFF;
+                if (upDhId > 0) {
+                    topSlot = dhAtlasPacker.registerDhTile(upDhId, blockTexRegistryInstance, fTexRegPixels);
+                }
                 int sideDhId = faceIds[2] & 0xFFFF;
                 if (sideDhId <= 0) sideDhId = upDhId;
                 if (sideDhId > 0) {
-                    sideOut[idx] = (byte) dhAtlasPacker.registerDhTile(sideDhId, blockTexRegistryInstance, fTexRegPixels);
+                    sideSlot = dhAtlasPacker.registerDhTile(sideDhId, blockTexRegistryInstance, fTexRegPixels);
                 }
             }
         } catch (Throwable ignored) {}
+        int packed = (topSlot & 0xFF) | ((sideSlot & 0xFF) << 8);
+        setIdToSlotsCache.put(setId, packed);
+        return packed;
     }
 
     /**
-     * Adaptive per-tier grid resolution (every value divides 64 cleanly for FullDataSourceV2):
-     * - High: Tier 1 gets 32x32 (2-block sharp close horizon!), Tiers 2-4 stay 16x16 (avoids 450k sub-pixel far tris!)
+     * Per-tier grid resolution (every value divides 64 cleanly for FullDataSourceV2 / ColumnRenderSource):
+     * - High: ALL tiers (T1..T4) get full 32x32 detail so every DH chunk across the entire horizon upgrades cleanly!
      * - Fast: Tiers 1-3 get 16x16, Tier 4 (1-2.3 km away) gets 8x8 for maximum Vision Pro 90 fps headroom!
      */
     private static int resolveGridRes(int tier, boolean highQuality) {
         if (highQuality) {
-            return (tier == 1) ? GRID_RES_HIGH : GRID_RES_FAST;
+            return GRID_RES_HIGH;
         }
         return (tier >= 4) ? 8 : GRID_RES_FAST;
     }
@@ -1665,7 +2145,7 @@ public final class DistantHorizonsLodEngine {
                         continue;
                     }
                     int cx = wx >> 4;
-                    if (tier == 1 && (nearOcc.contains(packChunkCol(cx, cz)) || isChunkInsideNearRadius(cx, cz))) {
+                    if (tier == 1 && nearOcc.contains(packChunkCol(cx, cz))) {
                         continue;
                     }
                     queriedCells++;
@@ -2016,13 +2496,44 @@ public final class DistantHorizonsLodEngine {
             quadCount++;
         }
 
+        /**
+         * B10: Emits a cliff skirt quad with free Gouraud contact AO (0.80x on bottom vertices v1 & v2).
+         * Zero extra wire bytes, zero extra triangles, zero shader cost!
+         */
+        void addSkirtQuad(
+                int x0, int y0, int z0,
+                int x1, int y1, int z1,
+                int x2, int y2, int z2,
+                int x3, int y3, int z3,
+                int flags, int rgb, int texTileId, int packedLight) {
+            ensureBytes(bytePos + 48);
+            int ir = (rgb >> 16) & 0xFF;
+            int ig = (rgb >> 8) & 0xFF;
+            int ib = rgb & 0xFF;
+            byte rTop = (byte) ir;
+            byte gTop = (byte) ig;
+            byte bTop = (byte) ib;
+            byte rBot = (byte) ((ir * 4) / 5);
+            byte gBot = (byte) ((ig * 4) / 5);
+            byte bBot = (byte) ((ib * 4) / 5);
+            byte t = (byte) (texTileId & 0xFF);
+            byte pl = (byte) (packedLight & 0xFF);
+            byte fl = (byte) flags;
+            putVert(x0, y0, z0, rTop, gTop, bTop, t, pl, fl);
+            putVert(x1, y1, z1, rBot, gBot, bBot, t, pl, fl);
+            putVert(x2, y2, z2, rBot, gBot, bBot, t, pl, fl);
+            putVert(x3, y3, z3, rTop, gTop, bTop, t, pl, fl);
+            quadCount++;
+        }
+
         private void putVert(int x, int y, int z, byte r, byte g, byte b, byte t, byte pl, byte flags) {
+            int cy = y < -32768 ? -32768 : (y > 32767 ? 32767 : y);
             byte[] dst = this.rawBytes;
             int p = this.bytePos;
             dst[p] = (byte) (x & 0xFF);
             dst[p + 1] = (byte) ((x >> 8) & 0xFF);
-            dst[p + 2] = (byte) (y & 0xFF);
-            dst[p + 3] = (byte) ((y >> 8) & 0xFF);
+            dst[p + 2] = (byte) (cy & 0xFF);
+            dst[p + 3] = (byte) ((cy >> 8) & 0xFF);
             dst[p + 4] = (byte) (z & 0xFF);
             dst[p + 5] = (byte) ((z >> 8) & 0xFF);
             dst[p + 6] = r;
@@ -2041,23 +2552,35 @@ public final class DistantHorizonsLodEngine {
     }
 
     /**
-     * Rank #7: Packs up to 255 unique DH `BlockTextureRegistry` 16x16 ratio-encoded tiles into a 256x256 RGBA8 PNG.
-     * Slot 0 is prefilled with neutral `(128, 128, 128, 255)` (= 1.0x multiplier in `StockDhLod`).
+     * Rank #7 + P11 + H4: Packs up to 255 unique DH `BlockTextureRegistry` 16x16 ratio-encoded tiles into a 256x256 RGB24 PNG.
+     * - `TYPE_INT_RGB` drops unused alpha (-25% raw data, faster PNG encode)
+     * - Skips near-flat low-variance tiles (saving precious slots for high-contrast modded blocks!)
+     * - Resets cleanly on dimension change (`reset()`) so Nether/End/Space never starve!
      */
     private static final class DhBlockAtlasPacker {
-        private final BufferedImage atlasImage = new BufferedImage(256, 256, BufferedImage.TYPE_INT_ARGB);
+        private final BufferedImage atlasImage = new BufferedImage(256, 256, BufferedImage.TYPE_INT_RGB);
         private final Map<Integer, Integer> dhTileToSlot = new ConcurrentHashMap<>();
         private final AtomicInteger version = new AtomicInteger(0);
-        private int nextSlot = 1;
+        private volatile int nextSlot = 1;
 
         DhBlockAtlasPacker() {
-            // Prefill entire 256x256 image with neutral (128, 128, 128, 255) so slot 0 and unused slots are 1.0x identity
-            int neutralArgb = (0xFF << 24) | (128 << 16) | (128 << 8) | 128;
+            fillNeutral();
+        }
+
+        private void fillNeutral() {
+            int neutralRgb = (128 << 16) | (128 << 8) | 128;
             for (int y = 0; y < 256; y++) {
                 for (int x = 0; x < 256; x++) {
-                    atlasImage.setRGB(x, y, neutralArgb);
+                    atlasImage.setRGB(x, y, neutralRgb);
                 }
             }
+        }
+
+        synchronized void reset() {
+            dhTileToSlot.clear();
+            nextSlot = 1;
+            version.set(0);
+            fillNeutral();
         }
 
         int getVersion() {
@@ -2087,6 +2610,23 @@ public final class DistantHorizonsLodEngine {
             }
             if (tileBytes == null || tileBytes.length < 1024) return 0;
 
+            // Skip near-flat ratio tiles (all pixels within +-4 of neutral 128) so GTNH modded blocks keep atlas slots!
+            int maxDev = 0;
+            for (int off = 0; off < 1024; off += 4) {
+                int dr = Math.abs((tileBytes[off] & 0xFF) - 128);
+                int dg = Math.abs((tileBytes[off + 1] & 0xFF) - 128);
+                int db = Math.abs((tileBytes[off + 2] & 0xFF) - 128);
+                int d = Math.max(dr, Math.max(dg, db));
+                if (d > maxDev) {
+                    maxDev = d;
+                    if (maxDev >= 5) break;
+                }
+            }
+            if (maxDev < 5) {
+                dhTileToSlot.put(dhTileId, 0);
+                return 0;
+            }
+
             synchronized (this) {
                 existing = dhTileToSlot.get(dhTileId);
                 if (existing != null) return existing.intValue();
@@ -2100,9 +2640,8 @@ public final class DistantHorizonsLodEngine {
                         int r = tileBytes[off] & 0xFF;
                         int g = tileBytes[off + 1] & 0xFF;
                         int b = tileBytes[off + 2] & 0xFF;
-                        int a = tileBytes[off + 3] & 0xFF;
-                        int argb = (a << 24) | (r << 16) | (g << 8) | b;
-                        atlasImage.setRGB(tileX + tx, tileY + ty, argb);
+                        int rgb = (r << 16) | (g << 8) | b;
+                        atlasImage.setRGB(tileX + tx, tileY + ty, rgb);
                     }
                 }
                 dhTileToSlot.put(dhTileId, slot);
@@ -2149,13 +2688,15 @@ public final class DistantHorizonsLodEngine {
         return (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
     }
 
+    /**
+     * Exact collision-free 64-bit bijection: 4b tier (0..15) | 16b dim | 22b rx | 22b rz.
+     * Avoids FNV-1a algebraic collisions (e.g. sign-extended -2 == negation on odd states causing (-2,0)==(0,-2)!).
+     */
     private static long packTileKey(int dim, int tier, int rx, int rz) {
-        long h = 1469598103934665603L;
-        h = (h ^ dim) * 1099511628211L;
-        h = (h ^ tier) * 1099511628211L;
-        h = (h ^ rx) * 1099511628211L;
-        h = (h ^ rz) * 1099511628211L;
-        return h;
+        return (((long) (tier & 0xF)) << 60)
+                | (((long) (dim & 0xFFFF)) << 44)
+                | (((long) (rx & 0x3FFFFF)) << 22)
+                | ((long) (rz & 0x3FFFFF));
     }
 
     private static final class MeshBuilder {

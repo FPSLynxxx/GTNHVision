@@ -5,7 +5,6 @@ import SwiftUI
 struct ControlPanelView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
-    @EnvironmentObject private var profiler: PerfProfiler
     @EnvironmentObject private var windowManager: SpatialWindowManager
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -55,9 +54,7 @@ struct ControlPanelView: View {
                     .lineLimit(1)
             }
             Spacer()
-            Text(String(format: "%.0f fps · %.0f MB", profiler.fps, profiler.rssMB))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(Color.secondary)
+            ControlPerfBadgeView()
         }
     }
 
@@ -694,7 +691,7 @@ struct ControlPanelView: View {
                             .foregroundStyle(sceneManager.dhLodEnabled ? Color.cyan : Color.secondary)
                     }
 
-                    HStack(spacing: 6) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
                         ForEach(DhDistancePreset.allCases) { preset in
                             let active = sceneManager.dhDistancePreset == preset
                             Button {
@@ -750,6 +747,26 @@ struct ControlPanelView: View {
                                 .tint(active ? Color.mint : Color.gray.opacity(0.32))
                                 .hoverEffect(.highlight)
                             }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("DH Horizon Fog")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.secondary)
+                            Spacer()
+                            Button {
+                                sceneManager.dhFogEnabled.toggle()
+                            } label: {
+                                Text(sceneManager.dhFogEnabled ? "Fog: On" : "Fog: Off")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(sceneManager.dhFogEnabled ? Color.black : Color.white)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 34)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .tint(sceneManager.dhFogEnabled ? Color.cyan : Color.gray.opacity(0.32))
+                            .hoverEffect(.highlight)
                         }
                     }
                 }
@@ -883,5 +900,16 @@ struct ControlPanelView: View {
                 }
             }
         }
+    }
+}
+
+/// Isolated 1 Hz perf readout so `PerfProfiler` ticks never re-render the full 900-line `ControlPanelView` ScrollView!
+private struct ControlPerfBadgeView: View {
+    @EnvironmentObject private var profiler: PerfProfiler
+
+    var body: some View {
+        Text(String(format: "%.0f fps · %.0f MB", profiler.fps, profiler.rssMB))
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(Color.secondary)
     }
 }

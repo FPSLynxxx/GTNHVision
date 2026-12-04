@@ -227,6 +227,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (mc == null || mc.theWorld == null || mc.thePlayer == null) {
             detachWorldAccess();
             waila.cancel();
+            dhLodEngine.onDimensionChanged(wsServer);
             if (atlasExported) {
                 atlasExported = false;
                 atlasPacker.reset();
@@ -273,7 +274,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         }
 
         if (!wsServer.hasClients()) {
-            hadClients = false;
+            if (hadClients) {
+                hadClients = false;
+                dhLodEngine.onAllClientsDisconnected();
+            }
             waila.cancel();
             // Background pre-warm DH LOD cache while playing so entering 1:1 on Vision Pro is instant (<150ms)!
             if (tickCounter % 40 == 0) {
@@ -419,8 +423,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         }
 
         // 5. Phase 3 Distant Horizons multi-ring LOD streaming (strictly off-tick; active ONLY in 1:1 Immersive mode!)
-        if (justConnected && dhLodEngine.isDhEnabled()) {
-            dhLodEngine.replayCachedTiles(wsServer);
+        if (justConnected) {
+            dhLodEngine.sendBlockAtlasIfPresent(wsServer);
+            if (dhLodEngine.isDhEnabled()) {
+                dhLodEngine.replayCachedTiles(wsServer);
+            }
         }
         dhLodEngine.onClientTick(mc.theWorld, dim, ax, az, chunkRadius, loadedSubchunks, wsServer);
         if (!dhLodEngine.isDhEnabled() && tickCounter % 40 == 0) {

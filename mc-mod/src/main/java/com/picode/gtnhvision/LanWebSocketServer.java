@@ -34,7 +34,7 @@ public final class LanWebSocketServer {
     private static final int MAX_INCOMING_FRAME_BYTES = 1024 * 1024; // 1 MB max client->server frame
     private static final int MAX_HEADER_LINES = 64;
     private static final int MAX_LINE_LENGTH = 4096;
-    private static final int OUTBOUND_QUEUE_CAPACITY = 2048;
+    private static final int OUTBOUND_QUEUE_CAPACITY = 8192;
     private static final long MAX_TELEMETRY_LOG_BYTES = 10L * 1024L * 1024L;
 
     private final int port;
@@ -101,7 +101,9 @@ public final class LanWebSocketServer {
 
     public void setHelloAtlas(byte[] frame) {
         this.cachedHelloAtlas = frame;
-        broadcast(frame);
+        for (ClientSession c : clients) {
+            c.sendPriorityBinary(frame);
+        }
     }
 
     public void putAndBroadcastSubchunk(String key, byte[] frame) {
@@ -304,12 +306,20 @@ public final class LanWebSocketServer {
 
         private void writeLoop() {
             try {
+                int unflushedBytes = 0;
                 while (!closed.get() && !socket.isClosed()) {
                     OutboundFrame frame = outbound.take();
                     if (frame.poison) {
                         break;
                     }
                     sendRawFrame(frame.opcode, frame.payload);
+                    unflushedBytes += frame.payload.length;
+                    if (outbound.isEmpty() || unflushedBytes >= 32768) {
+                        if (out != null && !socket.isClosed()) {
+                            out.flush();
+                        }
+                        unflushedBytes = 0;
+                    }
                 }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
@@ -322,6 +332,10 @@ public final class LanWebSocketServer {
 
         void sendBinary(byte[] payload) {
             enqueueFrame(0x02, payload, false);
+        }
+
+        void sendPriorityBinary(byte[] payload) {
+            enqueueFrame(0x02, payload, true);
         }
 
         private void enqueueFrame(int opcode, byte[] payload, boolean mustDeliver) {
@@ -362,7 +376,6 @@ public final class LanWebSocketServer {
                 }
             }
             out.write(payload);
-            out.flush();
         }
 
         void close() {

@@ -178,10 +178,13 @@ struct DioramaView: View {
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
-                dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
-                let assigned = dashboardStore.allAssignedBlockCoords
-                if !assigned.isEmpty {
-                    bridge.sendWidgetPoll(coords: assigned)
+                let hasOpenDash = windowManager.visibleWindows.contains { $0.kind == .dashboards }
+                if hasOpenDash {
+                    dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
+                    let assigned = dashboardStore.allAssignedBlockCoords
+                    if !assigned.isEmpty {
+                        bridge.sendWidgetPoll(coords: assigned)
+                    }
                 }
                 windowManager.pollNextLivePinnedWaila(using: bridge)
             }
