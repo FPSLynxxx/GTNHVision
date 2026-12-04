@@ -338,8 +338,16 @@ final class BridgeClient: ObservableObject {
                 }
             }
         case .dhLodTileMesh:
-            // Decode Phase 3 Distant Horizons regional LOD tile on the FIFO background queue
+            // Decode either the 256x256 DH ratio-encoded block texture atlas (tier == 0xFF) or a DH regional LOD tile
             wireDecodeQueue.async { [weak self] in
+                if let atlasPng = WireDecoder.decodeDhBlockAtlas(payload) {
+                    guard let uiImg = UIImage(data: atlasPng), let cgImg = uiImg.cgImage else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.connectionGen == gen else { return }
+                        self.sceneManager.installDhBlockAtlas(cgImage: cgImg)
+                    }
+                    return
+                }
                 guard let packet = WireDecoder.decodeDhLodTileMesh(payload) else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionGen == gen else { return }

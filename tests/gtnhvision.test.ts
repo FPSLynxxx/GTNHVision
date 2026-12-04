@@ -747,4 +747,60 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(cpSwift).toContain("Pin Base");
     expect(capJava).toContain("pinBaseAnchor");
   });
+
+  test("All 7 Distant Horizons LOD upgrades: ColumnRenderSource, Micro-Noise, Compact Quads, Exp2+Valley Fog, Beer-Lambert Water, Border Cache & Ratio Atlas", () => {
+    const dhJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "DistantHorizonsLodEngine.java"), "utf8");
+    const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
+    const wireSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WireProtocol.swift"), "utf8");
+    const bridgeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "BridgeClient.swift"), "utf8");
+    const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
+
+    // #1 FullDataToRenderDataTransformer -> ColumnRenderSource + Multi-Slice Layer 1
+    expect(dhJava).toContain("FullDataToRenderDataTransformer");
+    expect(dhJava).toContain("ColumnRenderSource");
+    expect(dhJava).toContain("trySampleColumnRenderSource");
+    expect(dhJava).toContain("subValid");
+
+    // #2 World-Locked Procedural Block Micro-Noise + Luminance Bell Curve (ZERO unsupported MaterialX nodes!)
+    expect(usda).toContain("inputs:worldOriginOffset");
+    expect(usda).toContain("inputs:noiseIntensity");
+    expect(usda).toContain("inputs:noiseDropoff");
+    expect(usda).toContain('info:id = "ND_sin_float"');
+    expect(usda).toContain('info:id = "ND_floor_vector3"');
+    expect(usda).not.toContain("ND_cellnoise3d_float");
+    expect(usda).not.toContain("ND_modulo_float");
+
+    // #3 12-Byte/Vert Compact Quad Stream (indexCount high bit) + Live Sky/Block Light Split
+    expect(dhJava).toContain("DH_COMPACT_QUAD_FLAG = 0x80000000");
+    expect(dhJava).toContain("encodeDhLodCompactQuads");
+    expect(wireSwift).toContain("dhCompactQuadFlag: UInt32 = 0x8000_0000");
+    expect(usda).toContain("EffectiveLight");
+
+    // #4 Horizontal Exp^2 Fog + Valley Height Fog (INVERSE_MULTIPLY)
+    expect(usda).toContain('info:id = "ND_exp_float"');
+    expect(usda).toContain("inputs:heightFogBaseY");
+    expect(usda).toContain("inputs:heightFogStrength");
+    expect(usda).toContain("ValleyFog");
+
+    // #5 Beer-Lambert Depth-Tinted Water + Vanilla Directional Shading
+    expect(dhJava).toContain("Math.exp(-waterDepth * 0.22)");
+    expect(wireSwift).toContain("let dirShades: [Float] = [1.0, 0.5, 0.8, 0.8, 0.6, 0.6]");
+
+    // #6 Cross-Tile Border Height Cache + 0.01m Micro-Offset Flags
+    expect(dhJava).toContain("TileBorderHeights");
+    expect(dhJava).toContain("tileBorderCache");
+    expect(wireSwift).toContain("microX == 1 ? 0.01");
+
+    // #7 DH BlockTextureRegistry Ratio-Encoded 16x16 Texture Atlas (tier=0xFF, linear .raw TextureResource!)
+    expect(dhJava).toContain("BlockTextureRegistry");
+    expect(dhJava).toContain("DH_ATLAS_TIER_MARKER = 0xFF");
+    expect(dhJava).toContain("DhBlockAtlasPacker");
+    expect(dhJava).toContain("encodeDhBlockAtlasFrame");
+    expect(usda).toContain("asset inputs:dhAtlasTex = @@");
+    expect(wireSwift).toContain("static func decodeDhBlockAtlas");
+    expect(bridgeSwift).toContain("installDhBlockAtlas(cgImage:");
+    expect(smSwift).toContain("func installDhBlockAtlas(cgImage:");
+    expect(smSwift).toContain("semantic: .raw");
+    expect(smSwift).toContain(".init(semantic: .uv1, format: .float2, offset: 24)");
+  });
 });

@@ -33,17 +33,25 @@ private struct StockMinecraftVertex {
     ]
 }
 
-/// Ultra-compact 16-byte normal-less vertex layout for Phase 3 Distant Horizons far-field LOD rings (`StockDhLod`).
-/// `StockDhLod` is unlit with directional face shading pre-baked into `colorRGBA`, cutting GPU bandwidth 43%!
+/// Compact 32-byte (16-byte aligned) normal-less vertex layout for Phase 3 Distant Horizons LOD rings (`StockDhLod`):
+/// - `position` (offset 0), `color` (offset 12: pre-shaded biome RGB)
+/// - `uv0` (offset 16: `u = blockLight (0..1)` night glow, `v = texTileId (0..255)` ratio atlas slot)
+/// - `uv1` (offset 24: local block `(u, v)` repeating 1.0/block seamlessly across greedy-merged quads)
 private struct StockDhLodVertex {
     var px: Float
     var py: Float
     var pz: Float
     var colorRGBA: UInt32 // little-endian R,G,B,A -> .uchar4Normalized
+    var u0: Float
+    var v0: Float
+    var u1: Float
+    var v1: Float
 
     static let vertexAttributes: [LowLevelMesh.Attribute] = [
         .init(semantic: .position, format: .float3, offset: 0),
-        .init(semantic: .color, format: .uchar4Normalized, offset: 12)
+        .init(semantic: .color, format: .uchar4Normalized, offset: 12),
+        .init(semantic: .uv0, format: .float2, offset: 16),
+        .init(semantic: .uv1, format: .float2, offset: 24)
     ]
 
     static let vertexLayouts: [LowLevelMesh.Layout] = [
@@ -499,6 +507,7 @@ final class SceneManager: ObservableObject {
     /// Opt-in animated atlas frames (OFF by default: avoids 16 MB `LowLevelTexture.replace` stalls & keeps locked 90 fps!).
     @Published var animatedTexturesEnabled: Bool = false
     private var stockDhLodShader: ShaderGraphMaterial?
+    private var dhBlockAtlasTexture: TextureResource?
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
     private var hasFinishedShaderLoad: Bool = false
     private var lastDhFogCenter: SIMD3<Float> = .zero
@@ -744,6 +753,13 @@ final class SceneManager: ObservableObject {
             stockTranslucentShader = trn
             stockEmissiveShader = emi
             stockGhostShader = gho
+            if dhBlockAtlasTexture == nil {
+                dhBlockAtlasTexture = Self.makeNeutralDhAtlasTexture()
+            }
+            if var dhlReady = dhl, let dhTex = dhBlockAtlasTexture {
+                try? dhlReady.setParameter(name: "dhAtlasTex", value: .textureResource(dhTex))
+                dhl = dhlReady
+            }
             stockDhLodShader = dhl
             isStockShaderReady = true
             renderPipelineTag = "stock-mtlx"
@@ -1205,6 +1221,13 @@ final class SceneManager: ObservableObject {
             for (tier, entity) in dhRingEntities {
                 let builtOrigin = dhRingBuiltOrigin[tier] ?? worldOrigin
                 entity.position = builtOrigin - worldOrigin
+            }
+            if var dhl = stockDhLodShader {
+                try? dhl.setParameter(name: "worldOriginOffset", value: .simd3Float(worldOrigin))
+                stockDhLodShader = dhl
+                for (_, entity) in dhRingEntities {
+                    entity.model?.materials = [dhl]
+                }
             }
             recomputeCachedWorldBounds()
             for alert in alertBeacons {
@@ -1681,6 +1704,37 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    /// Rank #7: Creates a 1x1 linear (`.raw`) neutral `(128, 128, 128, 255)` texture (`0.502 * 2.0 == 1.0x`)
+    /// so `StockDhLod.dhAtlasTex` is ALWAYS bound cleanly before the live 256x256 DH block texture atlas arrives!
+    private static func makeNeutralDhAtlasTexture() -> TextureResource? {
+        let pixel: [UInt8] = [128, 128, 128, 255]
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bi = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let provider = CGDataProvider(data: Data(pixel) as CFData),
+              let cg = CGImage(
+                width: 1, height: 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 4,
+                space: cs, bitmapInfo: bi, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        return try? TextureResource(image: cg, options: .init(semantic: .raw, mipmapsMode: .none))
+    }
+
+    /// Rank #7: Installs the streamed 256x256 ratio-encoded DH Block Texture Atlas (`0x03`, `tier == 0xFF`)
+    /// as a linear (`.raw`) `TextureResource` so `sample.rgb * 2.0` reproduces exact per-texel Minecraft detail!
+    func installDhBlockAtlas(cgImage: CGImage) {
+        let opts = TextureResource.CreateOptions(semantic: .raw, mipmapsMode: .none)
+        guard let tex = try? TextureResource(image: cgImage, options: opts) else { return }
+        dhBlockAtlasTexture = tex
+        if var dhl = stockDhLodShader {
+            try? dhl.setParameter(name: "dhAtlasTex", value: .textureResource(tex))
+            stockDhLodShader = dhl
+            for (_, entity) in dhRingEntities {
+                entity.model?.materials = [dhl]
+            }
+        }
+    }
+
     func updateDhFogCenter(_ worldSpaceCenter: SIMD3<Float>) {
         guard simd_distance(worldSpaceCenter, lastDhFogCenter) >= 24.0,
               var dhl = stockDhLodShader else { return }
@@ -1827,11 +1881,16 @@ final class SceneManager: ObservableObject {
             }
             if var dhl = stockDhLodShader {
                 let fogColor = horizonFogColor(for: currentDimension, dayTint: dayTint, weather: weather)
+                if let dhTex = dhBlockAtlasTexture {
+                    try? dhl.setParameter(name: "dhAtlasTex", value: .textureResource(dhTex))
+                }
                 try? dhl.setParameter(name: "dayTint", value: .color(dayTint))
                 try? dhl.setParameter(name: "fogColor", value: .color(fogColor))
                 try? dhl.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
+                try? dhl.setParameter(name: "worldOriginOffset", value: .simd3Float(worldOrigin))
                 try? dhl.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
                 try? dhl.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
+                try? dhl.setParameter(name: "heightFogStrength", value: .float(currentDimension == 0 ? 0.22 : 0.0))
                 stockDhLodShader = dhl
                 for (_, entity) in dhRingEntities {
                     entity.model?.materials = [dhl]
@@ -2377,7 +2436,7 @@ final class SceneManager: ObservableObject {
         )
     }
 
-    /// Merges all active DH tiles of a single Tier (1..4) into ONE 16-byte/vert `LowLevelMesh` (`4` draw calls total!).
+    /// Merges all active DH tiles of a single Tier (1..4) into ONE 32-byte/vert `LowLevelMesh` (`4` draw calls total!).
     private func buildMergedDhRingMesh(packets: [DhLodTilePacket], origin: SIMD3<Float>) async -> MeshResource? {
         var totalVerts = 0
         var totalIndices = 0
@@ -2411,6 +2470,10 @@ final class SceneManager: ObservableObject {
                 let vCount = pkt.positions.count
                 let rawColors = pkt.rawColors
                 let colorCount = rawColors.count
+                let uv0Arr = pkt.uv0
+                let uv1Arr = pkt.uv1
+                let hasUv0 = uv0Arr.count == vCount
+                let hasUv1 = uv1Arr.count == vCount
                 for i in 0..<vCount {
                     let p = pkt.positions[i]
                     let wx = p.x + offX
@@ -2425,7 +2488,14 @@ final class SceneManager: ObservableObject {
                     let bLin = UInt32(lut[Int((rgba >> 16) & 0xFF)])
                     let aByte = (rgba >> 24) & 0xFF
                     let packed = rLin | (gLin << 8) | (bLin << 16) | (aByte << 24)
-                    dst[vCursor] = StockDhLodVertex(px: wx, py: wy, pz: wz, colorRGBA: packed)
+                    let t0 = hasUv0 ? uv0Arr[i] : .zero
+                    let t1 = hasUv1 ? uv1Arr[i] : .zero
+                    dst[vCursor] = StockDhLodVertex(
+                        px: wx, py: wy, pz: wz,
+                        colorRGBA: packed,
+                        u0: t0.x, v0: t0.y,
+                        u1: t1.x, v1: t1.y
+                    )
                     vCursor += 1
                 }
             }
