@@ -2132,28 +2132,33 @@ final class SceneManager: ObservableObject {
             let gen = self.worldGeneration
             let canStock = self.isStockShaderReady
 
-            // Build all queued near LowLevelMeshes genuinely IN PARALLEL off the main thread!
+            // Pack all queued near vertex buffers genuinely IN PARALLEL off the main thread, then fast-memcpy into LowLevelMesh!
             var prebuiltNear: [SubchunkKey: (mesh: MeshResource, bounds: BoundingBox)] = [:]
             if canStock && !nearBatch.isEmpty {
                 let candidates = nearBatch.filter { !$0.indices.isEmpty && self.stockMaterial(for: $0.key.layer) != nil }
                 if !candidates.isEmpty {
-                    await withTaskGroup(of: (SubchunkKey, MeshResource, BoundingBox)?.self) { group in
+                    var packedNear: [(SubchunkKey, [StockMinecraftVertex], [UInt32], BoundingBox)] = []
+                    packedNear.reserveCapacity(candidates.count)
+                    await withTaskGroup(of: (SubchunkKey, [StockMinecraftVertex], [UInt32], BoundingBox)?.self) { group in
                         for pkt in candidates {
                             group.addTask {
-                                guard let built = await Self.buildLowLevelStockMesh(pkt) else { return nil }
-                                return (pkt.key, built.mesh, built.bounds)
+                                guard let packed = Self.packLowLevelStockBuffers(pkt) else { return nil }
+                                return (pkt.key, packed.vertices, pkt.indices, packed.bounds)
                             }
                         }
                         for await item in group {
-                            if let (k, m, b) = item {
-                                prebuiltNear[k] = (m, b)
-                            }
+                            if let item { packedNear.append(item) }
+                        }
+                    }
+                    for (k, verts, indices, bounds) in packedNear {
+                        if let mesh = await self.uploadLowLevelStockMesh(vertices: verts, indices: indices, bounds: bounds) {
+                            prebuiltNear[k] = (mesh, bounds)
                         }
                     }
                 }
             }
 
-            // Build 24-byte LowLevelMeshes per dirty DH quadrant ring IN PARALLEL off the main thread!
+            // Pack 24-byte DH quadrant ring buffers & UInt16/UInt32 indices IN PARALLEL off the main thread, then fast-memcpy!
             let snapOrigin = self.worldOrigin
             var prebuiltDhRings: [DhRingKey: (isEmpty: Bool, mesh: MeshResource?)] = [:]
             if !ringsToRebuild.isEmpty {
@@ -2164,16 +2169,28 @@ final class SceneManager: ObservableObject {
                     }
                     return (rk, pkts)
                 }
-                await withTaskGroup(of: (DhRingKey, Bool, MeshResource?).self) { group in
+                var packedRings: [(DhRingKey, Bool, PackedDhRingBuffers?)] = []
+                packedRings.reserveCapacity(ringPackets.count)
+                await withTaskGroup(of: (DhRingKey, Bool, PackedDhRingBuffers?).self) { group in
                     for (ringKey, pkts) in ringPackets {
                         group.addTask {
                             if pkts.isEmpty { return (ringKey, true, nil) }
-                            let mesh = await Self.buildMergedDhRingMesh(packets: pkts, origin: snapOrigin)
-                            return (ringKey, false, mesh)
+                            let packed = Self.packMergedDhRingBuffers(packets: pkts, origin: snapOrigin)
+                            return (ringKey, false, packed)
                         }
                     }
-                    for await (rk, isEmpty, m) in group {
-                        prebuiltDhRings[rk] = (isEmpty, m)
+                    for await item in group {
+                        packedRings.append(item)
+                    }
+                }
+                for (rk, isEmpty, packed) in packedRings {
+                    if isEmpty {
+                        prebuiltDhRings[rk] = (true, nil)
+                    } else if let packed {
+                        let mesh = await self.uploadMergedDhRingMesh(packed)
+                        prebuiltDhRings[rk] = (false, mesh)
+                    } else {
+                        prebuiltDhRings[rk] = (false, nil)
                     }
                 }
             }
@@ -2287,8 +2304,11 @@ final class SceneManager: ObservableObject {
             let built: (mesh: MeshResource, bounds: BoundingBox)?
             if let prebuilt = prebuiltStock {
                 built = prebuilt
+            } else if let packed = Self.packLowLevelStockBuffers(packet),
+                      let mesh = await uploadLowLevelStockMesh(vertices: packed.vertices, indices: packet.indices, bounds: packed.bounds) {
+                built = (mesh, packed.bounds)
             } else {
-                built = await Self.buildLowLevelStockMesh(packet)
+                built = nil
             }
             if let built {
                 // Re-verify generation, dimension & unload status after async await!
@@ -2484,64 +2504,80 @@ final class SceneManager: ObservableObject {
         runningTriangleTotal = max(0, runningTriangleTotal - oldTris + newTris)
     }
 
-    nonisolated private static func buildLowLevelStockMesh(_ packet: NearSubchunkPacket) async -> (mesh: MeshResource, bounds: BoundingBox)? {
+    private struct PackedDhRingBuffers {
+        let vertices: [StockDhLodVertex]
+        let indices16: [UInt16]?
+        let indices32: [UInt32]?
+        let indexCount: Int
+        let bounds: BoundingBox
+    }
+
+    nonisolated private static func packLowLevelStockBuffers(_ packet: NearSubchunkPacket) -> (vertices: [StockMinecraftVertex], bounds: BoundingBox)? {
         let vCount = packet.positions.count
         let iCount = packet.indices.count
         guard vCount > 0, iCount > 0 else { return nil }
-
-        let desc = LowLevelMesh.Descriptor(
-            vertexCapacity: vCount,
-            vertexAttributes: StockMinecraftVertex.vertexAttributes,
-            vertexLayouts: StockMinecraftVertex.vertexLayouts,
-            indexCapacity: iCount,
-            indexType: .uint32
-        )
-        guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
 
         var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
         var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
         let lut = Self.srgbToLinearByte
         let hasRaw = packet.rawColors.count == vCount
 
+        var verts = [StockMinecraftVertex]()
+        verts.reserveCapacity(vCount)
+        for i in 0..<vCount {
+            let p = packet.positions[i]
+            let n = packet.normals[i]
+            let uv = packet.uvs[i]
+            minP = simd_min(minP, p)
+            maxP = simd_max(maxP, p)
+
+            let rgb = hasRaw ? packet.rawColors[i] : 0xFFFFFF
+            let rLin = UInt32(lut[Int((rgb >> 16) & 0xFF)])
+            let gLin = UInt32(lut[Int((rgb >> 8) & 0xFF)])
+            let bLin = UInt32(lut[Int(rgb & 0xFF)])
+            let packed = rLin | (gLin << 8) | (bLin << 16) | 0xFF000000
+
+            verts.append(StockMinecraftVertex(
+                px: p.x, py: p.y, pz: p.z,
+                nx: n.x, ny: n.y, nz: n.z,
+                u: uv.x, v: uv.y,
+                colorRGBA: packed
+            ))
+        }
+        return (verts, BoundingBox(min: minP, max: maxP))
+    }
+
+    private func uploadLowLevelStockMesh(
+        vertices: [StockMinecraftVertex],
+        indices: [UInt32],
+        bounds: BoundingBox
+    ) async -> MeshResource? {
+        let desc = LowLevelMesh.Descriptor(
+            vertexCapacity: vertices.count,
+            vertexAttributes: StockMinecraftVertex.vertexAttributes,
+            vertexLayouts: StockMinecraftVertex.vertexLayouts,
+            indexCapacity: indices.count,
+            indexType: .uint32
+        )
+        guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
         llm.withUnsafeMutableBytes(bufferIndex: 0) { rawBytes in
-            let dst = rawBytes.bindMemory(to: StockMinecraftVertex.self)
-            for i in 0..<vCount {
-                let p = packet.positions[i]
-                let n = packet.normals[i]
-                let uv = packet.uvs[i]
-                minP = simd_min(minP, p)
-                maxP = simd_max(maxP, p)
-
-                let rgb = hasRaw ? packet.rawColors[i] : 0xFFFFFF
-                let rLin = UInt32(lut[Int((rgb >> 16) & 0xFF)])
-                let gLin = UInt32(lut[Int((rgb >> 8) & 0xFF)])
-                let bLin = UInt32(lut[Int(rgb & 0xFF)])
-                let packed = rLin | (gLin << 8) | (bLin << 16) | 0xFF000000
-
-                dst[i] = StockMinecraftVertex(
-                    px: p.x, py: p.y, pz: p.z,
-                    nx: n.x, ny: n.y, nz: n.z,
-                    u: uv.x, v: uv.y,
-                    colorRGBA: packed
-                )
+            vertices.withUnsafeBytes { src in
+                rawBytes.copyMemory(from: src)
             }
         }
         llm.withUnsafeMutableIndices { rawIndices in
-            let dst = rawIndices.bindMemory(to: UInt32.self)
-            for i in 0..<iCount {
-                dst[i] = packet.indices[i]
+            indices.withUnsafeBytes { src in
+                rawIndices.copyMemory(from: src)
             }
         }
-        let bounds = BoundingBox(min: minP, max: maxP)
         llm.parts.replaceAll([
             LowLevelMesh.Part(
-                indexCount: iCount,
+                indexCount: indices.count,
                 topology: .triangle,
                 bounds: bounds
             )
         ])
-        guard let mesh = try? await MeshResource(from: llm) else { return nil }
-        return (mesh, bounds)
+        return try? await MeshResource(from: llm)
     }
 
     private func layerParent(for layer: RenderLayer) -> Entity {
@@ -2586,9 +2622,9 @@ final class SceneManager: ObservableObject {
         )
     }
 
-    /// Merges all active DH tiles of a single spatial quadrant ring into ONE 24-byte/vert `LowLevelMesh`
-    /// with `.uint16` indices when `totalVerts <= 65_535` (-50% index VRAM) and zero main-thread vertex packing!
-    nonisolated private static func buildMergedDhRingMesh(packets: [DhLodTilePacket], origin: SIMD3<Float>) async -> MeshResource? {
+    /// Packs all active DH tiles of a single spatial quadrant ring into contiguous 24-byte `StockDhLodVertex`
+    /// and `.uint16`/`.uint32` index buffers genuinely off-main-thread across M2 worker cores!
+    nonisolated private static func packMergedDhRingBuffers(packets: [DhLodTilePacket], origin: SIMD3<Float>) -> PackedDhRingBuffers? {
         var totalVerts = 0
         var totalIndices = 0
         for pkt in packets {
@@ -2601,102 +2637,126 @@ final class SceneManager: ObservableObject {
         }
         guard totalVerts > 0, totalIndices > 0 else { return nil }
 
+        var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+        var verts = [StockDhLodVertex]()
+        verts.reserveCapacity(totalVerts)
+
+        for pkt in packets {
+            let blocks = Float(pkt.key.tileBlocks)
+            let offX = Float(pkt.key.rx) * blocks - origin.x
+            let offY = -origin.y - 0.04
+            let offZ = Float(pkt.key.rz) * blocks - origin.z
+            for var v in pkt.vertices {
+                let wx = v.px + offX
+                let wy = v.py + offY
+                let wz = v.pz + offZ
+                v.px = wx
+                v.py = wy
+                v.pz = wz
+                let wp = SIMD3<Float>(wx, wy, wz)
+                minP = simd_min(minP, wp)
+                maxP = simd_max(maxP, wp)
+                verts.append(v)
+            }
+        }
+
         let useUInt16 = totalVerts <= 65_535
+        if useUInt16 {
+            var idx16 = [UInt16]()
+            idx16.reserveCapacity(totalIndices)
+            var baseVert = 0
+            for pkt in packets {
+                if let leg = pkt.legacyIndices {
+                    for idx in leg {
+                        idx16.append(UInt16(truncatingIfNeeded: Int(idx) + baseVert))
+                    }
+                } else {
+                    for q in 0..<pkt.quadCount {
+                        let b = UInt16(truncatingIfNeeded: baseVert + q * 4)
+                        idx16.append(b)
+                        idx16.append(b &+ 1)
+                        idx16.append(b &+ 2)
+                        idx16.append(b)
+                        idx16.append(b &+ 2)
+                        idx16.append(b &+ 3)
+                    }
+                }
+                baseVert += pkt.vertices.count
+            }
+            return PackedDhRingBuffers(
+                vertices: verts,
+                indices16: idx16,
+                indices32: nil,
+                indexCount: totalIndices,
+                bounds: BoundingBox(min: minP, max: maxP)
+            )
+        } else {
+            var idx32 = [UInt32]()
+            idx32.reserveCapacity(totalIndices)
+            var baseVert: UInt32 = 0
+            for pkt in packets {
+                if let leg = pkt.legacyIndices {
+                    for idx in leg {
+                        idx32.append(idx &+ baseVert)
+                    }
+                } else {
+                    for q in 0..<pkt.quadCount {
+                        let b = baseVert &+ UInt32(q * 4)
+                        idx32.append(b)
+                        idx32.append(b &+ 1)
+                        idx32.append(b &+ 2)
+                        idx32.append(b)
+                        idx32.append(b &+ 2)
+                        idx32.append(b &+ 3)
+                    }
+                }
+                baseVert &+= UInt32(pkt.vertices.count)
+            }
+            return PackedDhRingBuffers(
+                vertices: verts,
+                indices16: nil,
+                indices32: idx32,
+                indexCount: totalIndices,
+                bounds: BoundingBox(min: minP, max: maxP)
+            )
+        }
+    }
+
+    /// Tiny `@MainActor` flat-`memcpy` handoff from off-thread packed buffers into RealityKit `LowLevelMesh`.
+    private func uploadMergedDhRingMesh(_ packed: PackedDhRingBuffers) async -> MeshResource? {
+        let useUInt16 = packed.indices16 != nil
         let desc = LowLevelMesh.Descriptor(
-            vertexCapacity: totalVerts,
+            vertexCapacity: packed.vertices.count,
             vertexAttributes: StockDhLodVertex.vertexAttributes,
             vertexLayouts: StockDhLodVertex.vertexLayouts,
-            indexCapacity: totalIndices,
+            indexCapacity: packed.indexCount,
             indexType: useUInt16 ? .uint16 : .uint32
         )
         guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
-
-        var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
-        var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
-
         llm.withUnsafeMutableBytes(bufferIndex: 0) { raw in
-            let dst = raw.bindMemory(to: StockDhLodVertex.self)
-            var vCursor = 0
-            for pkt in packets {
-                let blocks = Float(pkt.key.tileBlocks)
-                let offX = Float(pkt.key.rx) * blocks - origin.x
-                let offY = -origin.y - 0.04
-                let offZ = Float(pkt.key.rz) * blocks - origin.z
-                for var v in pkt.vertices {
-                    let wx = v.px + offX
-                    let wy = v.py + offY
-                    let wz = v.pz + offZ
-                    v.px = wx
-                    v.py = wy
-                    v.pz = wz
-                    let wp = SIMD3<Float>(wx, wy, wz)
-                    minP = simd_min(minP, wp)
-                    maxP = simd_max(maxP, wp)
-                    dst[vCursor] = v
-                    vCursor += 1
+            packed.vertices.withUnsafeBytes { src in
+                raw.copyMemory(from: src)
+            }
+        }
+        if let idx16 = packed.indices16 {
+            llm.withUnsafeMutableIndices { raw in
+                idx16.withUnsafeBytes { src in
+                    raw.copyMemory(from: src)
+                }
+            }
+        } else if let idx32 = packed.indices32 {
+            llm.withUnsafeMutableIndices { raw in
+                idx32.withUnsafeBytes { src in
+                    raw.copyMemory(from: src)
                 }
             }
         }
-
-        if useUInt16 {
-            llm.withUnsafeMutableIndices { raw in
-                let dst = raw.bindMemory(to: UInt16.self)
-                var iCursor = 0
-                var baseVert = 0
-                for pkt in packets {
-                    if let leg = pkt.legacyIndices {
-                        for idx in leg {
-                            dst[iCursor] = UInt16(truncatingIfNeeded: Int(idx) + baseVert)
-                            iCursor += 1
-                        }
-                    } else {
-                        for q in 0..<pkt.quadCount {
-                            let b = UInt16(truncatingIfNeeded: baseVert + q * 4)
-                            dst[iCursor] = b
-                            dst[iCursor + 1] = b &+ 1
-                            dst[iCursor + 2] = b &+ 2
-                            dst[iCursor + 3] = b
-                            dst[iCursor + 4] = b &+ 2
-                            dst[iCursor + 5] = b &+ 3
-                            iCursor += 6
-                        }
-                    }
-                    baseVert += pkt.vertices.count
-                }
-            }
-        } else {
-            llm.withUnsafeMutableIndices { raw in
-                let dst = raw.bindMemory(to: UInt32.self)
-                var iCursor = 0
-                var baseVert: UInt32 = 0
-                for pkt in packets {
-                    if let leg = pkt.legacyIndices {
-                        for idx in leg {
-                            dst[iCursor] = idx &+ baseVert
-                            iCursor += 1
-                        }
-                    } else {
-                        for q in 0..<pkt.quadCount {
-                            let b = baseVert &+ UInt32(q * 4)
-                            dst[iCursor] = b
-                            dst[iCursor + 1] = b &+ 1
-                            dst[iCursor + 2] = b &+ 2
-                            dst[iCursor + 3] = b
-                            dst[iCursor + 4] = b &+ 2
-                            dst[iCursor + 5] = b &+ 3
-                            iCursor += 6
-                        }
-                    }
-                    baseVert &+= UInt32(pkt.vertices.count)
-                }
-            }
-        }
-
         llm.parts.replaceAll([
             LowLevelMesh.Part(
-                indexCount: totalIndices,
+                indexCount: packed.indexCount,
                 topology: .triangle,
-                bounds: BoundingBox(min: minP, max: maxP)
+                bounds: packed.bounds
             )
         ])
         return try? await MeshResource(from: llm)

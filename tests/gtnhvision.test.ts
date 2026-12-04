@@ -741,7 +741,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(usda).toContain('def Material "StockDhLodFar"');
     expect(usda).toContain('def Material "StockSkyDome"');
     expect(smSwift).toContain("private var dhRingEntities: [DhRingKey: ModelEntity]");
-    expect(smSwift).toContain("func buildMergedDhRingMesh");
+    expect(smSwift).toContain("func packMergedDhRingBuffers");
     expect(smSwift).toContain("@Published var animatedTexturesEnabled: Bool = false");
     expect(smSwift).toContain("@Published var hdAnchorToBase: Bool = false");
     expect(cpSwift).toContain("HD Render Center");
@@ -843,8 +843,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(bridgeSwift).toContain("sceneManager.clearWorld()");
     expect(skySwift).toContain("static func horizonColor(");
     expect(immSwift).toContain("sceneManager.makeSkyDomeMaterial(texture: tex)");
-    expect(smSwift).toContain("nonisolated private static func buildMergedDhRingMesh");
-    expect(smSwift).toContain("nonisolated private static func buildLowLevelStockMesh");
+    expect(smSwift).toContain("nonisolated private static func packMergedDhRingBuffers");
+    expect(smSwift).toContain("nonisolated private static func packLowLevelStockBuffers");
     expect(smSwift).toContain("useUInt16 ? .uint16 : .uint32");
     expect(usda).toContain("WaterFresnel");
   });
