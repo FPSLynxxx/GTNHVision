@@ -45,6 +45,10 @@ struct WMControlHubView: View {
     @EnvironmentObject private var wm: WMStore
     @EnvironmentObject private var dashboardStore: CustomDashboardStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
     @State private var selectedSection: WMHubSection = .windows
     @State private var newPresetName: String = ""
@@ -213,10 +217,72 @@ struct WMControlHubView: View {
                 .help(sec.rawValue)
                 .accessibilityLabel(sec.rawValue)
             }
+
+            Divider()
+                .frame(width: 44)
+
+            let isImmersive = sceneManager.isImmersiveOpen
+            Button {
+                toggleImmersiveTabletopSpace()
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: isImmersive ? "cube.fill" : "visionpro")
+                        .font(.title3.weight(.semibold))
+                    Text(isImmersive ? "Tabletop" : "1:1 Space")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(isImmersive ? Color.orange : Color.indigo)
+                .frame(width: 72, height: 60)
+                .background(
+                    (isImmersive ? Color.orange : Color.indigo).opacity(0.20),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .hoverEffect(.highlight)
+            .disabled(sceneManager.isTransitioningSpace)
+            .help(isImmersive ? "Switch from 1:1 Immersive Space back to 3D Tabletop" : "Switch from 3D Tabletop to 1:1 Full-Scale Immersive Space")
+            .accessibilityLabel(isImmersive ? "Switch to Tabletop Mode" : "Switch to 1:1 Immersive Mode")
         }
         .padding(12)
         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 32, style: .continuous))
         .padding(.trailing, 18)
+    }
+
+    private func toggleImmersiveTabletopSpace() {
+        guard !sceneManager.isTransitioningSpace else { return }
+        sceneManager.isTransitioningSpace = true
+        Task {
+            defer { sceneManager.isTransitioningSpace = false }
+            if sceneManager.isImmersiveOpen {
+                sceneManager.isIntentionalImmersiveDismiss = true
+                if !sceneManager.isTabletopOpen {
+                    sceneManager.isTabletopOpen = true
+                    openWindow(id: "TabletopVolume")
+                }
+                await dismissImmersiveSpace()
+                sceneManager.isImmersiveOpen = false
+                sceneManager.attachToDiorama()
+                bridge.sendCameraFocus(
+                    dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
+                    immersive: false, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: false
+                )
+            } else {
+                let res = await openImmersiveSpace(id: "FullScaleSpace")
+                if case .opened = res {
+                    sceneManager.isImmersiveOpen = true
+                    bridge.sendCameraFocus(
+                        dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
+                        immersive: true, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: sceneManager.dhLodEnabled
+                    )
+                    dismissWindow(id: "TabletopVolume")
+                    sceneManager.isTabletopOpen = false
+                }
+            }
+        }
     }
 
     // MARK: - Bottom Workspace Toolbar Ornament (Undo/Redo, UI Scale, Hide/Show All)

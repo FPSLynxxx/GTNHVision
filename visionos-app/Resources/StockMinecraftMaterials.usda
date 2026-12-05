@@ -601,8 +601,8 @@ def Xform "Root"
         float inputs:fogStart = 240.0
         float inputs:fogEnd = 880.0
         float inputs:noiseIntensity = 0.065
-        float inputs:noiseDropoff = 280.0
-        float inputs:texDropoff = 175.0
+        float inputs:noiseDropoff = 1024.0
+        float inputs:texDropoff = 520.0
         float inputs:heightFogBaseY = 82.0
         float inputs:heightFogStrength = 0.22
         float inputs:fogEnabled = 1.0
@@ -1524,7 +1524,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_multiply_float"
             float inputs:in1.connect = </Root/StockDhLod/FogRatioPos.outputs:out>
-            float inputs:in2 = 2.2
+            float inputs:in2 = 1.65
             float outputs:out
         }
 
@@ -1850,7 +1850,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_multiply_float"
             float inputs:in1.connect = </Root/StockDhLodFar/FogRatioPos.outputs:out>
-            float inputs:in2 = 2.2
+            float inputs:in2 = 1.65
             float outputs:out
         }
 

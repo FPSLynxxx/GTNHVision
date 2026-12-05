@@ -775,8 +775,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(smSwift).toContain("func updateDhFogRange");
     expect(cpSwift).toContain("Distant Horizons Range");
     expect(cpSwift).toContain("LOD Detail Quality");
-    expect(cpSwift).toContain("32×32 High");
-    expect(dhJava).toContain("GRID_RES_HIGH = 32");
+    expect(cpSwift).toContain("64×64 Native DH");
+    expect(dhJava).toContain("GRID_RES_HIGH = 64");
     expect(dhJava).toContain("TIER4_RADIUS_ULTRA");
     expect(dhJava).toContain("public synchronized void setDhConfig");
     expect(dhJava).toContain("private static int resolveGridRes");
@@ -864,7 +864,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(cpSwift).toContain("DH Horizon Fog");
     expect(dhJava).toContain("configEpoch");
     expect(dhJava).toContain("lastDhAtlasFlushMs");
-    expect(dhJava).toMatch(/if \(highQuality\)\s*\{\s*return GRID_RES_HIGH;/);
+    expect(dhJava).toMatch(/if \(highQuality\)\s*\{\s*return \(tier <= 4\) \? GRID_RES_HIGH : 32;/);
     expect(dhJava).toContain("TIER5_RADIUS_512CH");
     expect(dhJava).toContain("TIER6_RADIUS_8KM");
     expect(wireSwift).toContain("case mega512 = 5");

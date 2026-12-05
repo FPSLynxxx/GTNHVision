@@ -163,8 +163,8 @@ final class SceneManager: ObservableObject {
             updateDhFogRange()
         }
     }
-    /// Distant Horizons LOD mesh detail quality (`false` = 16x16 Fast, `true` = 32x32 High Detail).
-    @Published var dhHighQuality: Bool = false {
+    /// Distant Horizons LOD mesh detail quality (`false` = 32x32 Fast, `true` = 64x64 Native DH).
+    @Published var dhHighQuality: Bool = true {
         didSet {
             UserDefaults.standard.set(dhHighQuality, forKey: "gtnh.dh.highQuality")
         }

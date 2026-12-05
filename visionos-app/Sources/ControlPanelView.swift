@@ -614,7 +614,7 @@ struct ControlPanelView: View {
                                 .font(.caption2.bold())
                                 .foregroundStyle(Color.secondary)
                             Spacer()
-                            ForEach([(false, "16×16 Fast"), (true, "32×32 High")], id: \.0) { q in
+                            ForEach([(false, "32×32 Fast"), (true, "64×64 Native DH")], id: \.0) { q in
                                 let active = sceneManager.dhHighQuality == q.0
                                 Button {
                                     sceneManager.dhHighQuality = q.0

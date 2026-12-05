@@ -47,8 +47,8 @@ public final class DistantHorizonsLodEngine {
     /// Reserved `tier = 0xFF` on `0x03` streams the 256x256 ratio-encoded DH Block Texture Atlas PNG (zero new opcodes!)
     public static final int DH_ATLAS_TIER_MARKER = 0xFF;
 
-    private static final int GRID_RES_FAST = 16; // 16x16 cells/tile -> ~450 tris/tile (fastest load)
-    private static final int GRID_RES_HIGH = 32; // 32x32 cells/tile -> 4x surface detail (2/4/8/16 blk/cell)
+    private static final int GRID_RES_FAST = 32; // 32x32 T1-3 / 16x16 T4-6 (4x sharper fast mode)
+    private static final int GRID_RES_HIGH = 64; // 64x64 native DH block resolution on T1-4 (1/2/4/8 blk/cell) & 32x32 T5-6!
     private static final int TIER1_RADIUS = 2; // 5x5 tiles of 64x64 = 320x320 blocks (~10 chunks radius)
     private static final int TIER2_RADIUS = 3; // 7x7 tiles of 128x128 = 896x896 blocks (~28 chunks radius)
     private static final int TIER3_RADIUS = 3; // 7x7 tiles of 256x256 = 1792x1792 blocks (~56 chunks radius)
@@ -1191,7 +1191,7 @@ public final class DistantHorizonsLodEngine {
         boolean[] valid = new boolean[gridCells];
 
         // Multi-slice Layer 1 (trees over grass, overhangs, Nether floor): T1-2 Overworld, T1-3 Nether
-        final boolean wantSubLayer = (tier <= 2) || (dim == -1 && tier <= 3);
+        final boolean wantSubLayer = (tier <= 3);
         int[] subTopY = wantSubLayer ? new int[gridCells] : null;
         int[] subRgb = wantSubLayer ? new int[gridCells] : null;
         byte[] subSky = wantSubLayer ? new byte[gridCells] : null;
@@ -1306,8 +1306,8 @@ public final class DistantHorizonsLodEngine {
 
         // B10: Bake 3-level discrete valley crease AO into top-face merge RGB (zero extra tris/wire/shader cost!)
         // P4: Per-tier relaxed color/light quantization ONLY in merge keys preserves smooth 8-bit water gradients while merging far tiers!
-        final int rgbMergeMask = (tier <= 2) ? 0xFCFCFC : (tier <= 4 ? 0xF8F8F8 : 0xF0F0F0);
-        final int skyMask = (tier <= 2) ? 0x0F : 0x0C;
+        final int rgbMergeMask = (tier <= 3) ? 0xFCFCFC : 0xF8F8F8;
+        final int skyMask = (tier <= 3) ? 0x0F : 0x0C;
         int[] topRgbAo = new int[gridCells];
         int[] topMergeKey = new int[gridCells];
         for (int gz = 0; gz < gridRes; gz++) {
@@ -2113,15 +2113,16 @@ public final class DistantHorizonsLodEngine {
     }
 
     /**
-     * Per-tier grid resolution (every value divides 64 cleanly for FullDataSourceV2 / ColumnRenderSource):
-     * - High: ALL tiers (T1..T4) get full 32x32 detail so every DH chunk across the entire horizon upgrades cleanly!
-     * - Fast: Tiers 1-3 get 16x16, Tier 4 (1-2.3 km away) gets 8x8 for maximum Vision Pro 90 fps headroom!
+     * Per-tier grid resolution matching desktop Distant Horizons (`maxHorizontalResolution = "BLOCK"`):
+     * - High (`64x64 Native DH`): Tiers 1-4 sample full native 64x64 DH sections (1/2/4/8 blocks/cell!),
+     *   Tiers 5-6 sample crisp 32x32 (32/64 blocks/cell) for locked 90 fps at 8km!
+     * - Fast (`32x32 Fast`): Tiers 1-3 sample 32x32, Tiers 4-6 sample 16x16 (eliminates chunky 256-block slabs!).
      */
     private static int resolveGridRes(int tier, boolean highQuality) {
         if (highQuality) {
-            return GRID_RES_HIGH;
+            return (tier <= 4) ? GRID_RES_HIGH : 32;
         }
-        return (tier >= 4) ? 8 : GRID_RES_FAST;
+        return (tier >= 4) ? 16 : GRID_RES_FAST;
     }
 
     /**

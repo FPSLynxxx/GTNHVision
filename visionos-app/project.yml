@@ -20,6 +20,7 @@ targets:
     platform: visionOS
     sources:
       - path: Sources
+      - path: Resources/Assets.xcassets
       - path: Resources/StockMinecraftMaterials.usda
         buildPhase: resources
     info:
@@ -39,6 +40,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.picode.avp.GTNHVision
         PRODUCT_NAME: GTNHVision
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
 
   GTNHVisionTests:

@@ -103,12 +103,12 @@ enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
     var fogStartMeters: Float {
         switch self {
         case .off: return 240.0
-        case .near: return 180.0
-        case .med: return 260.0
-        case .far: return 420.0
-        case .ultra: return 550.0
-        case .mega512: return 1150.0
-        case .horizon8k: return 2200.0
+        case .near: return 240.0
+        case .med: return 420.0
+        case .far: return 880.0
+        case .ultra: return 1200.0
+        case .mega512: return 2600.0
+        case .horizon8k: return 5200.0
         }
     }
 

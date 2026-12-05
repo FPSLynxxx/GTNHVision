@@ -1891,10 +1891,15 @@
       { id: "presets", ico: "❖", label: "Presets" },
       { id: "settings", ico: "⚙", label: "Settings" }
     ];
+    const isImm = state.activeMode === "immersive";
     hubLead.innerHTML = tabs.map(t => `
       <button class="orn-tab-btn ${state.hubTab === t.id ? "active" : ""}" data-hub-tab="${t.id}" title="${t.label}">
         <span class="ico">${t.ico}</span><span>${t.label}</span>
-      </button>`).join("");
+      </button>`).join("") + `
+      <div style="width:44px;height:1px;background:rgba(255,255,255,0.18);margin:2px auto;"></div>
+      <button class="orn-tab-btn" id="btn-hub-mode-toggle" title="${isImm ? "Switch to 3D Tabletop Mode" : "Switch to 1:1 Immersive Space"}" style="color:${isImm ? "#fbbf24" : "#818cf8"};background:${isImm ? "rgba(251,191,36,0.18)" : "rgba(129,140,248,0.22)"};">
+        <span class="ico">${isImm ? "⬡" : "🥽"}</span><span>${isImm ? "Tabletop" : "1:1 Space"}</span>
+      </button>`;
 
     // Bottom Workspace Toolbar Ornament (Undo/Redo, UI Scale, Hide/Show All)
     const undoTip = state.undoStack.length ? `Undo ${state.undoStack[state.undoStack.length - 1].label}` : "Undo";
@@ -2423,6 +2428,12 @@
     hubLead.querySelectorAll("[data-hub-tab]").forEach(b => {
       b.onclick = () => { state.hubTab = b.dataset.hubTab; renderHub(); };
     });
+    const modeToggleBtn = document.getElementById("btn-hub-mode-toggle");
+    if (modeToggleBtn) {
+      modeToggleBtn.onclick = () => {
+        setMode(state.activeMode === "tabletop" ? "immersive" : "tabletop");
+      };
+    }
     document.getElementById("btn-undo").onclick = undo;
     document.getElementById("btn-redo").onclick = redo;
     document.getElementById("btn-scale-down").onclick = () => setGlobalScale(state.globalUIScale - 0.10);
