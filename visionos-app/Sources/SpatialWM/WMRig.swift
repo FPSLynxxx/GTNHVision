@@ -729,11 +729,18 @@ final class WMRig {
                       let node = windowNodes[win.id] else { continue }
                 let localPt = sm.localPositionInWorldRoot(x: bx, y: by, z: bz)
                 let blockInWs = workspaceRoot.convert(position: localPt, from: sm.worldRoot)
-                let cardPos = blockInWs + SIMD3<Float>(0, 0.14, 0.04)
+                let hh = win.heightMeters(globalScale: store.globalUIScale) * 0.5
+                let cardPos = blockInWs + SIMD3<Float>(0, 0.14 + hh * 0.72, 0)
                 node.position = cardPos
                 baseNodePositions[win.id] = cardPos
                 targetPositions[win.id] = cardPos
-                updateTether(id: win.id, from: blockInWs, to: cardPos)
+                syncWorldTether(
+                    id: win.id,
+                    parent: workspaceRoot,
+                    from: blockInWs,
+                    to: cardPos - SIMD3<Float>(0, hh * 0.72 + 0.016, 0),
+                    isImmersive: false
+                )
             }
         }
     }

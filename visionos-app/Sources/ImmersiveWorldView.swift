@@ -60,6 +60,7 @@ struct ImmersiveWorldView: View {
     @EnvironmentObject private var wm: WMStore
     @EnvironmentObject private var dashboardStore: CustomDashboardStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
