@@ -252,6 +252,13 @@ struct TelemetryTick: Codable, Equatable {
 }
 
 /// Live structured metrics returned ONLY for blocks explicitly assigned by the user in Custom Spatial GUIs.
+struct DrawerSlotMetric: Codable, Equatable {
+    let slot: Int
+    let itemName: String
+    let itemCount: Int64
+    let itemCapacity: Int64
+}
+
 struct AssignedBlockMetric: Codable, Equatable {
     let x: Int
     let y: Int
@@ -262,6 +269,8 @@ struct AssignedBlockMetric: Codable, Equatable {
     let progressText: String?
     let euStored: String?
     let euCapacity: String?
+    let euStoredNum: Double?
+    let euCapacityNum: Double?
     let euPercent: Double?
     let euRate: String?
     let euRateNum: Double?
@@ -272,6 +281,7 @@ struct AssignedBlockMetric: Codable, Equatable {
     let itemName: String?
     let itemCount: Int64?
     let itemCapacity: Int64?
+    let drawerSlots: [DrawerSlotMetric]?
 
     var coordKey: String { "\(x),\(y),\(z)" }
 }
@@ -330,6 +340,19 @@ struct InspectResult: Codable, Equatable {
     let validateId: String?
     /// Optional validation result (`true` = block still exists/matches, `false` = removed/changed/unloaded).
     let isValid: Bool?
+
+    /// Returns a lightweight copy without base64 `wailaImage` bytes so session persistence stays tiny.
+    func strippingWailaImage() -> InspectResult {
+        InspectResult(
+            x: x, y: y, z: z, meta: meta,
+            name: name, mod: mod, category: category,
+            status: status, statusColor: statusColor,
+            progress: progress, progressText: progressText,
+            euText: euText, lines: lines, items: items,
+            wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
+            wailaError: wailaError, validateId: validateId, isValid: isValid
+        )
+    }
 }
 
 enum WireDecoder {

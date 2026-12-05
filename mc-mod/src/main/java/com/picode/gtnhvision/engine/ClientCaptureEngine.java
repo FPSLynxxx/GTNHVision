@@ -1667,6 +1667,17 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private static final Map<Class<?>, Method> IDRAWER_IS_EMPTY_CACHE = new HashMap<>();
     private static final Map<Class<?>, Method> IDRAWER_GET_PROTO_CACHE = new HashMap<>();
     private static final Map<Class<?>, Method> JABBA_GET_STORED_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_BATTERY_STORED_ENERGY_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_DIGITAL_ITEMS_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_DIGITAL_MAX_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Field> GT_DIGITAL_CLIENT_COUNT_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> SD_DRAWER_COUNT_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> SD_GET_DRAWER_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> SD_IS_ENABLED_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> SD_IS_EMPTY_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> SD_PROTO_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> SD_COUNT_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> SD_MAX_CAP_CACHE = new HashMap<>();
     private static final Map<Class<?>, Field> JABBA_ORIENT_FIELD_CACHE = new HashMap<>();
     private static final Map<Class<?>, Field> JABBA_SIDE_UPG_FIELD_CACHE = new HashMap<>();
     private static final Map<Class<?>, Method> AE2_GET_PART_CACHE = new HashMap<>();
@@ -2913,7 +2924,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\"widgetPoll\":true,\"blocks\":[");
         int emitted = 0;
-        int limit = Math.min(coords.length, 32);
+        int limit = Math.min(coords.length, 64);
         for (int i = 0; i < limit; i++) {
             int[] c = coords[i];
             if (c == null || c.length < 3) continue;
@@ -2938,6 +2949,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         String progressText = "";
         String euStored = "";
         String euCapacity = "";
+        double euStoredNum = -1.0;
+        double euCapacityNum = -1.0;
         double euPercent = -1.0;
         String euRate = "";
         double euRateNum = 0.0;
@@ -2948,6 +2961,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         long itemCount = -1L;
         long itemCap = -1L;
         String itemName = "";
+        StringBuilder drawerSlotsJson = null;
 
         try {
             if (!world.blockExists(x, y, z)) {
@@ -2975,6 +2989,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 BigInteger st = (BigInteger) sObj, cap = (BigInteger) cObj;
                                 euStored = formatBigEu(st);
                                 euCapacity = formatBigEu(cap);
+                                euStoredNum = st.doubleValue();
+                                euCapacityNum = cap.doubleValue();
                                 euPercent = Math.max(0.0, Math.min(100.0,
                                         new BigDecimal(st).multiply(BigDecimal.valueOf(100.0))
                                                 .divide(new BigDecimal(cap), 2, RoundingMode.HALF_UP).doubleValue()));
@@ -2983,6 +2999,52 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 long net = (inF != null ? inF.getLong(mte) : 0L) - (outF != null ? outF.getLong(mte) : 0L);
                                 euRateNum = (double) net;
                                 euRate = formatSignedEuRate(net);
+                            }
+                        }
+                        // 1b. GregTech Battery Buffers (`MTEBasicBatteryBuffer.getStoredEnergy()` sums ALL inner batteries!)
+                        if (euPercent < 0.0) {
+                            Method batM = findNoArgMethodCached(GT_BATTERY_STORED_ENERGY_CACHE, mte.getClass(), "getStoredEnergy");
+                            if (batM != null) {
+                                Object arrObj = batM.invoke(mte);
+                                if (arrObj instanceof long[]) {
+                                    long[] pair = (long[]) arrObj;
+                                    if (pair.length >= 2 && pair[1] > 0L) {
+                                        long st = Math.max(0L, pair[0]);
+                                        long cap = pair[1];
+                                        euStored = formatBigEu(BigInteger.valueOf(st));
+                                        euCapacity = formatBigEu(BigInteger.valueOf(cap));
+                                        euStoredNum = (double) st;
+                                        euCapacityNum = (double) cap;
+                                        euPercent = Math.max(0.0, Math.min(100.0, (st * 100.0) / (double) cap));
+                                    }
+                                }
+                            }
+                        }
+                        // 1c. GregTech Super Chests & Quantum Chests (`MTEDigitalChestBase` / `IDigitalChest`)
+                        if (itemCount < 0L) {
+                            Method digItemsM = findNoArgMethodCached(GT_DIGITAL_ITEMS_CACHE, mte.getClass(), "getStoredItemData");
+                            Method digMaxM = findNoArgMethodCached(GT_DIGITAL_MAX_CACHE, mte.getClass(), "getMaxItemCount");
+                            if (digItemsM != null && digMaxM != null) {
+                                Object maxObj = digMaxM.invoke(mte);
+                                long maxCnt = (maxObj instanceof Number) ? ((Number) maxObj).longValue() : 0L;
+                                if (maxCnt > 0L) {
+                                    itemCap = maxCnt;
+                                    Object itemsObj = digItemsM.invoke(mte);
+                                    if (itemsObj instanceof ItemStack[]) {
+                                        ItemStack[] arr = (ItemStack[]) itemsObj;
+                                        if (arr.length > 0 && arr[0] != null) {
+                                            itemName = arr[0].getDisplayName();
+                                            itemCount = Math.max(0L, (long) arr[0].stackSize);
+                                        }
+                                    }
+                                    Field cliF = GT_DIGITAL_CLIENT_COUNT_CACHE.computeIfAbsent(mte.getClass(), cls -> findFieldOnClass(cls, "clientItemCount"));
+                                    if (cliF != null) {
+                                        long cliCnt = cliF.getInt(mte);
+                                        if (cliCnt > itemCount) itemCount = cliCnt;
+                                    }
+                                    if (itemCount < 0L) itemCount = 0L;
+                                    status = String.format(Locale.US, "%d / %d", itemCount, itemCap);
+                                }
                             }
                         }
                     }
@@ -2995,15 +3057,19 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 long st = Math.max(0L, ((Number) stM.invoke(te)).longValue());
                                 euStored = formatBigEu(BigInteger.valueOf(st));
                                 euCapacity = formatBigEu(BigInteger.valueOf(cap));
+                                euStoredNum = (double) st;
+                                euCapacityNum = (double) cap;
                                 euPercent = Math.max(0.0, Math.min(100.0, (st * 100.0) / (double) cap));
-                                Method inM = findNoArgMethodCached(GT_AVG_IN_CACHE, te.getClass(), "getAverageElectricInput");
-                                Method outM = findNoArgMethodCached(GT_AVG_OUT_CACHE, te.getClass(), "getAverageElectricOutput");
-                                if (inM != null && outM != null) {
-                                    long net = ((Number) inM.invoke(te)).longValue() - ((Number) outM.invoke(te)).longValue();
-                                    euRateNum = (double) net;
-                                    euRate = formatSignedEuRate(net);
-                                }
                             }
+                        }
+                    }
+                    if (euPercent >= 0.0 && euRate.isEmpty()) {
+                        Method inM = findNoArgMethodCached(GT_AVG_IN_CACHE, te.getClass(), "getAverageElectricInput");
+                        Method outM = findNoArgMethodCached(GT_AVG_OUT_CACHE, te.getClass(), "getAverageElectricOutput");
+                        if (inM != null && outM != null) {
+                            long net = ((Number) inM.invoke(te)).longValue() - ((Number) outM.invoke(te)).longValue();
+                            euRateNum = (double) net;
+                            euRate = formatSignedEuRate(net);
                         }
                     }
                     Method actM = findNoArgMethodCached(GT_ACTIVE_CACHE, te.getClass(), "isActive");
@@ -3045,7 +3111,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     }
                 }
 
-                // 3. JABBA Barrels & Storage Drawers item counts
+                // 3. JABBA Barrels & Storage Drawers (1x1, 1x2, 2x2, Compacting) item counts
                 if (teCls.equals("mcp.mobius.betterbarrels.common.blocks.TileEntityBarrel")) {
                     Method sm = findNoArgMethodCached(JABBA_GET_STORED_CACHE, te.getClass(), "getStoredItemType");
                     ItemStack st = sm != null ? (ItemStack) sm.invoke(te) : null;
@@ -3055,11 +3121,54 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         itemCount = st.stackSize;
                         status = itemCap > 0 ? String.format(Locale.US, "%d / %d", itemCount, itemCap) : String.valueOf(itemCount);
                     }
+                } else if (teCls.contains("storagedrawers")) {
+                    Method cntM = findNoArgMethodCached(SD_DRAWER_COUNT_CACHE, te.getClass(), "getDrawerCount");
+                    Method getM = SD_GET_DRAWER_CACHE.computeIfAbsent(te.getClass(), cls -> {
+                        try { return cls.getMethod("getDrawer", int.class); } catch (Throwable t) { return null; }
+                    });
+                    Method enM = SD_IS_ENABLED_CACHE.computeIfAbsent(te.getClass(), cls -> {
+                        try { return cls.getMethod("isDrawerEnabled", int.class); } catch (Throwable t) { return null; }
+                    });
+                    if (cntM != null && getM != null) {
+                        int dCount = Math.min(8, Math.max(0, ((Number) cntM.invoke(te)).intValue()));
+                        for (int s = 0; s < dCount; s++) {
+                            if (enM != null && !Boolean.TRUE.equals(enM.invoke(te, s))) continue;
+                            Object drawer = getM.invoke(te, s);
+                            if (drawer == null) continue;
+                            Method emptyM = findNoArgMethodCached(SD_IS_EMPTY_CACHE, drawer.getClass(), "isEmpty");
+                            Method protoM = findNoArgMethodCached(SD_PROTO_CACHE, drawer.getClass(), "getStoredItemPrototype");
+                            Method scM = findNoArgMethodCached(SD_COUNT_CACHE, drawer.getClass(), "getStoredItemCount");
+                            Method capM = findNoArgMethodCached(SD_MAX_CAP_CACHE, drawer.getClass(), "getMaxCapacity");
+                            boolean isEmpty = emptyM != null && Boolean.TRUE.equals(emptyM.invoke(drawer));
+                            ItemStack proto = (!isEmpty && protoM != null) ? (ItemStack) protoM.invoke(drawer) : null;
+                            long sc = (!isEmpty && scM != null) ? ((Number) scM.invoke(drawer)).longValue() : 0L;
+                            long cap = (capM != null) ? ((Number) capM.invoke(drawer)).longValue() : 0L;
+                            String sName = (proto != null) ? proto.getDisplayName() : "";
+                            if (drawerSlotsJson == null) drawerSlotsJson = new StringBuilder("[");
+                            else drawerSlotsJson.append(',');
+                            drawerSlotsJson.append("{\"slot\":").append(s)
+                                    .append(",\"itemName\":\"").append(escapeJson(sName)).append("\"")
+                                    .append(",\"itemCount\":").append(sc)
+                                    .append(",\"itemCapacity\":").append(cap).append('}');
+                            if (itemCount < 0L && proto != null) {
+                                itemName = sName;
+                                itemCount = sc;
+                                itemCap = cap;
+                                status = cap > 0L ? String.format(Locale.US, "%d / %d", sc, cap) : String.valueOf(sc);
+                            }
+                        }
+                        if (drawerSlotsJson != null) drawerSlotsJson.append(']');
+                        if (itemCount < 0L && dCount > 0) {
+                            itemCount = 0L;
+                            itemCap = 0L;
+                            status = "Empty";
+                        }
+                    }
                 }
             }
         } catch (Throwable ignored) {}
 
-        StringBuilder jb = new StringBuilder(192);
+        StringBuilder jb = new StringBuilder(224);
         jb.append("{\"x\":").append(x).append(",\"y\":").append(y).append(",\"z\":").append(z)
           .append(",\"name\":\"").append(escapeJson(name)).append("\"")
           .append(",\"status\":\"").append(escapeJson(status)).append("\"")
@@ -3071,6 +3180,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
               .append(",\"euPercent\":").append(String.format(Locale.US, "%.1f", euPercent))
               .append(",\"euRate\":\"").append(escapeJson(euRate)).append("\"")
               .append(",\"euRateNum\":").append(String.format(Locale.US, "%.1f", euRateNum));
+            if (euStoredNum >= 0.0) {
+                jb.append(",\"euStoredNum\":").append(String.format(Locale.US, "%.1f", euStoredNum))
+                  .append(",\"euCapacityNum\":").append(String.format(Locale.US, "%.1f", euCapacityNum));
+            }
         }
         if (fluidPercent >= 0.0) {
             jb.append(",\"fluidName\":\"").append(escapeJson(fluidName)).append("\"")
@@ -3082,6 +3195,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             jb.append(",\"itemName\":\"").append(escapeJson(itemName)).append("\"")
               .append(",\"itemCount\":").append(itemCount)
               .append(",\"itemCapacity\":").append(itemCap);
+        }
+        if (drawerSlotsJson != null) {
+            jb.append(",\"drawerSlots\":").append(drawerSlotsJson);
         }
         jb.append('}');
         return jb.toString();
@@ -3442,7 +3558,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     JsonObject json = new JsonParser().parse(new String(data, 5, len, StandardCharsets.UTF_8)).getAsJsonObject();
                     if (json.has("pollBlocks") && json.get("pollBlocks").isJsonArray()) {
                         com.google.gson.JsonArray arr = json.getAsJsonArray("pollBlocks");
-                        int n = Math.min(arr.size(), 32);
+                        int n = Math.min(arr.size(), 64);
                         int[][] coords = new int[n][3];
                         for (int i = 0; i < n; i++) {
                             com.google.gson.JsonArray pt = arr.get(i).getAsJsonArray();

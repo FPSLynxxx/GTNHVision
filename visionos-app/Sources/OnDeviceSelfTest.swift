@@ -26,10 +26,10 @@ enum OnDeviceSelfTest {
     static func run(
         bridge: BridgeClient,
         sceneManager: SceneManager,
-        windowManager: SpatialWindowManager,
+        wm: WMStore,
         dashboardStore: CustomDashboardStore
     ) {
-        _ = windowManager
+        _ = wm
         _ = dashboardStore
         Task { @MainActor in
             let start = CFAbsoluteTimeGetCurrent()
@@ -55,19 +55,20 @@ enum OnDeviceSelfTest {
             let texOk: (Bool, String) = await runAsyncMetalBlitCheck()
             checks.append(SelfTestCheckResult(name: "low_level_texture_blit", passed: texOk.0, detail: texOk.1))
 
-            // 3. WindowManager Pop-Out Custom GUI Lifecycle (Strictly Isolated Ephemeral Instance)
-            let testWM = SpatialWindowManager(ephemeral: true)
+            // 3. SpatialWM v2 Pop-Out, Undo/Redo & Close Lifecycle (Strictly Isolated Ephemeral Instance)
+            let testWM = WMStore(ephemeral: true)
             let tempSpec = CustomDashboardSpec(id: "__selftest_dash__", title: "SelfTest GUI", icon: "bolt.fill", widgets: [])
-            testWM.popOutDashboard(tempSpec)
-            let opened = testWM.isDashboardPoppedOut(tempSpec.id)
-            testWM.popOutDashboard(tempSpec)
-            let uniqueCount = testWM.windows.filter { $0.poppedDashboardId == tempSpec.id }.count
-            testWM.close(id: testWM.poppedDashboardWindowId(for: tempSpec.id))
-            let closedCleanly = !testWM.isDashboardPoppedOut(tempSpec.id)
+            let popped = testWM.popOutDashboard(tempSpec)
+            let opened = testWM.windows.contains { $0.payload.dashboardId == tempSpec.id && $0.isOpen }
+            _ = testWM.popOutDashboard(tempSpec)
+            let uniqueCount = testWM.windows.filter { $0.payload.dashboardId == tempSpec.id }.count
+            testWM.close(id: popped.id)
+            let closedCleanly = !testWM.windows.contains { $0.payload.dashboardId == tempSpec.id && $0.isOpen }
+            let undoRestored = testWM.undo() && testWM.windows.contains { $0.payload.dashboardId == tempSpec.id && $0.isOpen }
             checks.append(SelfTestCheckResult(
                 name: "window_manager_popout_lifecycle",
-                passed: opened && uniqueCount == 1 && closedCleanly,
-                detail: "opened=\(opened), unique=\(uniqueCount), closed=\(closedCleanly)"
+                passed: opened && uniqueCount == 1 && closedCleanly && undoRestored,
+                detail: "opened=\(opened), unique=\(uniqueCount), closed=\(closedCleanly), undo=\(undoRestored)"
             ))
 
             // 4. CustomDashboardStore Manual Block Binding + 60-Sample Sparkline Cap (Isolated Ephemeral Instance)
@@ -87,10 +88,10 @@ enum OnDeviceSelfTest {
                     AssignedBlockMetric(
                         x: -99999, y: 64, z: -99999, name: "SelfTest LSC", status: "Running",
                         progress: nil, progressText: nil,
-                        euStored: "1G", euCapacity: "2G", euPercent: 50.0,
+                        euStored: "1G", euCapacity: "2G", euStoredNum: 1_000_000_000, euCapacityNum: 2_000_000_000, euPercent: 50.0,
                         euRate: "+\(i)", euRateNum: Double(i),
                         fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
-                        itemName: nil, itemCount: nil, itemCapacity: nil
+                        itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil
                     )
                 ])
             }

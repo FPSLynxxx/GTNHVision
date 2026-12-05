@@ -5,12 +5,11 @@ import SwiftUI
 struct ControlPanelView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
-    @EnvironmentObject private var windowManager: SpatialWindowManager
+    @EnvironmentObject private var wm: WMStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
-    @State private var newLayoutName: String = ""
 
     var body: some View {
         ScrollView {
@@ -30,8 +29,6 @@ struct ControlPanelView: View {
                 lightingSection
                 Divider().overlay(Color.white.opacity(0.14))
                 xraySection
-                Divider().overlay(Color.white.opacity(0.14))
-                savedLayoutsSection
                 Divider().overlay(Color.white.opacity(0.14))
                 renderRadiusSection
                 Divider().overlay(Color.white.opacity(0.14))
@@ -151,7 +148,7 @@ struct ControlPanelView: View {
                 }
 
                 Button {
-                    windowManager.toggle(.alerts)
+                    wm.toggle(.alerts)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: sceneManager.alertBeacons.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
@@ -179,11 +176,11 @@ struct ControlPanelView: View {
                     .foregroundStyle(Color.secondary)
                 Spacer()
                 Button {
-                    openWindow(id: "CompanionWindow")
+                    wm.toggle(.waila)
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "sidebar.right")
-                        Text("2D Side HUD")
+                        Image(systemName: "cube.transparent")
+                        Text("Spawn WAILA")
                             .font(.caption.bold())
                             .lineLimit(1)
                             .fixedSize()
@@ -194,7 +191,7 @@ struct ControlPanelView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .tint(sceneManager.isCompanionWindowOpen ? Color.green.opacity(0.75) : Color.cyan)
+                .tint(Color.cyan)
                 .hoverEffect(.highlight)
             }
 
@@ -445,113 +442,6 @@ struct ControlPanelView: View {
                     .buttonBorderShape(.capsule)
                     .tint(isSelected ? Color.blue : Color.gray.opacity(0.35))
                     .hoverEffect(.highlight)
-                }
-            }
-        }
-    }
-
-    private var savedLayoutsSection: some View {
-        let activeModeLabel = windowManager.activeMode == .tabletop ? "Tabletop" : "1:1 Immersive"
-        let sortedLayouts = windowManager.savedLayouts.sorted { a, b in
-            let aMatches = (a.mode ?? windowManager.activeMode) == windowManager.activeMode
-            let bMatches = (b.mode ?? windowManager.activeMode) == windowManager.activeMode
-            if aMatches != bMatches { return aMatches }
-            return a.createdAt > b.createdAt
-        }
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Custom HUD Layouts")
-                    .font(.caption.bold())
-                    .foregroundStyle(Color.secondary)
-                Spacer()
-                Text(activeModeLabel)
-                    .font(.caption2.bold())
-                    .foregroundStyle(windowManager.activeMode == .tabletop ? Color.cyan : Color.indigo)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background((windowManager.activeMode == .tabletop ? Color.cyan : Color.indigo).opacity(0.18), in: Capsule())
-            }
-
-            HStack(spacing: 8) {
-                TextField("Layout name…", text: $newLayoutName)
-                    .textFieldStyle(.roundedBorder)
-                Button {
-                    _ = windowManager.saveCurrentLayout(named: newLayoutName)
-                    newLayoutName = ""
-                } label: {
-                    Text("Save")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.black)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 40)
-                }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .tint(Color.cyan)
-                .hoverEffect(.highlight)
-            }
-
-            if !sortedLayouts.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(sortedLayouts) { layout in
-                        HStack(spacing: 8) {
-                            Button {
-                                windowManager.loadSavedLayout(id: layout.id)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "rectangle.3.group")
-                                        .font(.caption)
-                                    Text(layout.name)
-                                        .font(.caption.bold())
-                                        .lineLimit(1)
-                                    if let m = layout.mode {
-                                        Text(m == .tabletop ? "TT" : "1:1")
-                                            .font(.system(size: 9, weight: .bold))
-                                            .foregroundStyle(m == .tabletop ? Color.cyan : Color.indigo)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background((m == .tabletop ? Color.cyan : Color.indigo).opacity(0.22), in: Capsule())
-                                    }
-                                    Spacer(minLength: 4)
-                                    Text("\(Int(round(layout.globalUIScale * 100)))%")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(Color.secondary)
-                                }
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 12)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                            }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                            .hoverEffect(.highlight)
-
-                            Button {
-                                _ = windowManager.saveCurrentLayout(named: layout.name)
-                            } label: {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(Color.cyan)
-                                    .frame(width: 38, height: 38)
-                                    .background(Color.cyan.opacity(0.16), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .hoverEffect(.highlight)
-                            .help("Overwrite saved layout with current workspace")
-
-                            Button {
-                                windowManager.deleteSavedLayout(id: layout.id)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(Color.red)
-                                    .frame(width: 38, height: 38)
-                                    .background(Color.red.opacity(0.16), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .hoverEffect(.highlight)
-                            .help("Delete saved layout")
-                        }
-                    }
                 }
             }
         }

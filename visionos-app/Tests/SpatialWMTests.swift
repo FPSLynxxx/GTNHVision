@@ -1,0 +1,324 @@
+import XCTest
+import simd
+@testable import GTNHVision
+
+@MainActor
+final class SpatialWMTests: XCTestCase {
+
+    private func makeSampleInspect(x: Int = 10, y: Int = 64, z: Int = -20, name: String = "Electric Blast Furnace") -> InspectResult {
+        InspectResult(
+            x: x, y: y, z: z, meta: 0,
+            name: name, mod: "GregTech", category: "Machine",
+            status: "Active", statusColor: "#22C55E",
+            progress: 0.45, progressText: "45%", euText: "512 EU/t",
+            lines: ["Coil: Kanthal", "Temp: 2700K"], items: [],
+            wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
+            wailaError: nil, validateId: nil, isValid: true
+        )
+    }
+
+    func testLifecyclePopOutRenameDuplicateUndoRedoAndZFocus() {
+        let store = WMStore(ephemeral: true)
+
+        // Open, toggle, minimize, restore
+        let waila = store.open(.waila)
+        XCTAssertTrue(waila.isOpen)
+        XCTAssertFalse(waila.isMinimized)
+
+        store.minimize(id: waila.id)
+        XCTAssertTrue(store.window(id: waila.id)?.isMinimized == true)
+        XCTAssertTrue(store.visibleWindows.isEmpty)
+
+        store.restore(id: waila.id)
+        XCTAssertFalse(store.window(id: waila.id)?.isMinimized == true)
+
+        // Custom naming + undo/redo
+        store.renameWindow(id: waila.id, name: "EBF Monitor")
+        XCTAssertEqual(store.window(id: waila.id)?.displayTitle, "EBF Monitor")
+        XCTAssertTrue(store.canUndo)
+        XCTAssertTrue(store.undo())
+        XCTAssertEqual(store.window(id: waila.id)?.displayTitle, "WAILA Inspector")
+        XCTAssertTrue(store.redo())
+        XCTAssertEqual(store.window(id: waila.id)?.displayTitle, "EBF Monitor")
+
+        // Unlimited pop-out windows & general duplication
+        let pop1 = store.popOut(kind: .alerts, title: "Alert Feed A")
+        let pop2 = store.popOut(kind: .alerts, title: "Alert Feed B")
+        XCTAssertNotEqual(pop1.id, pop2.id)
+        let dup = store.duplicateWindow(id: pop1.id)
+        XCTAssertNotNil(dup)
+        XCTAssertEqual(store.openWindows.count, 4)
+
+        // Z-order focusing
+        store.focus(id: waila.id)
+        let maxZ = store.windows.map(\.zOrder).max() ?? 0
+        XCTAssertEqual(store.window(id: waila.id)?.zOrder, maxZ)
+
+        // Hide all / Show all
+        store.hideAll()
+        XCTAssertTrue(store.visibleWindows.isEmpty)
+        store.showAll()
+        XCTAssertEqual(store.visibleWindows.count, 4)
+    }
+
+    func testDuplicateAndLockWailaLiveAutoUpdatesAndPngCache() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wm_png_\(UUID().uuidString)", isDirectory: true)
+        let cache = WMImageCache(directory: tmpDir)
+        let store = WMStore(ephemeral: true, imageCache: cache)
+
+        // Valid 1x1 transparent PNG in base64
+        let tinyPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        let img = cache.storeBase64Sync(tinyPngB64, forKey: "test_key")
+        XCTAssertNotNil(img)
+        XCTAssertNotNil(cache.image(forKey: "test_key"))
+
+        let locked = store.duplicateAndLockWaila(result: makeSampleInspect())
+        XCTAssertTrue(locked.payload.isLockedWaila)
+        XCTAssertTrue(locked.payload.isLiveAutoUpdateEnabled)
+
+        // Live auto-update mutates matching locked card
+        let updated = makeSampleInspect(name: "EBF Mk2")
+        store.applyLiveWailaUpdate(updated)
+        XCTAssertEqual(store.window(id: locked.id)?.title, "EBF Mk2")
+
+        // Freeze stops live updates
+        store.toggleLiveAutoUpdate(id: locked.id)
+        XCTAssertFalse(store.window(id: locked.id)?.payload.isLiveAutoUpdateEnabled == true)
+        store.applyLiveWailaUpdate(makeSampleInspect(name: "Should Ignore"))
+        XCTAssertEqual(store.window(id: locked.id)?.title, "EBF Mk2")
+
+        try? FileManager.default.removeItem(at: tmpDir)
+    }
+
+    func testMagneticSnapAdjustmentAvoidOverlapWhileDockedAndSubtreeMove() {
+        let store = WMStore(ephemeral: true)
+        let root = store.popOut(kind: .waila, title: "Root", near: SIMD3<Float>(0, 0.10, 0))
+        let child = store.popOut(kind: .alerts, title: "Child", near: SIMD3<Float>(0.80, 0.10, 0))
+
+        // Drag child close to root's right edge so magnetic snap triggers
+        let rootW = root.widthMeters()
+        let childW = child.widthMeters()
+        let targetX = WMLayoutEngine.horizontalArcSpacing(halfW1: rootW * 0.5, halfW2: childW * 0.5, radialOffset: 0)
+        store.beginDrag(id: child.id)
+        store.updateDrag(id: child.id, deltaWorkspace: SIMD3<Float>(targetX - child.position.x, 0, 0))
+        XCTAssertNotNil(store.liveSnapPreview)
+        store.endDrag(id: child.id)
+
+        XCTAssertEqual(store.window(id: child.id)?.dock?.parentId, root.id)
+        XCTAssertEqual(store.window(id: child.id)?.dock?.edge, .right)
+
+        // Post-snap magnetic slide adjustment along the docked edge
+        let beforeY = store.window(id: child.id)?.position.y ?? 0
+        store.adjustDockedSlide(id: child.id, delta: 0.08)
+        let afterY = store.window(id: child.id)?.position.y ?? 0
+        XCTAssertGreaterThan(afterY, beforeY + 0.05)
+
+        // Dock a second child onto the same right edge -> overlap avoidance MUST shift it clear!
+        let child2 = store.popOut(kind: .environment, title: "Child 2", near: SIMD3<Float>(0.90, 0.10, 0))
+        let targetX2 = WMLayoutEngine.horizontalArcSpacing(halfW1: rootW * 0.5, halfW2: child2.widthMeters() * 0.5, radialOffset: 0)
+        store.beginDrag(id: child2.id)
+        store.updateDrag(id: child2.id, deltaWorkspace: SIMD3<Float>(targetX2 - child2.position.x, afterY - child2.position.y, 0))
+        store.endDrag(id: child2.id)
+
+        if let c1 = store.window(id: child.id), let c2 = store.window(id: child2.id) {
+            let box1 = WMLayoutEngine.PanelBox(id: c1.id, center: c1.position, halfW: c1.widthMeters() * 0.5, halfH: c1.heightMeters() * 0.5)
+            let box2 = WMLayoutEngine.PanelBox(id: c2.id, center: c2.position, halfW: c2.widthMeters() * 0.5, halfH: c2.heightMeters() * 0.5)
+            XCTAssertFalse(WMLayoutEngine.boxesOverlap(box1, box2, marginX: 0.0, marginY: 0.0))
+        }
+
+        // Moving root moves docked subtree together!
+        let oldChildX = store.window(id: child.id)?.position.x ?? 0
+        store.beginDrag(id: root.id)
+        store.updateDrag(id: root.id, deltaWorkspace: SIMD3<Float>(-0.20, 0.05, 0))
+        store.endDrag(id: root.id)
+        let newChildX = store.window(id: child.id)?.position.x ?? 0
+        XCTAssertLessThan(newChildX, oldChildX - 0.10)
+    }
+
+    func testLockGroupMoveResizeUIScaleAutoTidyPresetsAndPersistence() {
+        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("wm_persist_\(UUID().uuidString).json")
+        let persistence = WMPersistence(fileURL: tmpFile)
+        let store = WMStore(ephemeral: false, persistence: persistence)
+
+        let a = store.popOut(kind: .waila, title: "Panel A", near: SIMD3<Float>(-0.40, 0.10, 0))
+        let b = store.popOut(kind: .environment, title: "Panel B", near: SIMD3<Float>(0.40, 0.10, 0))
+        store.lockWindowsTogether([a.id, b.id])
+
+        // Moving A moves locked-group partner B together
+        let oldBX = store.window(id: b.id)?.position.x ?? 0
+        store.beginDrag(id: a.id)
+        store.updateDrag(id: a.id, deltaWorkspace: SIMD3<Float>(0.15, 0, 0))
+        store.endDrag(id: a.id)
+        let newBX = store.window(id: b.id)?.position.x ?? 0
+        XCTAssertGreaterThan(newBX, oldBX + 0.10)
+
+        // 3D resize & global UI scale
+        store.beginResize(id: a.id, corner: .bottomRight)
+        store.updateResize(id: a.id, deltaWorkspace: SIMD3<Float>(0.10, -0.10, 0))
+        store.endResize(id: a.id)
+        XCTAssertGreaterThan(store.window(id: a.id)?.userScale ?? 1.0, 1.05)
+
+        store.setGlobalUIScale(1.25)
+        XCTAssertEqual(store.globalUIScale, 1.25, accuracy: 0.001)
+
+        // Auto-tidy arc & stack
+        store.autoTidy(style: .curvedArc)
+        store.autoTidy(style: .verticalStack)
+
+        // Preset save, rename, load
+        let preset = store.savePreset(named: "Factory Ops")
+        store.renamePreset(id: preset.id, to: "Power Room")
+        XCTAssertEqual(store.presets.first(where: { $0.id == preset.id })?.name, "Power Room")
+
+        // Persistence across sessions
+        let reloaded = WMStore(ephemeral: false, persistence: persistence)
+        XCTAssertEqual(reloaded.globalUIScale, 1.25, accuracy: 0.001)
+        XCTAssertEqual(reloaded.presets.first?.name, "Power Room")
+        XCTAssertNotNil(reloaded.window(id: a.id))
+
+        persistence.deleteStore()
+    }
+
+    func testAutoTidyRespectsAppleVisionOSComfortableFieldOfView() {
+        let store = WMStore(ephemeral: true)
+        // Spawn 5 wide windows so a single row would exceed Apple HIG's comfortable ±38° primary FoV
+        for i in 1...5 {
+            _ = store.popOut(kind: .waila, title: "Panel \(i)")
+        }
+        store.autoTidy(style: .curvedArc)
+
+        // Two-row wrap must keep horizontal arc tightly inside comfortable FoV and use multiple Y levels
+        let ys = Set(store.visibleWindows.map { Int(round($0.position.y * 100)) })
+        XCTAssertGreaterThanOrEqual(ys.count, 2, "Auto-Tidy Arc should wrap to 2 rows rather than pushing panels behind the user's neck")
+        let maxArc = WMLayoutEngine.orbitRadiusMeters * WMLayoutEngine.comfortableFovHalfAngleRad + 0.35
+        for w in store.visibleWindows {
+            XCTAssertLessThanOrEqual(abs(w.position.x), maxArc)
+        }
+    }
+
+    func testResizingWindowPreservesFullChromeHandleClearanceWithNeighbors() {
+        let store = WMStore(ephemeral: true)
+        let left = store.popOut(kind: .waila, title: "Left", near: SIMD3<Float>(-0.24, 0.08, 0))
+        let right = store.popOut(kind: .alerts, title: "Right", near: SIMD3<Float>(0.24, 0.08, 0))
+
+        // Resize Left dramatically larger toward Right
+        store.beginResize(id: left.id, corner: .bottomRight)
+        store.updateResize(id: left.id, deltaWorkspace: SIMD3<Float>(0.28, -0.24, 0))
+        store.endResize(id: left.id)
+
+        guard let l = store.window(id: left.id), let r = store.window(id: right.id) else {
+            return XCTFail("Missing windows after resize")
+        }
+        let lHalf = l.halfSizeMeters(globalScale: store.globalUIScale)
+        let rHalf = r.halfSizeMeters(globalScale: store.globalUIScale)
+        let gapX = abs(l.position.x - r.position.x) - (lHalf.x + rHalf.x)
+        let gapY = abs(l.position.y - r.position.y) - (lHalf.y + rHalf.y)
+        // Must clear chrome handles on at least one axis (>= separationGapX or separationGapY)
+        XCTAssertTrue(
+            gapX >= WMLayoutEngine.separationGapXMeters - 0.005 || gapY >= WMLayoutEngine.separationGapYMeters - 0.005,
+            "Expected chrome-safe clearance after resize, got gapX=\(gapX), gapY=\(gapY)"
+        )
+    }
+
+    func testSuggestions2Through7HeightMatchToastGroupQuickConfigFovAndPositionLock() {
+        let store = WMStore(ephemeral: true)
+        let a = store.popOut(kind: .waila, title: "Power A", near: SIMD3<Float>(-0.20, 0.08, 0))
+        let b = store.popOut(kind: .alerts, title: "Power B", near: SIMD3<Float>(0.25, 0.08, 0))
+
+        // #4 Lock group with color swatch & quick config (rename, color, pin, hide, ungroup)
+        guard let grp = store.lockWindowsTogether([a.id, b.id], name: "Power Wall", color: .mint) else {
+            return XCTFail("Expected lock group creation")
+        }
+        XCTAssertEqual(grp.name, "Power Wall")
+        XCTAssertEqual(grp.color, .mint)
+        store.renameLockGroup(id: grp.id, to: "Main Bus")
+        store.setLockGroupColor(id: grp.id, color: .lavender)
+        XCTAssertEqual(store.lockGroup(for: grp.id)?.name, "Main Bus")
+        XCTAssertEqual(store.lockGroup(for: grp.id)?.color, .lavender)
+
+        // #7 Position Lock prevents drag/resize & keeps window immovable
+        store.togglePositionLocked(id: a.id)
+        XCTAssertTrue(store.window(id: a.id)?.isPositionLocked == true)
+        let lockedPosBefore = store.window(id: a.id)?.position
+        store.beginDrag(id: a.id)
+        store.updateDrag(id: a.id, deltaWorkspace: SIMD3<Float>(0.50, 0.20, 0))
+        store.endDrag(id: a.id)
+        XCTAssertEqual(store.window(id: a.id)?.position, lockedPosBefore)
+
+        // #3 Soft-delete toast emitted when closing pop-out
+        store.close(id: b.id)
+        XCTAssertNotNil(store.recentToast)
+        XCTAssertTrue(store.recentToast?.canUndo == true)
+
+        // Sync UI's copies Tabletop layout/scale/windows into 1:1 Immersive while preserving 1:1 anchor
+        store.setGlobalUIScale(1.20)
+        let immAnchorBefore = store.workspaceAnchor(for: .immersive)
+        store.syncUIsAcrossModes()
+        store.setActiveMode(.immersive)
+        XCTAssertEqual(store.globalUIScale, 1.20, accuracy: 0.001)
+        XCTAssertNotNil(store.window(id: a.id))
+        XCTAssertEqual(store.workspaceAnchor(for: .immersive), immAnchorBefore)
+    }
+
+    func testWave1And2MixMatchMultiBlockTotalsDrawerSlotsAndThresholdAlarms() {
+        let dashStore = CustomDashboardStore(ephemeral: true)
+        let dash = dashStore.createBlankDashboard(title: "Petrochem & Power")
+
+        let hvBuf = BoundBlockRef(x: 130, y: 64, z: -38, blockName: "HV Battery Buffer")
+        let lsc = BoundBlockRef(x: 136, y: 64, z: -38, blockName: "LSC")
+        let oilTank = BoundBlockRef(x: 118, y: 64, z: -40, blockName: "Crude Oil Tank")
+        let fuelTank = BoundBlockRef(x: 122, y: 64, z: -40, blockName: "Diesel Fuel Tank")
+        let berryDrawer = BoundBlockRef(x: 114, y: 65, z: -36, blockName: "Oil Berry Drawer", slot: 0)
+
+        let totalPowerWidget = DashboardWidget(
+            kind: .progressBar,
+            label: "Total System Power",
+            accent: .cyan,
+            source: .multiBlockAggregate(blocks: [hvBuf, lsc], field: .energyCharge, op: .sum)
+        )
+        let fuelWidget = DashboardWidget(
+            kind: .progressBar,
+            label: "Diesel Fuel Tank",
+            accent: .amber,
+            source: .multiBlockAggregate(blocks: [fuelTank], field: .fluidLevel, op: .sum),
+            threshold: DashboardThresholdRule(comparator: .below, thresholdPercent: 25.0, severity: .warn, spawn3DBeacon: true)
+        )
+        let berryWidget = DashboardWidget(
+            kind: .metricText,
+            label: "Oil Berries",
+            accent: .purple,
+            source: .multiBlockAggregate(blocks: [berryDrawer], field: .storageCount, op: .sum)
+        )
+        let chainWidget = DashboardWidget(
+            kind: .productionChain,
+            label: "Oil Chain",
+            accent: .cyan,
+            source: .productionChain(stages: [
+                ChainStageBinding(label: "Oil Berries", blocks: [berryDrawer], field: .storageCount, accent: .purple),
+                ChainStageBinding(label: "Crude Oil", blocks: [oilTank], field: .fluidLevel, accent: .amber),
+                ChainStageBinding(label: "Diesel", blocks: [fuelTank], field: .fluidLevel, accent: .amber),
+                ChainStageBinding(label: "Power", blocks: [hvBuf, lsc], field: .energyCharge, accent: .cyan)
+            ])
+        )
+        dashStore.addWidget(to: dash.id, widget: totalPowerWidget)
+        dashStore.addWidget(to: dash.id, widget: fuelWidget)
+        dashStore.addWidget(to: dash.id, widget: berryWidget)
+        dashStore.addWidget(to: dash.id, widget: chainWidget)
+
+        // All 5 unique coordinates gathered automatically across single, aggregate & chain widgets
+        XCTAssertEqual(dashStore.allAssignedBlockCoords.count, 5)
+
+        // Ingest polled metrics (HV Buffer + LSC + Oil Tank + Low Diesel Tank + Multi-Slot Oil Berry Drawer)
+        dashStore.recordPolledBlockMetrics([
+            AssignedBlockMetric(x: 130, y: 64, z: -38, name: "HV Battery Buffer", status: "Charging", progress: nil, progressText: nil, euStored: "12.8M", euCapacity: "16M", euStoredNum: 12_800_000, euCapacityNum: 16_000_000, euPercent: 80, euRate: "+2k", euRateNum: 2048, fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil, itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil),
+            AssignedBlockMetric(x: 136, y: 64, z: -38, name: "LSC", status: "Charging", progress: nil, progressText: nil, euStored: "1.42G", euCapacity: "2.50G", euStoredNum: 1_420_000_000, euCapacityNum: 2_500_000_000, euPercent: 56.8, euRate: "+8k", euRateNum: 8192, fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil, itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil),
+            AssignedBlockMetric(x: 118, y: 64, z: -40, name: "Super Tank", status: "Active", progress: nil, progressText: nil, euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil, euRate: nil, euRateNum: nil, fluidName: "Crude Oil", fluidStored: 3_200_000, fluidCapacity: 4_000_000, fluidPercent: 80.0, itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil),
+            AssignedBlockMetric(x: 122, y: 64, z: -40, name: "Super Tank", status: "Low", progress: nil, progressText: nil, euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil, euRate: nil, euRateNum: nil, fluidName: "Diesel", fluidStored: 600_000, fluidCapacity: 4_000_000, fluidPercent: 15.0, itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil),
+            AssignedBlockMetric(x: 114, y: 65, z: -36, name: "Oak Drawer 2x2", status: "12480 / 16384", progress: nil, progressText: nil, euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil, euRate: nil, euRateNum: nil, fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil, itemName: "Oil Berry", itemCount: 12480, itemCapacity: 16384, drawerSlots: [DrawerSlotMetric(slot: 0, itemName: "Oil Berry", itemCount: 12480, itemCapacity: 16384)])
+        ])
+
+        // Threshold alarm (< 25%) on 15% Diesel Fuel Tank must emit a 3D alert beacon!
+        XCTAssertEqual(dashStore.triggeredWidgetBeacons.count, 1)
+        XCTAssertEqual(dashStore.triggeredWidgetBeacons.first?.label, "Diesel Fuel Tank")
+    }
+}

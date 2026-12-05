@@ -3,57 +3,66 @@ import SwiftUI
 @main
 struct GTNHVisionApp: App {
     @StateObject private var bridge = BridgeClient()
-    @StateObject private var windowManager = SpatialWindowManager()
+    @StateObject private var wm = WMStore()
     @StateObject private var dashboardStore = CustomDashboardStore()
     @State private var immersionStyle: ImmersionStyle = .progressive(0.0...1.0, initialAmount: 1.0)
 
     var body: some Scene {
         // 1. Primary Shared-Space Tabletop Volume (`UIWindowSceneSessionRoleVolumetricApplication`):
-        //    Lives in the visionOS Shared Space so ALL your other Vision Pro apps (Safari, Discord,
-        //    Mac Virtual Display, Music, etc.) stay open and usable right alongside your GTNH base!
-        //    Sized at visionOS's crisp 2.00m x 1.45m x 2.00m volumetric ceiling (never clipped/clamped by OS!).
+        //    Lives in visionOS Shared Space so your other Vision Pro apps (Mac Virtual Display, Safari, Discord)
+        //    stay open right alongside your GTNH base!
         WindowGroup(id: "TabletopVolume") {
             DioramaView()
                 .volumeBaseplateVisibility(.hidden)
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
                 .environmentObject(bridge.profiler)
-                .environmentObject(windowManager)
+                .environmentObject(wm)
                 .environmentObject(dashboardStore)
         }
         .windowStyle(.volumetric)
         .defaultSize(width: 2.00, height: 1.45, depth: 2.00, in: .meters)
 
-        // 2. Detachable 2D Companion Side-Window (`WindowGroup(id: "CompanionWindow")`):
-        //    Park directly beside your Virtual Monitor's left or right bezel in Shared Space for hands-free
-        //    live WAILA (crosshair-synced), Machine Alerts, Environment/Clock, and Custom Power GUIs!
-        WindowGroup(id: "CompanionWindow") {
-            CompanionWindowView()
+        // 2. Native visionOS (XROS) 2D Main Settings & Control Hub (`WindowGroup(id: "ControlHub")`):
+        //    Uses authentic visionOS system glass, leading + bottom ornaments, and room-scale placement.
+        //    Everything spawned from it (WAILA, Alerts, Custom GUIs, Environment, unlimited pop-outs)
+        //    lives in `WMStore` / `WMRig`!
+        WindowGroup(id: "ControlHub") {
+            WMControlHubView()
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
                 .environmentObject(bridge.profiler)
-                .environmentObject(windowManager)
+                .environmentObject(wm)
                 .environmentObject(dashboardStore)
+                .onAppear { bridge.sceneManager.isCompanionWindowOpen = true }
+                .onDisappear { bridge.sceneManager.isCompanionWindowOpen = false }
         }
-        .windowStyle(.plain)
-        .defaultSize(width: 460, height: 680)
+        .defaultWindowPlacement { _, context in
+            WMControlHubPlacement.placement(in: context)
+        }
+        .windowResizability(.contentMinSize)
 
         // 3. Explicit Full-Space 1:1 Walk-Inside & 360° Sky Dome (`ImmersiveSpace`):
-        //    Opens ONLY when the user explicitly taps "Enter 1:1 Space" (note: visionOS hides other apps
-        //    while any ImmersiveSpace is open; tapping "Exit to Tabletop" returns immediately to Shared Space!).
         ImmersiveSpace(id: "FullScaleSpace") {
             ImmersiveWorldView(immersionStyle: $immersionStyle)
                 .environmentObject(bridge)
                 .environmentObject(bridge.sceneManager)
                 .environmentObject(bridge.profiler)
-                .environmentObject(windowManager)
+                .environmentObject(wm)
                 .environmentObject(dashboardStore)
         }
         .immersionStyle(selection: $immersionStyle, in: .progressive(0.0...1.0, initialAmount: 1.0), .full, .mixed)
         .upperLimbVisibility(.visible)
 
-        // 3. Legacy 2D scene-restoration shims: prevents visionOS `AppSceneDelegate.findSceneListItem` crash
-        //    when upgrading in-place over older builds that persisted `LauncherWindow`, `ControlPanel`, or `InspectorWindow`.
+        // 4. Legacy 2D scene-restoration shims: prevents visionOS `AppSceneDelegate.findSceneListItem` crash
+        //    when upgrading in-place over older builds that persisted legacy scene IDs.
+        WindowGroup(id: "CompanionWindow") {
+            LegacySceneRedirectView(sceneId: "CompanionWindow", openControlHub: true)
+                .environmentObject(bridge.sceneManager)
+        }
+        .windowStyle(.plain)
+        .defaultSize(width: 10, height: 10)
+
         WindowGroup(id: "LauncherWindow") {
             LegacySceneRedirectView(sceneId: "LauncherWindow")
                 .environmentObject(bridge.sceneManager)
@@ -62,7 +71,7 @@ struct GTNHVisionApp: App {
         .defaultSize(width: 10, height: 10)
 
         WindowGroup(id: "ControlPanel") {
-            LegacySceneRedirectView(sceneId: "ControlPanel")
+            LegacySceneRedirectView(sceneId: "ControlPanel", openControlHub: true)
                 .environmentObject(bridge.sceneManager)
         }
         .windowStyle(.plain)
@@ -84,6 +93,7 @@ private enum LegacyRedirectCoordinator {
 
 private struct LegacySceneRedirectView: View {
     let sceneId: String
+    var openControlHub: Bool = false
     @EnvironmentObject private var sceneManager: SceneManager
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -98,6 +108,9 @@ private struct LegacySceneRedirectView: View {
                     && !LegacyRedirectCoordinator.hasRequestedTabletopOpen {
                     LegacyRedirectCoordinator.hasRequestedTabletopOpen = true
                     openWindow(id: "TabletopVolume")
+                }
+                if openControlHub && !sceneManager.isCompanionWindowOpen {
+                    openWindow(id: "ControlHub")
                 }
                 dismissWindow(id: sceneId)
             }

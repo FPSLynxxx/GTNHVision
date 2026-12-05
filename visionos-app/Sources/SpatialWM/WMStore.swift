@@ -1,0 +1,1195 @@
+import Foundation
+import CoreGraphics
+import simd
+
+/// Ground-up `@MainActor` Spatial Window Manager facade (`WMStore`).
+///
+/// Architectural Contract:
+/// - Main Settings & Control Panel live in the native visionOS XROS 2D `WindowGroup` (`WMControlHubView`).
+/// - Everything spawned from it (WAILA, Alerts, Custom GUIs, Environment, unlimited pop-outs,
+///   duplicated windows, locked live-updating WAILA cards, status bar strips, 3D pins) lives here.
+/// - All mutations record immutable `WMLayoutSnapshot`s for deterministic **Undo / Redo**,
+///   **Preset Saving/Loading/Renaming**, and **Atomic Session Persistence**.
+/// - Continuous 90 Hz drag/resize transforms bypass `@Published` via `livePositions` / `liveScales`.
+@MainActor
+final class WMStore: ObservableObject {
+
+    // MARK: - Published Reactive State
+
+    @Published private(set) var windows: [WMWindow] = []
+    @Published private(set) var lockGroups: [WMLockGroup] = []
+    @Published private(set) var activeMode: WMViewMode = .tabletop
+    @Published private(set) var globalUIScale: CGFloat = 1.0
+    @Published private(set) var areAllHidden: Bool = false
+    /// When true, resizing a docked window scales its docked siblings in unison (#2).
+    @Published var syncDockedResize: Bool = true
+    /// Soft-delete / action Undo toast banner shown briefly after destructive confirmations (#3).
+    @Published private(set) var recentToast: WMToastNotice? = nil
+    /// True when visible floating windows exceed Apple HIG's comfortable `±38°` primary FoV (#6).
+    @Published private(set) var exceedsComfortableFov: Bool = false
+    /// Callback fired by the 1:1 Space safety escape hatch to re-summon the native XROS Control Hub (#5).
+    var onSummonControlHub: (() -> Void)?
+    /// Callback fired by the 1:1 Space safety escape hatch to return to Tabletop (#5).
+    var onExitImmersiveToTabletop: (() -> Void)?
+    @Published private(set) var presets: [WMPreset] = []
+    @Published private(set) var activeSnapPreview: WMSnapCandidate? = nil
+    @Published private(set) var draggingWindowId: String? = nil
+    @Published private(set) var resizingWindowId: String? = nil
+    @Published private(set) var canUndo: Bool = false
+    @Published private(set) var canRedo: Bool = false
+    @Published private(set) var undoLabel: String? = nil
+    @Published private(set) var redoLabel: String? = nil
+
+    /// Monotonic version bumped only on structural/layout changes so `WMRig.sync` stays 0.00 ms at rest.
+    private(set) var layoutVersion: Int = 1
+
+    // MARK: - 90 Hz Non-Published Live Gesture State
+
+    var livePositions: [String: SIMD3<Float>] = [:]
+    var liveScales: [String: CGFloat] = [:]
+    var liveSnapPreview: WMSnapCandidate? = nil
+
+    // MARK: - Callbacks
+
+    var onPrimaryWindowClosed: ((WMWindowKind) -> Void)?
+    var onWorkspaceAnchorChanged: ((WMViewMode, SIMD3<Float>) -> Void)?
+    var onRecenterWorkspace: (() -> Void)?
+
+    // MARK: - Subsystems & Internal State
+
+    let imageCache: WMImageCache
+    private let persistence: WMPersistence?
+    private let history = WMHistoryStack(maxDepth: 60)
+
+    private var modeSnapshots: [WMViewMode: WMLayoutSnapshot] = [:]
+    private var workspaceAnchors: [WMViewMode: SIMD3<Float>] = [
+        .tabletop: WMLayoutEngine.defaultTabletopAnchor,
+        .immersive: WMLayoutEngine.defaultImmersiveAnchor
+    ]
+    private var nextZOrder: Int = 10
+    private var instanceCounter: Int = 0
+    private var livePollCursor: Int = 0
+
+    // Active drag / resize gesture state
+    private var gestureBeforeSnapshot: WMLayoutSnapshot? = nil
+    private var dragStartPositions: [String: SIMD3<Float>] = [:]
+    private var dragMovedClusterIds: Set<String> = []
+    private var dragWasDockedChild: Bool = false
+    private var dragDidBreakaway: Bool = false
+    private var resizeCorner: WMResizeCorner = .bottomRight
+    private var resizeStartScale: CGFloat = 1.0
+    private var resizeStartPos: SIMD3<Float> = .zero
+    private var resizeStartHalfSize: SIMD2<Float> = .zero
+
+    // MARK: - Initialization
+
+    init(ephemeral: Bool = false, persistence: WMPersistence? = nil, imageCache: WMImageCache = .shared) {
+        self.imageCache = imageCache
+        self.persistence = ephemeral ? nil : (persistence ?? WMPersistence())
+
+        if !ephemeral, let loaded = self.persistence?.load() {
+            restoreFromPersistedState(loaded)
+        } else {
+            windows = Self.makeDefaultSingletonWindows(for: .tabletop)
+        }
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        syncHistoryFlags()
+    }
+
+    private static func makeDefaultSingletonWindows(for mode: WMViewMode) -> [WMWindow] {
+        WMWindowKind.builtInSpawnables.enumerated().map { idx, kind in
+            WMWindow(
+                id: kind.id,
+                kind: kind,
+                title: kind.defaultTitle,
+                customName: nil,
+                baseWidthPt: Double(kind.defaultSizePt.width),
+                baseHeightPt: Double(kind.defaultSizePt.height),
+                userScale: 1.0,
+                positionVec: WMVEC3(kind.defaultSpawnPosition(for: mode)),
+                isOpen: false,
+                isMinimized: false,
+                presentation: .floating,
+                dock: nil,
+                lockGroupId: nil,
+                payload: .live,
+                zOrder: idx + 1,
+                isPopOutInstance: false
+            )
+        }
+    }
+
+    // MARK: - Queries
+
+    func window(id: String) -> WMWindow? {
+        windows.first { $0.id == id }
+    }
+
+    func primaryWindow(kind: WMWindowKind) -> WMWindow? {
+        windows.first { $0.id == kind.id }
+    }
+
+    var visibleWindows: [WMWindow] {
+        guard !areAllHidden else { return [] }
+        return windows.filter { $0.isVisibleInSpace }
+    }
+
+    var openWindows: [WMWindow] {
+        windows.filter { $0.isOpen }
+    }
+
+    var minimizedWindows: [WMWindow] {
+        windows.filter { $0.isOpen && $0.isMinimized }
+    }
+
+    var lockedWailaWindows: [WMWindow] {
+        windows.filter { $0.isOpen && $0.payload.isLockedWaila }
+    }
+
+    var hasWorldPinnedWindows: Bool {
+        guard !areAllHidden else { return false }
+        return windows.contains { win in
+            guard win.isVisibleInSpace else { return false }
+            if case .worldPinned = win.presentation { return true }
+            return false
+        }
+    }
+
+    var hasStatusBarWindows: Bool {
+        guard !areAllHidden else { return false }
+        return windows.contains { $0.isVisibleInSpace && $0.presentation == .statusBar }
+    }
+
+    func currentPosition(for win: WMWindow) -> SIMD3<Float> {
+        livePositions[win.id] ?? win.position
+    }
+
+    func currentScale(for win: WMWindow) -> CGFloat {
+        liveScales[win.id] ?? CGFloat(win.userScale)
+    }
+
+    func effectiveScale(for win: WMWindow) -> CGFloat {
+        win.presentation == .statusBar ? 1.0 : currentScale(for: win) * globalUIScale
+    }
+
+    // MARK: - Mode Switching & Orbiting Workspace Anchors
+
+    func defaultWorkspaceAnchor(for mode: WMViewMode) -> SIMD3<Float> {
+        mode == .tabletop ? WMLayoutEngine.defaultTabletopAnchor : WMLayoutEngine.defaultImmersiveAnchor
+    }
+
+    func workspaceAnchor(for mode: WMViewMode) -> SIMD3<Float> {
+        workspaceAnchors[mode] ?? defaultWorkspaceAnchor(for: mode)
+    }
+
+    func setWorkspaceAnchor(_ anchor: SIMD3<Float>, for mode: WMViewMode, recordUndo: Bool = false, notify: Bool = false) {
+        if recordUndo && mode == activeMode {
+            recordUndoPoint("Orbit Workspace")
+        }
+        workspaceAnchors[mode] = anchor
+        if notify {
+            onWorkspaceAnchorChanged?(mode, anchor)
+        }
+        bumpAndPersist()
+    }
+
+    func resetWorkspaceAnchor(for mode: WMViewMode) {
+        setWorkspaceAnchor(defaultWorkspaceAnchor(for: mode), for: mode, recordUndo: true, notify: true)
+    }
+
+    func setActiveMode(_ nextMode: WMViewMode) {
+        guard nextMode != activeMode else { return }
+        modeSnapshots[activeMode] = captureSnapshot()
+        activeMode = nextMode
+        if let saved = modeSnapshots[nextMode] {
+            applySnapshot(saved)
+        } else {
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        }
+        history.clear()
+        syncHistoryFlags()
+        bumpAndPersist()
+    }
+
+    /// Syncs the active mode's UI layout (windows, lock groups, UI scale, hidden flag, synced resize)
+    /// over to the other viewing mode (`tabletop` ↔ `immersive`) while preserving the target mode's
+    /// own workspace orbit anchor and clamping positions safely to target mode bounds.
+    func syncUIsAcrossModes() {
+        let targetMode: WMViewMode = (activeMode == .tabletop) ? .immersive : .tabletop
+        var syncedWindows = windows.map { win -> WMWindow in
+            var copy = win
+            if copy.presentation == .floating {
+                let half = copy.halfSizeMeters(globalScale: globalUIScale)
+                copy.position = WMLayoutEngine.clampPosition(copy.position, halfSize: half, mode: targetMode)
+            }
+            return copy
+        }
+        WMLayoutEngine.resolveDockedLayout(&syncedWindows, globalScale: globalUIScale)
+        let targetAnchor = workspaceAnchor(for: targetMode)
+        modeSnapshots[targetMode] = WMLayoutSnapshot(
+            windows: syncedWindows,
+            lockGroups: lockGroups,
+            globalUIScale: Double(globalUIScale),
+            areAllHidden: areAllHidden,
+            syncDockedResize: syncDockedResize,
+            workspaceAnchor: WMVEC3(targetAnchor)
+        ).strippingInlineImageData()
+        showToast("Synced UI's to \(targetMode == .tabletop ? "Tabletop" : "1:1 Space")", canUndo: false)
+        bumpAndPersist()
+    }
+
+    // MARK: - Undo / Redo
+
+    func captureSnapshot() -> WMLayoutSnapshot {
+        WMLayoutSnapshot(
+            windows: windows,
+            lockGroups: lockGroups,
+            globalUIScale: Double(globalUIScale),
+            areAllHidden: areAllHidden,
+            syncDockedResize: syncDockedResize,
+            workspaceAnchor: WMVEC3(workspaceAnchor(for: activeMode))
+        )
+    }
+
+    private func recordUndoPoint(_ label: String) {
+        history.record(label: label, before: captureSnapshot())
+        syncHistoryFlags()
+    }
+
+    @discardableResult
+    func undo() -> Bool {
+        guard let restored = history.undo(current: captureSnapshot()) else { return false }
+        applySnapshot(restored)
+        onWorkspaceAnchorChanged?(activeMode, restored.workspaceAnchor.simd)
+        syncHistoryFlags()
+        bumpAndPersist()
+        return true
+    }
+
+    @discardableResult
+    func redo() -> Bool {
+        guard let restored = history.redo(current: captureSnapshot()) else { return false }
+        applySnapshot(restored)
+        onWorkspaceAnchorChanged?(activeMode, restored.workspaceAnchor.simd)
+        syncHistoryFlags()
+        bumpAndPersist()
+        return true
+    }
+
+    private func applySnapshot(_ snap: WMLayoutSnapshot) {
+        windows = snap.windows
+        lockGroups = snap.lockGroups
+        globalUIScale = min(max(CGFloat(snap.globalUIScale), 0.70), 1.75)
+        areAllHidden = snap.areAllHidden
+        syncDockedResize = snap.syncDockedResize
+        workspaceAnchors[activeMode] = snap.workspaceAnchor.simd
+        nextZOrder = max(nextZOrder, (windows.map(\.zOrder).max() ?? 0) + 1)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        exceedsComfortableFov = WMLayoutEngine.exceedsComfortableFov(windows: windows, globalScale: globalUIScale)
+    }
+
+    func showToast(_ message: String, canUndo: Bool = true) {
+        let notice = WMToastNotice(id: UUID().uuidString, message: message, canUndo: canUndo)
+        recentToast = notice
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            if self?.recentToast?.id == notice.id {
+                self?.recentToast = nil
+            }
+        }
+    }
+
+    func dismissToast() {
+        recentToast = nil
+    }
+
+    private func syncHistoryFlags() {
+        canUndo = history.canUndo
+        canRedo = history.canRedo
+        undoLabel = history.undoLabel
+        redoLabel = history.redoLabel
+    }
+
+    // MARK: - Lifecycle: Open, Close, Toggle, Minimize, Restore, Focus, Hide All / Show All
+
+    @discardableResult
+    func open(_ kind: WMWindowKind) -> WMWindow {
+        recordUndoPoint("Open \(kind.shortTitle)")
+        if let idx = index(of: kind.id) {
+            windows[idx].isOpen = true
+            windows[idx].isMinimized = false
+            windows[idx].zOrder = bumpZ()
+            if areAllHidden { areAllHidden = false }
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: [windows[idx].id],
+                windows: &windows,
+                globalScale: globalUIScale,
+                mode: activeMode
+            )
+            bumpAndPersist()
+            return windows[idx]
+        }
+        return popOut(kind: kind, title: kind.defaultTitle, payload: .live, recordUndo: false)
+    }
+
+    /// Spawns an unlimited independent pop-out spatial window.
+    @discardableResult
+    func popOut(
+        kind: WMWindowKind,
+        title: String? = nil,
+        customName: String? = nil,
+        payload: WMWindowPayload = .live,
+        presentation: WMPresentationMode = .floating,
+        near position: SIMD3<Float>? = nil,
+        sizePt: CGSize? = nil,
+        recordUndo: Bool = true
+    ) -> WMWindow {
+        if recordUndo {
+            recordUndoPoint("Pop Out \(title ?? kind.shortTitle)")
+        }
+        instanceCounter += 1
+        let id = "pop.\(kind.id).\(instanceCounter).\(UUID().uuidString.prefix(6))"
+        let baseSize = sizePt ?? kind.defaultSizePt
+        let stagger = Float((instanceCounter % 5) - 2) * 0.055
+        let spawnPos = position ?? (kind.defaultSpawnPosition(for: activeMode) + SIMD3<Float>(stagger, -abs(stagger) * 0.5, 0.02))
+
+        let newWin = WMWindow(
+            id: id,
+            kind: kind,
+            title: title ?? kind.defaultTitle,
+            customName: customName,
+            baseWidthPt: Double(baseSize.width),
+            baseHeightPt: Double(baseSize.height),
+            userScale: 1.0,
+            positionVec: WMVEC3(spawnPos),
+            isOpen: true,
+            isMinimized: false,
+            presentation: presentation,
+            dock: nil,
+            lockGroupId: nil,
+            payload: payload,
+            zOrder: bumpZ(),
+            isPopOutInstance: true
+        )
+        windows.append(newWin)
+        if areAllHidden { areAllHidden = false }
+
+        if presentation == .floating {
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: [newWin.id],
+                windows: &windows,
+                globalScale: globalUIScale,
+                mode: activeMode
+            )
+        }
+        bumpAndPersist()
+        return window(id: newWin.id) ?? newWin
+    }
+
+    func close(id: String) {
+        guard let idx = index(of: id) else { return }
+        let target = windows[idx]
+        recordUndoPoint("Close \(target.displayTitle)")
+
+        // Detach any docked children so closing a parent never orphans them offscreen.
+        for i in windows.indices where windows[i].dock?.parentId == id {
+            windows[i].dock = nil
+        }
+
+        if target.isPopOutInstance {
+            if let key = target.payload.cachedImageKey {
+                imageCache.remove(forKey: key)
+            }
+            windows.remove(at: idx)
+            showToast("Deleted \"\(target.displayTitle)\"", canUndo: true)
+        } else {
+            windows[idx].isOpen = false
+            windows[idx].isMinimized = false
+            windows[idx].dock = nil
+            onPrimaryWindowClosed?(target.kind)
+        }
+        pruneEmptyLockGroups()
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        bumpAndPersist()
+    }
+
+    func close(_ kind: WMWindowKind) {
+        close(id: kind.id)
+    }
+
+    func toggle(_ kind: WMWindowKind) {
+        guard let win = primaryWindow(kind: kind) else {
+            _ = open(kind)
+            return
+        }
+        if win.isOpen && !win.isMinimized {
+            close(id: win.id)
+        } else {
+            _ = open(kind)
+        }
+    }
+
+    func minimize(id: String) {
+        guard let idx = index(of: id), windows[idx].isOpen, !windows[idx].isMinimized else { return }
+        recordUndoPoint("Minimize \(windows[idx].displayTitle)")
+        for i in windows.indices where windows[i].dock?.parentId == id {
+            windows[i].dock = nil
+        }
+        windows[idx].dock = nil
+        windows[idx].isMinimized = true
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        bumpAndPersist()
+    }
+
+    func restore(id: String) {
+        guard let idx = index(of: id) else { return }
+        recordUndoPoint("Restore \(windows[idx].displayTitle)")
+        windows[idx].isOpen = true
+        windows[idx].isMinimized = false
+        windows[idx].zOrder = bumpZ()
+        if areAllHidden { areAllHidden = false }
+        if windows[idx].presentation == .floating {
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: [id],
+                windows: &windows,
+                globalScale: globalUIScale,
+                mode: activeMode
+            )
+        }
+        bumpAndPersist()
+    }
+
+    func focus(id: String) {
+        guard let idx = index(of: id) else { return }
+        let maxZ = windows.map(\.zOrder).max() ?? 0
+        guard windows[idx].zOrder < maxZ else { return }
+        windows[idx].zOrder = bumpZ()
+        markDirty()
+    }
+
+    func hideAll() {
+        guard !areAllHidden else { return }
+        recordUndoPoint("Hide All")
+        areAllHidden = true
+        bumpAndPersist()
+    }
+
+    func showAll() {
+        guard areAllHidden else { return }
+        recordUndoPoint("Show All")
+        areAllHidden = false
+        bumpAndPersist()
+    }
+
+    func toggleHideAll() {
+        if areAllHidden { showAll() } else { hideAll() }
+    }
+
+    // MARK: - Custom Naming & Window Duplication
+
+    func renameWindow(id: String, name: String) {
+        guard let idx = index(of: id) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized: String? = trimmed.isEmpty ? nil : trimmed
+        guard windows[idx].customName != normalized else { return }
+        recordUndoPoint("Rename Window")
+        windows[idx].customName = normalized
+        bumpAndPersist()
+    }
+
+    /// Duplicates ANY window (WAILA, Alerts, Environment, Custom GUI, or existing pop-out) as an independent pop-out.
+    @discardableResult
+    func duplicateWindow(id: String) -> WMWindow? {
+        guard let source = window(id: id) else { return nil }
+        recordUndoPoint("Duplicate \(source.displayTitle)")
+
+        var nextPayload = source.payload
+        if case .lockedWaila(let snap, let live, let err, let oldKey) = source.payload {
+            let newKey = "waila_dup_\(UUID().uuidString.prefix(8))"
+            if let oldKey, let existingImg = imageCache.image(forKey: oldKey), let png = existingImg.pngData() {
+                imageCache.store(pngData: png, forKey: newKey)
+            }
+            nextPayload = .lockedWaila(snapshot: snap, isLiveAutoUpdate: live, validationError: err, cachedImageKey: newKey)
+        } else if case .live = source.payload {
+            nextPayload = .duplicated(originId: source.id)
+        }
+
+        let offset = SIMD3<Float>(source.widthMeters(globalScale: globalUIScale) * 0.55 + 0.05, -0.04, 0.02)
+        return popOut(
+            kind: source.kind,
+            title: "\(source.displayTitle) Copy",
+            customName: nil,
+            payload: nextPayload,
+            presentation: .floating,
+            near: source.position + offset,
+            sizePt: source.baseSize,
+            recordUndo: false
+        )
+    }
+
+    // MARK: - "Duplicate and Lock" WAILA + Live Auto-Updates + PNG Cache
+
+    @discardableResult
+    func duplicateAndLockWaila(
+        result: InspectResult,
+        presentation: WMPresentationMode = .floating,
+        liveAutoUpdate: Bool = true
+    ) -> WMWindow {
+        recordUndoPoint("Duplicate & Lock \(result.name)")
+        let cacheKey = "waila_\(result.x)_\(result.y)_\(result.z)_\(UUID().uuidString.prefix(6))"
+        if let b64 = result.wailaImage, !b64.isEmpty {
+            imageCache.store(base64: b64, forKey: cacheKey)
+        }
+
+        let stripped = WMWindowPayload.stripInlineImage(result)
+        let payload: WMWindowPayload = .lockedWaila(
+            snapshot: stripped,
+            isLiveAutoUpdate: liveAutoUpdate,
+            validationError: nil,
+            cachedImageKey: cacheKey
+        )
+        let baseAnchor = primaryWindow(kind: .waila)?.position ?? WMWindowKind.waila.defaultSpawnPosition(for: activeMode)
+        return popOut(
+            kind: .waila,
+            title: result.name,
+            customName: nil,
+            payload: payload,
+            presentation: presentation,
+            near: baseAnchor + SIMD3<Float>(0.08, -0.06, 0.02),
+            sizePt: WMWindowKind.waila.defaultSizePt,
+            recordUndo: false
+        )
+    }
+
+    func toggleLiveAutoUpdate(id: String) {
+        guard let idx = index(of: id),
+              case .lockedWaila(let snap, let isLive, let err, let key) = windows[idx].payload else { return }
+        recordUndoPoint(isLive ? "Freeze Live Updates" : "Enable Live Updates")
+        windows[idx].payload = .lockedWaila(
+            snapshot: snap,
+            isLiveAutoUpdate: !isLive,
+            validationError: err,
+            cachedImageKey: key
+        )
+        bumpAndPersist()
+    }
+
+    /// Updates any locked WAILA window matching `(result.x, result.y, result.z)` with fresh telemetry & PNG image.
+    func applyLiveWailaUpdate(_ result: InspectResult) {
+        var changed = false
+        for i in windows.indices {
+            guard case .lockedWaila(let snap, let isLive, _, let key) = windows[i].payload,
+                  snap.x == result.x, snap.y == result.y, snap.z == result.z else { continue }
+            guard isLive || result.validateId != nil else { continue }
+
+            let resolvedKey = key ?? "waila_\(result.x)_\(result.y)_\(result.z)_\(windows[i].id)"
+            if let b64 = result.wailaImage, !b64.isEmpty {
+                imageCache.store(base64: b64, forKey: resolvedKey)
+            }
+            let validationErr: String? = (result.isValid == false)
+                ? (result.wailaError ?? "Target block changed or removed")
+                : nil
+            windows[i].payload = .lockedWaila(
+                snapshot: WMWindowPayload.stripInlineImage(result),
+                isLiveAutoUpdate: isLive,
+                validationError: validationErr,
+                cachedImageKey: resolvedKey
+            )
+            windows[i].title = result.name
+            changed = true
+        }
+        if changed {
+            markDirty()
+        }
+    }
+
+    /// Round-robin live WAILA poller (called on a gentle cadence from the active scene) for locked cards with `isLiveAutoUpdate`.
+    func pollNextLiveWaila(using bridge: BridgeClient) {
+        guard bridge.isConnected else { return }
+        let eligible = windows.filter {
+            $0.isOpen && $0.payload.isLockedWaila && $0.payload.isLiveAutoUpdateEnabled
+        }
+        guard !eligible.isEmpty else { return }
+        let target = eligible[livePollCursor % eligible.count]
+        livePollCursor &+= 1
+        guard let snap = target.payload.lockedSnapshot else { return }
+        bridge.sendValidateRequest(
+            validateId: target.id,
+            x: snap.x,
+            y: snap.y,
+            z: snap.z,
+            expectedName: snap.name,
+            liveRefresh: true
+        )
+    }
+
+    func validateLockedWindows(using bridge: BridgeClient) {
+        guard bridge.isConnected else { return }
+        for win in lockedWailaWindows {
+            guard let snap = win.payload.lockedSnapshot else { continue }
+            bridge.sendValidateRequest(
+                validateId: win.id,
+                x: snap.x,
+                y: snap.y,
+                z: snap.z,
+                expectedName: snap.name,
+                liveRefresh: false
+            )
+        }
+    }
+
+    // MARK: - Pop-Out Custom Dashboard
+
+    @discardableResult
+    func popOutDashboard(_ spec: CustomDashboardSpec) -> WMWindow {
+        if let existing = windows.first(where: { $0.payload.dashboardId == spec.id && $0.isOpen }) {
+            restore(id: existing.id)
+            return existing
+        }
+        return popOut(
+            kind: .dashboards,
+            title: spec.title,
+            payload: .poppedDashboard(dashboardId: spec.id),
+            sizePt: WMWindowKind.dashboards.defaultSizePt
+        )
+    }
+
+    // MARK: - Presentation Modes (Floating / Status Bar / 3D World Pin)
+
+    func setPresentation(id: String, mode: WMPresentationMode) {
+        guard let idx = index(of: id), windows[idx].presentation != mode else { return }
+        recordUndoPoint("Set \(mode.label) Mode")
+        if mode != .floating {
+            windows[idx].dock = nil
+            for i in windows.indices where windows[i].dock?.parentId == id {
+                windows[i].dock = nil
+            }
+        }
+        windows[idx].presentation = mode
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        bumpAndPersist()
+    }
+
+    func cyclePresentation(id: String, worldBlock: (x: Int, y: Int, z: Int)?) {
+        guard let win = window(id: id) else { return }
+        switch win.presentation {
+        case .floating:
+            setPresentation(id: id, mode: .statusBar)
+        case .statusBar:
+            if let b = worldBlock {
+                setPresentation(id: id, mode: .worldPinned(x: b.x, y: b.y, z: b.z))
+            } else {
+                setPresentation(id: id, mode: .floating)
+            }
+        case .worldPinned:
+            setPresentation(id: id, mode: .floating)
+        }
+    }
+
+    // MARK: - Lock Groups (Visual Color + Quick Config), Position Lock (#7) & Height-Matching Snap (#2)
+
+    func lockGroup(for id: String?) -> WMLockGroup? {
+        guard let id else { return nil }
+        return lockGroups.first { $0.id == id }
+    }
+
+    /// Links `ids` into a named, color-coded lock group so dragging any member moves the entire group together (#4).
+    @discardableResult
+    func lockWindowsTogether(_ ids: [String], name: String? = nil, color: WMGroupColor? = nil) -> WMLockGroup? {
+        guard ids.count >= 2 else { return nil }
+        recordUndoPoint("Lock Group")
+        let palette = WMGroupColor.allCases
+        let groupId = "grp_\(UUID().uuidString.prefix(8))"
+        let resolvedColor = color ?? palette[lockGroups.count % palette.count]
+        let resolvedName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Group \(lockGroups.count + 1)"
+        let group = WMLockGroup(id: groupId, name: resolvedName, color: resolvedColor)
+        lockGroups.append(group)
+        let idSet = Set(ids)
+        for i in windows.indices where idSet.contains(windows[i].id) {
+            windows[i].lockGroupId = groupId
+        }
+        bumpAndPersist()
+        return group
+    }
+
+    func renameLockGroup(id: String, to rawName: String) {
+        guard let idx = lockGroups.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, lockGroups[idx].name != trimmed else { return }
+        recordUndoPoint("Rename Group")
+        lockGroups[idx].name = trimmed
+        bumpAndPersist()
+    }
+
+    func setLockGroupColor(id: String, color: WMGroupColor) {
+        guard let idx = lockGroups.firstIndex(where: { $0.id == id }), lockGroups[idx].color != color else { return }
+        recordUndoPoint("Change Group Color")
+        lockGroups[idx].color = color
+        bumpAndPersist()
+    }
+
+    func focusLockGroup(id: String) {
+        for i in windows.indices where windows[i].lockGroupId == id && windows[i].isOpen {
+            windows[i].isMinimized = false
+            windows[i].zOrder = bumpZ()
+        }
+        markDirty()
+    }
+
+    func setLockGroupMinimized(id: String, minimized: Bool) {
+        recordUndoPoint(minimized ? "Minimize Group" : "Restore Group")
+        for i in windows.indices where windows[i].lockGroupId == id && windows[i].isOpen {
+            windows[i].isMinimized = minimized
+            if !minimized { windows[i].zOrder = bumpZ() }
+        }
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        bumpAndPersist()
+    }
+
+    func setLockGroupPositionLocked(id: String, locked: Bool) {
+        recordUndoPoint(locked ? "Pin Group Positions" : "Unpin Group Positions")
+        for i in windows.indices where windows[i].lockGroupId == id {
+            windows[i].isPositionLocked = locked
+        }
+        bumpAndPersist()
+    }
+
+    func ungroupAll(id: String) {
+        guard lockGroups.contains(where: { $0.id == id }) else { return }
+        recordUndoPoint("Ungroup All")
+        for i in windows.indices where windows[i].lockGroupId == id {
+            windows[i].lockGroupId = nil
+        }
+        lockGroups.removeAll { $0.id == id }
+        bumpAndPersist()
+    }
+
+    func unlockFromGroup(id: String) {
+        guard let idx = index(of: id), windows[idx].lockGroupId != nil else { return }
+        recordUndoPoint("Unlock Group")
+        windows[idx].lockGroupId = nil
+        pruneEmptyLockGroups()
+        bumpAndPersist()
+    }
+
+    /// Toggles per-window Position & Size Lock (#7) so overlap-repulsion and accidental drags never move this window.
+    func togglePositionLocked(id: String) {
+        guard let idx = index(of: id) else { return }
+        recordUndoPoint(windows[idx].isPositionLocked ? "Unpin Position" : "Pin Position")
+        windows[idx].isPositionLocked.toggle()
+        bumpAndPersist()
+    }
+
+    /// Matches a docked window's total height to its docked parent's height for flush side-by-side walls (#2).
+    func matchDockedNeighborHeight(id: String) {
+        guard let idx = index(of: id),
+              let dock = windows[idx].dock,
+              let parent = window(id: dock.parentId) else { return }
+        let parentTotalPt = parent.totalBaseHeightPt * CGFloat(parent.userScale)
+        let childBasePt = max(120, windows[idx].totalBaseHeightPt)
+        let targetScale = min(max(parentTotalPt / childBasePt, WMWindow.minScale), WMWindow.maxScale)
+        recordUndoPoint("Match Neighbor Height")
+        windows[idx].userScale = Double(targetScale)
+        windows[idx].dock?.slideOffset = 0
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveNonDockedOverlaps(
+            movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: id, in: windows),
+            windows: &windows,
+            globalScale: globalUIScale,
+            mode: activeMode
+        )
+        bumpAndPersist()
+    }
+
+    private func pruneEmptyLockGroups() {
+        let used = Set(windows.compactMap(\.lockGroupId))
+        lockGroups.removeAll { !used.contains($0.id) }
+    }
+
+    func undock(id: String) {
+        guard let idx = index(of: id), windows[idx].dock != nil else { return }
+        recordUndoPoint("Undock \(windows[idx].displayTitle)")
+        windows[idx].dock = nil
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        bumpAndPersist()
+    }
+
+    /// Post-snap magnetic adjustment: slides a docked window cleanly along its parent seam while preventing overlap.
+    func adjustDockedSlide(id: String, delta: Float) {
+        guard let idx = index(of: id), var dock = windows[idx].dock else { return }
+        recordUndoPoint("Adjust Snap Alignment")
+        dock.slideOffset += delta
+        windows[idx].dock = dock
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        bumpAndPersist()
+    }
+
+    // MARK: - 3D Dragging (Moves Subtrees & Locked Groups Together + Magnetic Snap)
+
+    func beginDrag(id: String) {
+        guard let win = window(id: id), win.presentation == .floating, !win.isPositionLocked else { return }
+        gestureBeforeSnapshot = captureSnapshot()
+        focus(id: id)
+
+        draggingWindowId = id
+        dragWasDockedChild = (win.dock != nil)
+        dragDidBreakaway = false
+        dragMovedClusterIds = WMLayoutEngine.collectMoveCluster(rootId: id, in: windows)
+        dragStartPositions.removeAll(keepingCapacity: true)
+        for cid in dragMovedClusterIds {
+            if let cw = window(id: cid) {
+                dragStartPositions[cid] = cw.position
+                livePositions[cid] = cw.position
+            }
+        }
+        liveSnapPreview = nil
+        activeSnapPreview = nil
+    }
+
+    func updateDrag(id: String, deltaWorkspace: SIMD3<Float>) {
+        guard draggingWindowId == id,
+              let rootStart = dragStartPositions[id],
+              let rootWin = window(id: id) else { return }
+
+        if dragWasDockedChild && !dragDidBreakaway {
+            if simd_length(SIMD2<Float>(deltaWorkspace.x, deltaWorkspace.y)) >= WMLayoutEngine.undockBreakawayMeters {
+                dragDidBreakaway = true
+            } else {
+                // Allow gentle slide adjustment along the docked seam before breakaway!
+                if let dock = rootWin.dock, let idx = index(of: id) {
+                    let axisDelta = dock.edge.isHorizontalNeighbor ? deltaWorkspace.y : deltaWorkspace.x
+                    var adjusted = windows
+                    adjusted[idx].dock?.slideOffset = dock.slideOffset + axisDelta
+                    WMLayoutEngine.resolveDockedLayout(&adjusted, globalScale: globalUIScale)
+                    for cid in dragMovedClusterIds {
+                        if let updated = adjusted.first(where: { $0.id == cid }) {
+                            livePositions[cid] = updated.position
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        let rootHalf = rootWin.halfSizeMeters(globalScale: globalUIScale, scaleOverride: liveScales[id])
+        let proposedRoot = WMLayoutEngine.clampPosition(rootStart + deltaWorkspace, halfSize: rootHalf, mode: activeMode)
+        let appliedDelta = proposedRoot - rootStart
+
+        for cid in dragMovedClusterIds {
+            if let startPos = dragStartPositions[cid] {
+                livePositions[cid] = startPos + appliedDelta
+            }
+        }
+
+        let snap = WMLayoutEngine.findSnapCandidate(
+            sourceId: id,
+            proposedPos: proposedRoot,
+            windows: windows,
+            movingClusterIds: dragMovedClusterIds,
+            globalScale: globalUIScale,
+            livePositions: livePositions,
+            liveScales: liveScales
+        )
+        liveSnapPreview = snap
+        if activeSnapPreview?.targetId != snap?.targetId || activeSnapPreview?.edge != snap?.edge {
+            activeSnapPreview = snap
+        }
+    }
+
+    func endDrag(id: String) {
+        guard draggingWindowId == id else { return }
+        defer {
+            draggingWindowId = nil
+            dragStartPositions.removeAll()
+            dragMovedClusterIds.removeAll()
+            livePositions.removeAll()
+            liveSnapPreview = nil
+            activeSnapPreview = nil
+            gestureBeforeSnapshot = nil
+        }
+
+        let before = gestureBeforeSnapshot
+        let snap = liveSnapPreview
+
+        if dragWasDockedChild && !dragDidBreakaway, let idx = index(of: id), let livePos = livePositions[id] {
+            // Committed an in-place docked slide adjustment without undocking.
+            if let dock = windows[idx].dock, let parent = window(id: dock.parentId) {
+                let newSlide = dock.edge.isHorizontalNeighbor
+                    ? (livePos.y - parent.position.y)
+                    : (livePos.x - parent.position.x)
+                if let before { history.record(label: "Adjust Docked Slide", before: before) }
+                windows[idx].dock?.slideOffset = newSlide
+                WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+                syncHistoryFlags()
+                bumpAndPersist()
+            }
+            return
+        }
+
+        if let before {
+            history.record(label: snap != nil ? "Snap Window" : "Move Window", before: before)
+        }
+
+        if dragDidBreakaway, let idx = index(of: id) {
+            windows[idx].dock = nil
+        }
+
+        for cid in dragMovedClusterIds {
+            if let idx = index(of: cid), let lp = livePositions[cid] {
+                windows[idx].position = lp
+            }
+        }
+
+        if let snap, let idx = index(of: id) {
+            let deltaToSnap = snap.snappedPosition - windows[idx].position
+            windows[idx].dock = WMDockAttachment(parentId: snap.targetId, edge: snap.edge, slideOffset: snap.slideOffset)
+            for cid in dragMovedClusterIds {
+                if let cIdx = index(of: cid) {
+                    windows[cIdx].position += deltaToSnap
+                }
+            }
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        } else {
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: dragMovedClusterIds,
+                windows: &windows,
+                globalScale: globalUIScale,
+                mode: activeMode
+            )
+        }
+
+        syncHistoryFlags()
+        bumpAndPersist()
+    }
+
+    // MARK: - 3D Corner Resizing & Global UI Scale
+
+    func beginResize(id: String, corner: WMResizeCorner = .bottomRight) {
+        guard let win = window(id: id), win.presentation == .floating, !win.isPositionLocked else { return }
+        gestureBeforeSnapshot = captureSnapshot()
+        focus(id: id)
+
+        resizingWindowId = id
+        resizeCorner = corner
+        resizeStartScale = CGFloat(win.userScale)
+        resizeStartPos = win.position
+        resizeStartHalfSize = win.halfSizeMeters(globalScale: globalUIScale)
+        liveScales[id] = resizeStartScale
+        livePositions[id] = resizeStartPos
+    }
+
+    func updateResize(id: String, deltaWorkspace: SIMD3<Float>) {
+        guard resizingWindowId == id, let win = window(id: id) else { return }
+        let signedX = (resizeCorner == .bottomRight) ? deltaWorkspace.x : -deltaWorkspace.x
+        let signedY = -deltaWorkspace.y
+        let baseW = max(0.08, Float(win.displayBaseWidthPt * globalUIScale) / WMWindow.pointsPerMeter)
+        let baseH = max(0.08, Float(win.totalBaseHeightPt * globalUIScale) / WMWindow.pointsPerMeter)
+        let scaleDelta = CGFloat((signedX / baseW + signedY / baseH) * 0.5)
+        let clampedScale = min(max(resizeStartScale + scaleDelta, WMWindow.minScale), WMWindow.maxScale)
+
+        liveScales[id] = clampedScale
+        // Anchor top-opposite corner so resizing feels natural and stable.
+        let newHalf = win.halfSizeMeters(globalScale: globalUIScale, scaleOverride: clampedScale)
+        let dx = (newHalf.x - resizeStartHalfSize.x) * (resizeCorner == .bottomRight ? 1.0 : -1.0)
+        let dy = -(newHalf.y - resizeStartHalfSize.y)
+        livePositions[id] = WMLayoutEngine.clampPosition(
+            resizeStartPos + SIMD3<Float>(dx, dy, 0),
+            halfSize: newHalf,
+            mode: activeMode
+        )
+    }
+
+    func endResize(id: String) {
+        guard resizingWindowId == id else { return }
+        defer {
+            resizingWindowId = nil
+            liveScales.removeAll()
+            livePositions.removeAll()
+            gestureBeforeSnapshot = nil
+        }
+        guard let idx = index(of: id) else { return }
+        let finalScale = liveScales[id] ?? CGFloat(windows[idx].userScale)
+        let finalPos = livePositions[id] ?? windows[idx].position
+
+        if abs(Double(finalScale) - windows[idx].userScale) > 0.002 {
+            if let before = gestureBeforeSnapshot {
+                history.record(label: "Resize \(windows[idx].displayTitle)", before: before)
+            }
+            let ratio = Double(finalScale) / max(windows[idx].userScale, 0.05)
+            windows[idx].userScale = Double(finalScale)
+            if windows[idx].dock == nil {
+                windows[idx].position = finalPos
+            }
+            // Smart Seam Resize (#2): optionally scale docked siblings in unison to preserve flush walls!
+            if syncDockedResize {
+                let cluster = WMLayoutEngine.collectMoveCluster(rootId: id, in: windows)
+                for i in windows.indices where i != idx && cluster.contains(windows[i].id) && !windows[i].isPositionLocked {
+                    let nextS = min(max(windows[i].userScale * ratio, Double(WMWindow.minScale)), Double(WMWindow.maxScale))
+                    windows[i].userScale = nextS
+                }
+            }
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: id, in: windows),
+                windows: &windows,
+                globalScale: globalUIScale,
+                mode: activeMode
+            )
+            syncHistoryFlags()
+            bumpAndPersist()
+        }
+    }
+
+    func setGlobalUIScale(_ scale: CGFloat) {
+        let clamped = min(max((scale * 20).rounded() / 20, 0.70), 1.75)
+        guard abs(clamped - globalUIScale) > 0.001 else { return }
+        recordUndoPoint("UI Scale \(Int(round(clamped * 100)))%")
+        let ratio = Float(clamped / max(globalUIScale, 0.01))
+        globalUIScale = clamped
+
+        for i in windows.indices {
+            if windows[i].dock != nil {
+                windows[i].dock?.slideOffset *= ratio
+            } else if windows[i].presentation == .floating {
+                let scaled = SIMD3<Float>(windows[i].position.x * ratio, windows[i].position.y * ratio, windows[i].position.z)
+                windows[i].position = WMLayoutEngine.clampPosition(
+                    scaled,
+                    halfSize: windows[i].halfSizeMeters(globalScale: globalUIScale),
+                    mode: activeMode
+                )
+            }
+        }
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        for win in windows where win.isVisibleInSpace && win.presentation == .floating && win.dock == nil {
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: win.id, in: windows),
+                windows: &windows,
+                globalScale: globalUIScale,
+                mode: activeMode
+            )
+        }
+        bumpAndPersist()
+    }
+
+    func adjustGlobalUIScale(delta: CGFloat) {
+        setGlobalUIScale(globalUIScale + delta)
+    }
+
+    // MARK: - Auto-Tidy Arc / Stacking
+
+    func autoTidy(style: WMArrangeStyle = .curvedArc) {
+        recordUndoPoint("Auto-Tidy \(style.label)")
+        WMLayoutEngine.applyAutoTidy(
+            style: style,
+            windows: &windows,
+            globalScale: globalUIScale,
+            mode: activeMode
+        )
+        bumpAndPersist()
+    }
+
+    // MARK: - Presets (Save, Load, Rename, Delete)
+
+    @discardableResult
+    func savePreset(named rawName: String) -> WMPreset {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.isEmpty ? "Preset \(presets.count + 1)" : trimmed
+        let now = Date()
+        let snap = captureSnapshot().strippingInlineImageData()
+
+        if let existingIdx = presets.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.mode == activeMode }) {
+            presets[existingIdx].updatedAt = now
+            presets[existingIdx].snapshot = snap
+            bumpAndPersist()
+            return presets[existingIdx]
+        }
+
+        let preset = WMPreset(
+            id: "preset_\(UUID().uuidString.prefix(8))",
+            name: name,
+            mode: activeMode,
+            createdAt: now,
+            updatedAt: now,
+            snapshot: snap
+        )
+        presets.insert(preset, at: 0)
+        bumpAndPersist()
+        return preset
+    }
+
+    @discardableResult
+    func loadPreset(id: String) -> Bool {
+        guard let preset = presets.first(where: { $0.id == id }) else { return false }
+        recordUndoPoint("Load Preset \(preset.name)")
+        applySnapshot(preset.snapshot)
+        onWorkspaceAnchorChanged?(activeMode, preset.snapshot.workspaceAnchor.simd)
+        bumpAndPersist()
+        return true
+    }
+
+    func renamePreset(id: String, to rawName: String) {
+        guard let idx = presets.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, presets[idx].name != trimmed else { return }
+        presets[idx].name = trimmed
+        presets[idx].updatedAt = Date()
+        bumpAndPersist()
+    }
+
+    func deletePreset(id: String) {
+        guard let target = presets.first(where: { $0.id == id }) else { return }
+        presets.removeAll { $0.id == id }
+        showToast("Deleted preset \"\(target.name)\"", canUndo: false)
+        bumpAndPersist()
+    }
+
+    // MARK: - Persistence & Helpers
+
+    private func restoreFromPersistedState(_ state: WMPersistedStateV2) {
+        activeMode = state.activeMode
+        presets = state.presets
+        for (rawMode, snap) in state.modeSnapshots {
+            if let mode = WMViewMode(rawValue: rawMode) {
+                modeSnapshots[mode] = snap
+                workspaceAnchors[mode] = snap.workspaceAnchor.simd
+            }
+        }
+        if let activeSnap = modeSnapshots[activeMode] {
+            applySnapshot(activeSnap)
+        } else {
+            windows = Self.makeDefaultSingletonWindows(for: activeMode)
+        }
+    }
+
+    private func bumpAndPersist() {
+        markDirty()
+        exceedsComfortableFov = WMLayoutEngine.exceedsComfortableFov(windows: windows, globalScale: globalUIScale)
+        modeSnapshots[activeMode] = captureSnapshot().strippingInlineImageData()
+        guard let persistence else { return }
+        var serializedModes: [String: WMLayoutSnapshot] = [:]
+        for (mode, snap) in modeSnapshots {
+            serializedModes[mode.rawValue] = snap
+        }
+        let doc = WMPersistedStateV2(
+            schemaVersion: WMPersistedStateV2.currentSchemaVersion,
+            activeMode: activeMode,
+            modeSnapshots: serializedModes,
+            presets: presets
+        )
+        persistence.save(doc)
+    }
+
+    private func markDirty() {
+        layoutVersion &+= 1
+    }
+
+    private func index(of id: String) -> Int? {
+        windows.firstIndex { $0.id == id }
+    }
+
+    private func bumpZ() -> Int {
+        nextZOrder += 1
+        return nextZOrder
+    }
+}

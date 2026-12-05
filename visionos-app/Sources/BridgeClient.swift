@@ -207,7 +207,7 @@ final class BridgeClient: ObservableObject {
     /// Polls live metrics ONLY for the exact `(x, y, z)` coordinates explicitly assigned by the user in Custom GUIs.
     func sendWidgetPoll(coords: [(x: Int, y: Int, z: Int)]) {
         guard let wsTask, isConnected, !coords.isEmpty else { return }
-        let arrays = coords.prefix(32).map { [$0.x, $0.y, $0.z] }
+        let arrays = coords.prefix(64).map { [$0.x, $0.y, $0.z] }
         guard let json = try? JSONSerialization.data(withJSONObject: ["pollBlocks": arrays]) else { return }
         var frame = Data(capacity: 5 + json.count)
         frame.append(WireMsgType.inspectRequest.rawValue)

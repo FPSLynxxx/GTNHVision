@@ -1,0 +1,2840 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GTNH Vision — SpatialWM v2 (Apple visionOS HIG Preview)</title>
+<style>
+  :root {
+    --glass-bg: rgba(255, 255, 255, 0.14);
+    --glass-bg-elevated: rgba(255, 255, 255, 0.20);
+    --glass-card: rgba(255, 255, 255, 0.10);
+    --glass-border: rgba(255, 255, 255, 0.28);
+    --glass-specular: rgba(255, 255, 255, 0.52);
+    --fg-primary: rgba(255, 255, 255, 0.96);
+    --fg-secondary: rgba(235, 240, 255, 0.72);
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.22);
+    --amber: #fbbf24;
+    --green: #4ade80;
+    --red: #f87171;
+    --outer-r: 32px;
+    --inner-r: 16px;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --anim-dur: 220ms;
+  }
+
+  body.reduce-motion {
+    --anim-dur: 0ms;
+  }
+
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+    color: var(--fg-primary);
+    background: #0b1220;
+  }
+
+  /* Passthrough / 1:1 Skybox Room Backdrop */
+  #backdrop {
+    position: fixed; inset: 0;
+    background:
+      radial-gradient(ellipse 90% 65% at 22% 16%, rgba(125, 178, 255, 0.36), transparent 60%),
+      radial-gradient(ellipse 75% 60% at 82% 24%, rgba(255, 198, 146, 0.22), transparent 58%),
+      radial-gradient(ellipse 95% 55% at 50% 96%, rgba(45, 70, 108, 0.55), transparent 65%),
+      linear-gradient(180deg, #1a2438 0%, #141c2c 48%, #0f1624 100%);
+    transition: background var(--anim-dur) var(--ease);
+  }
+  body.mode-immersive #backdrop {
+    background:
+      radial-gradient(ellipse 100% 65% at 50% 10%, rgba(56, 189, 248, 0.30), transparent 62%),
+      radial-gradient(ellipse 80% 50% at 75% 85%, rgba(99, 102, 241, 0.25), transparent 60%),
+      linear-gradient(180deg, #0b1730 0%, #102446 52%, #0c1424 100%);
+  }
+
+  /* Live 3D Diorama / Factory Canvas */
+  #diorama-canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    cursor: pointer;
+  }
+
+  /* Tether SVG Layer for 3D World-Pinned Cards */
+  #tether-svg {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 25;
+  }
+
+  /* Workspace Status Bar (Upper-field 1-row HUD arc) */
+  #status-bar-zone {
+    position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 14px; align-items: center; justify-content: center;
+    z-index: 60; pointer-events: none;
+  }
+  .wm-status-capsule {
+    pointer-events: auto;
+    height: 64px; padding: 0 14px 0 20px;
+    border-radius: 999px;
+    display: flex; align-items: center; gap: 14px;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: blur(28px) saturate(185%);
+    -webkit-backdrop-filter: blur(28px) saturate(185%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 12px 34px rgba(0,0,0,0.28), inset 0 1px 0 var(--glass-specular);
+    transition: transform var(--anim-dur) var(--ease), opacity var(--anim-dur) var(--ease);
+    white-space: nowrap;
+  }
+
+  /* Floating Spatial Workspace Layer */
+  #workspace-stage {
+    position: fixed; inset: 0;
+    perspective: 1400px;
+    pointer-events: none;
+    z-index: 30;
+  }
+  #workspace-root {
+    position: absolute; inset: 0;
+    transform-style: preserve-3d;
+    transition: transform var(--anim-dur) var(--ease);
+  }
+  #workspace-root.dragging-orbit { transition: none; }
+
+  /* Magnetic Snap Seam & Destination Ghost Wireframe */
+  #snap-ghost {
+    position: absolute; pointer-events: none; display: none;
+    border-radius: var(--outer-r);
+    background: rgba(56, 189, 248, 0.12);
+    border: 2.5px dashed var(--accent);
+    box-shadow: 0 0 24px rgba(56, 189, 248, 0.45);
+    z-index: 999;
+    transform-origin: center center;
+  }
+  #snap-ghost.adjusted {
+    background: rgba(251, 191, 36, 0.14);
+    border-color: var(--amber);
+    box-shadow: 0 0 24px rgba(251, 191, 36, 0.45);
+  }
+  #snap-ghost-badge {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    padding: 6px 14px; border-radius: 999px;
+    font-size: 12px; font-weight: 700; letter-spacing: 0.02em;
+    background: rgba(12, 18, 32, 0.72); color: var(--accent);
+    border: 1px solid currentColor; white-space: nowrap;
+  }
+  #snap-ghost.adjusted #snap-ghost-badge { color: var(--amber); }
+
+  #snap-seam {
+    position: absolute; pointer-events: none; display: none;
+    border-radius: 999px; background: var(--accent);
+    box-shadow: 0 0 18px var(--accent); z-index: 1000;
+  }
+  #snap-seam.adjusted { background: var(--amber); box-shadow: 0 0 18px var(--amber); }
+
+  /* Workspace Orbit Handle */
+  #orbit-handle {
+    position: fixed; bottom: 26px; left: 36%; transform: translateX(-50%);
+    z-index: 55; display: flex; align-items: center; gap: 10px;
+    padding: 8px 18px; border-radius: 999px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(22px) saturate(180%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.24), inset 0 1px 0 var(--glass-specular);
+    cursor: grab; font-size: 12px; font-weight: 600; color: var(--fg-secondary);
+    transition: background 150ms, border-color 150ms, transform 150ms;
+  }
+  #orbit-handle:hover {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.65);
+    color: var(--fg-primary);
+  }
+  #orbit-handle:active { cursor: grabbing; transform: translateX(-50%) scale(0.97); }
+  #orbit-handle .pill-bar {
+    width: 44px; height: 6px; border-radius: 999px;
+    background: rgba(255,255,255,0.68);
+  }
+
+  /* Spawned Spatial Window (Apple visionOS HIG Liquid Glass) */
+  .wm-window-wrap {
+    position: absolute; pointer-events: auto;
+    transform-origin: center center;
+    transition: left var(--anim-dur) var(--ease), top var(--anim-dur) var(--ease),
+                transform var(--anim-dur) var(--ease), opacity var(--anim-dur) var(--ease);
+  }
+  .wm-window-wrap.no-transition { transition: none !important; }
+
+  .wm-window {
+    position: relative;
+    border-radius: var(--outer-r);
+    background: var(--glass-bg);
+    backdrop-filter: blur(30px) saturate(190%);
+    -webkit-backdrop-filter: blur(30px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow:
+      0 22px 54px rgba(0, 0, 0, 0.34),
+      inset 0 1.2px 0 var(--glass-specular),
+      inset 0 -1px 0 rgba(255,255,255,0.10);
+    display: flex; flex-direction: column; overflow: visible;
+  }
+  .wm-window.is-docked { border-color: rgba(56, 189, 248, 0.62); }
+  .wm-window.is-locked-group {
+    box-shadow:
+      0 22px 54px rgba(0, 0, 0, 0.34),
+      0 0 0 2px rgba(74, 222, 128, 0.52),
+      inset 0 1.2px 0 var(--glass-specular);
+  }
+
+  /* Calm 64px Title Bar (44px buttons + 16px gaps = 60px gaze centers) */
+  .wm-titlebar {
+    height: 64px; padding: 0 18px;
+    display: flex; align-items: center; gap: 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    flex-shrink: 0;
+  }
+  .wm-title-left {
+    display: flex; align-items: center; gap: 10px;
+    min-width: 0; flex: 1;
+  }
+  .wm-kind-icon {
+    width: 28px; height: 28px; border-radius: 10px;
+    display: grid; place-items: center; flex-shrink: 0;
+    background: var(--accent-soft); color: var(--accent);
+    font-size: 14px; font-weight: 700;
+  }
+  .wm-title-text {
+    font-size: 17px; font-weight: 700; color: var(--fg-primary);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .wm-badge {
+    font-size: 11px; font-weight: 700; padding: 4px 10px;
+    border-radius: 999px; background: rgba(255,255,255,0.14);
+    color: var(--fg-secondary); flex-shrink: 0;
+  }
+  .wm-badge.live { color: var(--green); background: rgba(74, 222, 128, 0.18); }
+  .wm-badge.dock { color: var(--accent); background: rgba(56, 189, 248, 0.18); }
+  .wm-badge.group { color: #c084fc; background: rgba(192, 132, 252, 0.20); }
+
+  .wm-actions {
+    display: flex; align-items: center; gap: 16px; flex-shrink: 0; position: relative;
+  }
+
+  /* Apple HIG 44x44pt Gaze Button */
+  .hig-icon-btn {
+    width: 44px; height: 44px; border-radius: 999px; border: none;
+    background: rgba(255, 255, 255, 0.13);
+    color: var(--fg-primary); font-size: 16px; font-weight: 700;
+    display: grid; place-items: center; cursor: pointer;
+    transition: background 140ms, transform 140ms, box-shadow 140ms;
+    flex-shrink: 0;
+  }
+  .hig-icon-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.28);
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.18);
+    transform: scale(1.05);
+  }
+  .hig-icon-btn:disabled { opacity: 0.34; cursor: default; }
+  .hig-icon-btn.danger { background: rgba(248, 113, 113, 0.20); color: #fecaca; }
+  .hig-icon-btn.danger:hover { background: rgba(248, 113, 113, 0.42); color: #fff; }
+  .hig-icon-btn.accent { background: var(--accent-soft); color: var(--accent); }
+
+  /* Floating Action Menu inside Chrome */
+  .wm-menu {
+    position: absolute; top: 52px; right: 0; width: 228px;
+    padding: 8px; border-radius: 20px; z-index: 200;
+    background: rgba(26, 36, 56, 0.88);
+    backdrop-filter: blur(28px) saturate(180%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.45), inset 0 1px 0 var(--glass-specular);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .wm-menu button {
+    width: 100%; min-height: 40px; padding: 0 12px; border: none;
+    border-radius: 12px; background: transparent; color: var(--fg-primary);
+    font-size: 13px; font-weight: 600; text-align: left;
+    display: flex; align-items: center; gap: 10px; cursor: pointer;
+  }
+  .wm-menu button:hover { background: rgba(255, 255, 255, 0.16); }
+  .wm-menu button.danger { color: #fca5a5; }
+  .wm-menu hr { border: none; border-top: 1px solid rgba(255,255,255,0.12); margin: 4px 6px; }
+
+  /* Window Body: strictly vertical scroll only (ZERO sidescrolling at any scale!) */
+  .wm-body {
+    padding: 16px; flex: 1; overflow-x: hidden; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 12px; min-width: 0;
+  }
+  .wm-inner-card {
+    border-radius: var(--inner-r); padding: 14px;
+    background: var(--glass-card);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    min-width: 0; max-width: 100%; flex-shrink: 0;
+  }
+
+  /* Crisp vector scaling via CSS zoom (re-rasterizes text & borders at native HiDPI — ZERO blurriness at 220%!) */
+  .wm-scale-box {
+    position: relative;
+  }
+
+  /* Slim visionOS Bottom Window Grab Bar & Dual Corner Resize Arcs (tucked cleanly inside clearance envelope) */
+  .wm-grab-bar {
+    position: absolute; left: 50%; bottom: -18px; transform: translateX(-50%);
+    width: 44%; min-width: 110px; max-width: 190px; height: 9px;
+    border-radius: 999px; background: rgba(255, 255, 255, 0.42);
+    cursor: grab; transition: background 140ms, transform 140ms, width 140ms;
+  }
+  .wm-grab-bar::after {
+    content: ""; position: absolute; inset: -10px -14px;
+  }
+  .wm-grab-bar:hover, .wm-window-wrap.is-dragging .wm-grab-bar {
+    background: var(--accent);
+    box-shadow: 0 0 16px rgba(56, 189, 248, 0.75);
+    transform: translateX(-50%) scaleY(1.25);
+  }
+  .wm-grab-bar:active { cursor: grabbing; }
+
+  .wm-resize-arc {
+    position: absolute; bottom: -11px; width: 22px; height: 22px;
+    cursor: nwse-resize; opacity: 0.55; transition: opacity 140ms, transform 140ms;
+  }
+  .wm-resize-arc.br {
+    right: -11px;
+    border-right: 3.5px solid rgba(255,255,255,0.82);
+    border-bottom: 3.5px solid rgba(255,255,255,0.82);
+    border-bottom-right-radius: 14px;
+  }
+  .wm-resize-arc.bl {
+    left: -11px; cursor: nesw-resize;
+    border-left: 3.5px solid rgba(255,255,255,0.82);
+    border-bottom: 3.5px solid rgba(255,255,255,0.82);
+    border-bottom-left-radius: 14px;
+  }
+  .wm-resize-arc:hover, .wm-window-wrap.is-resizing .wm-resize-arc {
+    opacity: 1; border-color: var(--accent);
+    filter: drop-shadow(0 0 8px var(--accent));
+    transform: scale(1.12);
+  }
+
+  /* Native XROS 2D Control Hub Window (Trailing) */
+  #xros-hub-shell {
+    position: fixed; right: 28px; top: 96px; width: 420px; height: 590px;
+    z-index: 80; display: flex; flex-direction: column;
+  }
+  #xros-hub {
+    flex: 1; border-radius: var(--outer-r);
+    background: var(--glass-bg-elevated);
+    backdrop-filter: blur(34px) saturate(195%);
+    -webkit-backdrop-filter: blur(34px) saturate(195%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 26px 64px rgba(0, 0, 0, 0.38), inset 0 1.4px 0 var(--glass-specular);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  /* Apple HIG Leading Tab Ornament on XROS Hub */
+  #hub-leading-ornament {
+    position: absolute; left: -94px; top: 50%; transform: translateY(-50%);
+    padding: 10px; border-radius: 32px;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: blur(30px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 16px 40px rgba(0,0,0,0.32), inset 0 1px 0 var(--glass-specular);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .orn-tab-btn {
+    width: 64px; height: 58px; border-radius: 20px; border: none;
+    background: transparent; color: var(--fg-primary);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    font-size: 11px; font-weight: 700; cursor: pointer;
+    transition: background 140ms, transform 140ms, color 140ms;
+  }
+  .orn-tab-btn .ico { font-size: 18px; }
+  .orn-tab-btn:hover { background: rgba(255,255,255,0.16); transform: scale(1.04); }
+  .orn-tab-btn.active { background: var(--accent-soft); color: var(--accent); }
+
+  /* Apple HIG Bottom Toolbar Ornament on XROS Hub */
+  #hub-bottom-ornament {
+    position: absolute; left: 50%; bottom: -78px; transform: translateX(-50%);
+    padding: 8px 14px; border-radius: 999px;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: blur(30px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 16px 40px rgba(0,0,0,0.34), inset 0 1px 0 var(--glass-specular);
+    display: flex; align-items: center; gap: 10px; white-space: nowrap;
+  }
+  .orn-div { width: 1px; height: 26px; background: rgba(255,255,255,0.20); }
+
+  /* Native Apple XROS Hub Window Grab Bar */
+  #hub-grab-bar {
+    position: absolute; left: 50%; bottom: -16px; transform: translateX(-50%);
+    width: 140px; height: 8px; border-radius: 999px;
+    background: rgba(255,255,255,0.52); cursor: grab;
+  }
+  #hub-grab-bar:hover { background: #fff; box-shadow: 0 0 12px rgba(255,255,255,0.7); }
+
+  .hub-header {
+    padding: 16px 20px; border-bottom: 1px solid rgba(255,255,255,0.14);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .hub-body {
+    flex: 1; overflow-x: hidden; overflow-y: auto; padding: 16px 18px;
+    display: flex; flex-direction: column; gap: 16px; min-width: 0;
+  }
+
+  .pill-btn {
+    min-height: 44px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.16);
+    background: rgba(255, 255, 255, 0.14); color: var(--fg-primary);
+    font-size: 13px; font-weight: 700; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background 140ms, transform 140ms, border-color 140ms;
+    min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .pill-btn:hover { background: rgba(255,255,255,0.26); transform: scale(1.03); }
+  .pill-btn.active, .pill-btn.primary {
+    background: rgba(56, 189, 248, 0.88); color: #071320; border-color: transparent;
+  }
+  .pill-btn.primary:hover { background: #7dd3fc; }
+  .pill-btn.danger-solid {
+    background: rgba(239, 68, 68, 0.90); color: #fff; border-color: transparent;
+  }
+  .pill-btn.danger-solid:hover { background: #ef4444; }
+
+  .spawn-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+  .spawn-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .spawn-cell .pill-btn { flex: 1; min-width: 0; }
+
+  .tidy-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .tidy-row .pill-btn { padding: 0 6px; font-size: 12px; }
+
+  /* Apple visionOS Glass Delete Confirmation Dialog */
+  #confirm-overlay {
+    position: fixed; inset: 0; z-index: 300;
+    background: rgba(6, 10, 20, 0.45);
+    backdrop-filter: blur(8px);
+    display: none; align-items: center; justify-content: center;
+  }
+  #confirm-overlay.open { display: flex; }
+  #confirm-card {
+    width: 360px; max-width: calc(100vw - 32px);
+    padding: 22px; border-radius: var(--outer-r);
+    background: rgba(34, 46, 70, 0.82);
+    backdrop-filter: blur(36px) saturate(195%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 28px 68px rgba(0,0,0,0.52), inset 0 1.2px 0 var(--glass-specular);
+    display: flex; flex-direction: column; gap: 12px; text-align: center;
+  }
+  #confirm-title { font-size: 18px; font-weight: 800; color: var(--fg-primary); }
+  #confirm-msg { font-size: 13px; line-height: 1.45; color: var(--fg-secondary); }
+  #confirm-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 6px; }
+
+  .section-label {
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--fg-secondary); margin-bottom: 8px;
+  }
+
+  .list-row {
+    border-radius: var(--inner-r); padding: 10px 12px;
+    background: var(--glass-card); border: 1px solid rgba(255,255,255,0.14);
+    display: flex; align-items: center; gap: 10px;
+  }
+  .list-row .meta { flex: 1; min-width: 0; }
+  .list-row .name { font-size: 14px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list-row .sub { font-size: 11px; color: var(--fg-secondary); }
+
+  input[type="text"], select {
+    height: 40px; padding: 0 12px; border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.24); background: rgba(14, 22, 40, 0.62);
+    color: #fff; font-size: 13px; font-weight: 600; outline: none; flex: 1; min-width: 0;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--accent); }
+  select option { background: #131c30; color: #fff; }
+
+  .cgui-grid {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px;
+  }
+  .cgui-span-2 { grid-column: span 2; }
+  .cgui-widget {
+    border-radius: 14px; padding: 11px 12px;
+    background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.14);
+    min-width: 0; display: flex; flex-direction: column; gap: 5px;
+  }
+  .cgui-widget.alarm-warn { border-color: rgba(251, 191, 36, 0.78); box-shadow: inset 0 0 18px rgba(251, 191, 36, 0.14); }
+  .cgui-widget.alarm-critical { border-color: rgba(248, 113, 113, 0.88); box-shadow: inset 0 0 18px rgba(248, 113, 113, 0.18); }
+  .chain-strip { display: flex; flex-direction: column; gap: 6px; }
+  .chain-node { display: flex; align-items: center; gap: 8px; font-size: 11px; font-weight: 700; }
+  .chain-arrow { font-size: 10px; color: var(--fg-secondary); padding-left: 4px; }
+
+  /* Soft-Delete Undo Toast (#3), FoV Banner (#6), 1:1 Safety Escape Hatch (#5) & Group Swatches (#4) */
+  #undo-toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+    z-index: 260; display: none; align-items: center; gap: 14px;
+    padding: 10px 16px; border-radius: 999px;
+    background: rgba(24, 34, 54, 0.90);
+    backdrop-filter: blur(28px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 18px 44px rgba(0,0,0,0.45), inset 0 1px 0 var(--glass-specular);
+    font-size: 13px; font-weight: 700;
+  }
+  #undo-toast.open { display: flex; }
+
+  #escape-hatch {
+    position: fixed; right: 28px; bottom: 24px; z-index: 210;
+    display: none; align-items: center; gap: 12px;
+    padding: 10px 16px; border-radius: 999px;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: blur(28px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 16px 40px rgba(0,0,0,0.38), inset 0 1px 0 var(--glass-specular);
+  }
+  #escape-hatch.open { display: flex; }
+
+  #fov-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 16px; background: rgba(251, 191, 36, 0.16);
+    border-bottom: 1px solid rgba(251, 191, 36, 0.35);
+    font-size: 12px; font-weight: 700; color: #fde68a;
+  }
+  #fov-banner.open { display: flex; }
+
+  .swatch-dot {
+    width: 24px; height: 24px; border-radius: 999px; border: 2px solid transparent;
+    cursor: pointer; padding: 0; transition: transform 120ms, border-color 120ms;
+  }
+  .swatch-dot:hover { transform: scale(1.15); }
+  .swatch-dot.active { border-color: #ffffff; box-shadow: 0 0 0 2px rgba(255,255,255,0.28); }
+  .wm-badge.pinned { color: var(--amber); background: rgba(251, 191, 36, 0.20); }
+  .wm-badge.group-btn { cursor: pointer; border: none; }
+
+  /* WAILA Cached Pixel-Art PNG Preview (2x HiDPI crisp rendering) */
+  .waila-png-img {
+    width: 100%; border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.16); display: block; flex-shrink: 0;
+  }
+  .progress-track {
+    height: 8px; border-radius: 999px; background: rgba(255,255,255,0.14); overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #4ade80);
+    transition: width 350ms var(--ease);
+  }
+
+  /* Subtle Top-Left Hint Banner */
+  #hint-chip {
+    position: fixed; left: 20px; top: 18px; z-index: 50;
+    padding: 8px 14px; border-radius: 999px;
+    background: var(--glass-bg); backdrop-filter: blur(22px);
+    border: 1px solid var(--glass-border); font-size: 12px; font-weight: 600;
+    color: var(--fg-secondary); display: flex; align-items: center; gap: 10px;
+  }
+  #hint-chip strong { color: var(--fg-primary); }
+</style>
+</head>
+<body>
+  <div id="backdrop"></div>
+  <canvas id="diorama-canvas"></canvas>
+  <svg id="tether-svg"></svg>
+
+  <div id="hint-chip">
+    <span><strong>SpatialWM v2</strong> · Click any 3D machine to inspect · Drag bottom bars to snap/dock · <code>Ctrl+Z/Y</code> Undo/Redo</span>
+  </div>
+
+  <div id="status-bar-zone"></div>
+
+  <div id="workspace-stage">
+    <div id="workspace-root">
+      <div id="snap-ghost"><div id="snap-ghost-badge">Snap Edge</div></div>
+      <div id="snap-seam"></div>
+    </div>
+  </div>
+
+  <div id="orbit-handle" title="Drag to orbit & align the entire spawned workspace">
+    <div class="pill-bar"></div>
+    <span>Orbit Workspace</span>
+  </div>
+
+  <!-- Native Apple visionOS (XROS) 2D Control Hub Window -->
+  <div id="xros-hub-shell">
+    <div id="hub-leading-ornament"></div>
+    <div id="xros-hub">
+      <div class="hub-header">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+          <span style="width:10px;height:10px;border-radius:999px;background:var(--green);box-shadow:0 0 10px var(--green);flex-shrink:0;"></span>
+          <div style="min-width:0;">
+            <div style="font-size:17px;font-weight:700;">GTNH Control Hub</div>
+            <div id="hub-subtitle" style="font-size:12px;color:var(--fg-secondary);">Tabletop · 2 Active Windows</div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+          <button class="pill-btn" id="btn-recenter" style="min-height:40px;padding:0 12px;" title="Recenter orbiting spatial workspace">◎ Recenter</button>
+          <button class="hig-icon-btn" id="btn-close-hub" style="width:38px;height:38px;" title="Close Control Hub (test 1:1 Safety Escape Hatch)">✕</button>
+        </div>
+      </div>
+      <div id="fov-banner">
+        <span>⚠ Windows exceed ±38° FoV</span>
+        <button class="pill-btn primary" id="btn-fov-repack" style="min-height:32px;padding:0 12px;font-size:11px;">Repack to Fit</button>
+      </div>
+      <div id="hub-body" class="hub-body"></div>
+    </div>
+    <div id="hub-grab-bar" title="Drag Native XROS Control Hub Window"></div>
+    <div id="hub-bottom-ornament"></div>
+  </div>
+
+  <!-- 1:1 Immersive Space Safety Escape Hatch (#5) -->
+  <div id="escape-hatch">
+    <button class="pill-btn primary" id="btn-escape-hub" style="min-height:40px;">⚙ Open Control Hub</button>
+    <button class="pill-btn" id="btn-escape-tabletop" style="min-height:40px;">⤢ Exit to Tabletop</button>
+  </div>
+
+  <!-- Soft-Delete Undo Toast (#3) -->
+  <div id="undo-toast">
+    <span id="undo-toast-msg">Deleted</span>
+    <button class="pill-btn primary" id="btn-toast-undo" style="min-height:34px;padding:0 14px;font-size:12px;">Undo</button>
+  </div>
+
+  <!-- Apple visionOS Glass Confirmation Dialog for Destructive Actions -->
+  <div id="confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div id="confirm-card">
+      <div id="confirm-title">Confirm Delete</div>
+      <div id="confirm-msg">Are you sure?</div>
+      <div id="confirm-actions">
+        <button class="pill-btn" id="confirm-cancel">Cancel</button>
+        <button class="pill-btn danger-solid" id="confirm-ok">Delete</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  "use strict";
+
+  // =========================================================================
+  // 1. Live 3D GTNH Factory Diorama Blocks (Tanks, Drawers, Batteries, Machines)
+  // =========================================================================
+  const MACHINES = [
+    { id: "oil_tank", name: "Super Tank (Crude Oil)", cat: "fluid", x: 118, y: 64, z: -40, mod: "GregTech", color: "#d97706", status: "Draining", gx: -1.7, gz: -0.7, progress: 0.82, fluidName: "Crude Oil", fluidStored: 3280000, fluidCap: 4000000, ratePerSec: -180, unit: "L", eu: "—" },
+    { id: "fuel_tank", name: "Super Tank (Diesel Fuel)", cat: "fluid", x: 122, y: 64, z: -40, mod: "GregTech", color: "#fbbf24", status: "Low Fuel", gx: -0.7, gz: -1.2, progress: 0.18, fluidName: "Diesel", fluidStored: 720000, fluidCap: 4000000, ratePerSec: -95, unit: "L", eu: "—" },
+    { id: "berry_drawer", name: "2x2 Drawer (Oil Berries)", cat: "item", x: 114, y: 65, z: -36, mod: "StorageDrawers", color: "#a855f7", status: "12,480 / 16,384", gx: -1.3, gz: 0.7, progress: 0.76, itemName: "Oil Berry", itemCount: 12480, itemCap: 16384, ratePerSec: 12, unit: "items", eu: "—",
+      drawerSlots: [
+        { slot: 0, itemName: "Oil Berry", itemCount: 12480, itemCap: 16384 },
+        { slot: 1, itemName: "Stickreed", itemCount: 6120, itemCap: 16384 },
+        { slot: 2, itemName: "Sugar Cane", itemCount: 8200, itemCap: 16384 },
+        { slot: 3, itemName: "Empty", itemCount: 0, itemCap: 16384 }
+      ]
+    },
+    { id: "hv_buf", name: "HV Battery Buffer (16x)", cat: "power", x: 130, y: 64, z: -38, mod: "GregTech", color: "#22d3ee", status: "Charging", gx: 0.5, gz: -1.0, progress: 0.80, eu: "+2,048 EU/t", euStoredNum: 12800000, euCapNum: 16000000, euRateNum: 2048, unit: "EU" },
+    { id: "lsc", name: "Lapotronic Supercapacitor", cat: "power", x: 136, y: 64, z: -38, mod: "TecTech", color: "#38bdf8", status: "Charging", gx: 1.5, gz: -0.4, progress: 0.57, eu: "+8,192 EU/t", euStoredNum: 1420000000, euCapNum: 2500000000, euRateNum: 8192, unit: "EU" },
+    { id: "ebf", name: "Electric Blast Furnace", cat: "machine", x: 126, y: 65, z: -48, mod: "GregTech", color: "#f97316", status: "Running", gx: 0.8, gz: 1.0, progress: 0.44, eu: "512 EU/t (HV)", unit: "%" }
+  ];
+
+  function fmtCompact(v) {
+    const a = Math.abs(v), s = v < 0 ? "-" : "";
+    if (a >= 1e9) return s + (a / 1e9).toFixed(2) + "G";
+    if (a >= 1e6) return s + (a / 1e6).toFixed(2) + "M";
+    if (a >= 1e3) return s + (a / 1e3).toFixed(1) + "k";
+    return s + Math.round(a);
+  }
+  function fmtDuration(sec) {
+    const s = Math.max(1, Math.min(Math.round(sec), 86400 * 7));
+    if (s >= 3600) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+    if (s >= 60) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    return `${s}s`;
+  }
+
+  // =========================================================================
+  // 2. WMImageCache — Lightweight In-Memory + Disk (localStorage) PNG Cache
+  // =========================================================================
+  class WMImageCache {
+    constructor() {
+      this.mem = new Map();
+      this.storagePrefix = "gtnhvision.wmpng.";
+    }
+    get(key) {
+      if (this.mem.has(key)) return this.mem.get(key);
+      try {
+        const saved = localStorage.getItem(this.storagePrefix + key);
+        if (saved) { this.mem.set(key, saved); return saved; }
+      } catch (_) {}
+      return null;
+    }
+    set(key, dataUrl) {
+      this.mem.set(key, dataUrl);
+      try { localStorage.setItem(this.storagePrefix + key, dataUrl); } catch (_) {}
+    }
+    remove(key) {
+      this.mem.delete(key);
+      try { localStorage.removeItem(this.storagePrefix + key); } catch (_) {}
+    }
+    stats() {
+      let bytes = 0;
+      for (const v of this.mem.values()) bytes += v.length;
+      return { count: this.mem.size, kb: (bytes / 1024).toFixed(1) };
+    }
+    // Generates a 2x HiDPI crisp Minecraft WAILA tooltip PNG DataURL (zero blur at 220% zoom!)
+    renderWailaPng(machine) {
+      const c = document.createElement("canvas");
+      c.width = 560; c.height = 152;
+      const g = c.getContext("2d");
+      g.scale(2, 2);
+      g.fillStyle = "#100010";
+      g.fillRect(0, 0, 280, 76);
+      g.strokeStyle = "#5000ff";
+      g.lineWidth = 2;
+      g.strokeRect(2, 2, 276, 72);
+      g.fillStyle = machine.color;
+      g.fillRect(10, 12, 34, 34);
+      g.strokeStyle = "rgba(255,255,255,0.45)";
+      g.strokeRect(10, 12, 34, 34);
+      g.fillStyle = "#ffffff";
+      g.font = "bold 13px monospace";
+      g.fillText(machine.name.slice(0, 26), 54, 24);
+      g.fillStyle = "#55ff55";
+      g.font = "11px monospace";
+      g.fillText(`${machine.status} · ${Math.round(machine.progress * 100)}%`, 54, 41);
+      g.fillStyle = "#55ffff";
+      g.fillText(`${machine.eu} · (${machine.x},${machine.y},${machine.z})`, 54, 57);
+      g.fillStyle = "#818cf8";
+      g.font = "italic 10px monospace";
+      g.fillText(machine.mod, 10, 65);
+      return c.toDataURL("image/png");
+    }
+  }
+
+  // =========================================================================
+  // 3. Pure WMLayoutEngine (Chrome-Aware Gaps so Grab & Resize Arcs NEVER
+  //    Overlap Neighboring Windows, Even After Resizing!)
+  // =========================================================================
+  // Physical external handle clearance (bottom grab bar + dual corner resize arcs):
+  // Horizontal gap >= 2 × 16px + 16px = 48px; Vertical gap >= 24px + 30px = 54px.
+  const DOCK_GAP_X = 48;
+  const DOCK_GAP_Y = 54;
+  const SNAP_THRESH = 52;
+  const BREAKAWAY_PX = 58;
+  const SEP_GAP_X = 48;
+  const SEP_GAP_Y = 54;
+
+  function winSizePx(w, globalScale, scaleOverride) {
+    const s = w.presentation === "statusBar" ? 1 : (scaleOverride ?? w.userScale) * globalScale;
+    return { width: w.baseWidth * s, height: (w.baseHeight + 64) * s, scale: s };
+  }
+
+  function sizeAwarePadX(hwA, hwB) {
+    // Accounts for 3D perspective edge projection scaling with window width so HUGE windows NEVER clip neighbors!
+    return SEP_GAP_X + Math.round(Math.max(hwA, hwB) * 0.14);
+  }
+
+  function boxesOverlap(a, b, marginX = null, marginY = SEP_GAP_Y * 0.90) {
+    const mx = marginX !== null ? marginX : sizeAwarePadX(a.hw, b.hw) * 0.90;
+    return Math.abs(a.x - b.x) < (a.hw + b.hw + mx) &&
+           Math.abs(a.y - b.y) < (a.hh + b.hh + marginY);
+  }
+
+  function collectMoveCluster(rootId, windows) {
+    const byId = new Map(windows.map(w => [w.id, w]));
+    const cluster = new Set([rootId]);
+    const frontier = [rootId];
+    const rootGroup = byId.get(rootId)?.lockGroupId;
+    if (rootGroup) {
+      for (const w of windows) {
+        if (w.lockGroupId === rootGroup && w.isOpen && !w.isMinimized && w.presentation === "floating") {
+          if (!cluster.has(w.id)) { cluster.add(w.id); frontier.push(w.id); }
+        }
+      }
+    }
+    while (frontier.length) {
+      const cur = frontier.pop();
+      for (const w of windows) {
+        if (w.dock && w.dock.parentId === cur && !cluster.has(w.id)) {
+          cluster.add(w.id); frontier.push(w.id);
+        }
+      }
+    }
+    return cluster;
+  }
+
+  function sanitizeDockGraph(windows) {
+    const valid = new Set(windows.filter(w => w.isOpen && !w.isMinimized && w.presentation === "floating").map(w => w.id));
+    const byId = new Map(windows.map(w => [w.id, w]));
+    for (const w of windows) {
+      if (!w.dock) continue;
+      if (w.dock.parentId === w.id || !valid.has(w.dock.parentId) || w.presentation !== "floating") {
+        w.dock = null; continue;
+      }
+      const seen = new Set([w.id]);
+      let cur = w.dock.parentId;
+      while (cur) {
+        if (seen.has(cur)) { w.dock = null; break; }
+        seen.add(cur);
+        cur = byId.get(cur)?.dock?.parentId;
+      }
+    }
+  }
+
+  function dockedPos(childHalf, parentPos, parentHalf, edge, slideOffset) {
+    const gapX = sizeAwarePadX(parentHalf.hw, childHalf.hw);
+    if (edge === "right") return { x: parentPos.x + parentHalf.hw + childHalf.hw + gapX, y: parentPos.y + slideOffset };
+    if (edge === "left")  return { x: parentPos.x - parentHalf.hw - childHalf.hw - gapX, y: parentPos.y + slideOffset };
+    if (edge === "top")   return { x: parentPos.x + slideOffset, y: parentPos.y - parentHalf.hh - childHalf.hh - DOCK_GAP_Y };
+    return { x: parentPos.x + slideOffset, y: parentPos.y + parentHalf.hh + childHalf.hh + DOCK_GAP_Y };
+  }
+
+  function overlapFreeSlide(childId, childHalf, parentPos, parentHalf, edge, desiredSlide, occupied) {
+    const p0 = dockedPos(childHalf, parentPos, parentHalf, edge, desiredSlide);
+    const box0 = { id: childId, x: p0.x, y: p0.y, hw: childHalf.hw, hh: childHalf.hh };
+    if (!occupied.some(o => o.id !== childId && boxesOverlap(box0, o))) {
+      return { slideOffset: desiredSlide, pos: p0, adjusted: false };
+    }
+    const isH = edge === "left" || edge === "right";
+    const step = Math.max(42, (isH ? childHalf.hh : childHalf.hw) * 0.6);
+    for (let k = 1; k <= 16; k++) {
+      for (const sgn of [1, -1]) {
+        const candSlide = desiredSlide + sgn * k * step;
+        const p = dockedPos(childHalf, parentPos, parentHalf, edge, candSlide);
+        const box = { id: childId, x: p.x, y: p.y, hw: childHalf.hw, hh: childHalf.hh };
+        if (!occupied.some(o => o.id !== childId && boxesOverlap(box, o))) {
+          return { slideOffset: candSlide, pos: p, adjusted: true };
+        }
+      }
+    }
+    return { slideOffset: desiredSlide, pos: p0, adjusted: false };
+  }
+
+  function resolveDockedLayout(windows, globalScale) {
+    sanitizeDockGraph(windows);
+    const byId = new Map(windows.map(w => [w.id, w]));
+    const depth = (w) => {
+      let d = 0, cur = w.dock?.parentId;
+      while (cur && d < windows.length) { d++; cur = byId.get(cur)?.dock?.parentId; }
+      return d;
+    };
+    const ordered = [...windows].sort((a, b) => depth(a) - depth(b));
+    const placed = [];
+    for (const w of ordered) {
+      if (!w.isOpen || w.isMinimized || w.presentation !== "floating") continue;
+      const sz = winSizePx(w, globalScale);
+      const half = { hw: sz.width * 0.5, hh: sz.height * 0.5 };
+      if (w.dock && byId.has(w.dock.parentId)) {
+        const p = byId.get(w.dock.parentId);
+        const psz = winSizePx(p, globalScale);
+        const pHalf = { hw: psz.width * 0.5, hh: psz.height * 0.5 };
+        const solved = overlapFreeSlide(w.id, half, p, pHalf, w.dock.edge, w.dock.slideOffset, placed);
+        w.dock.slideOffset = solved.slideOffset;
+        w.x = solved.pos.x; w.y = solved.pos.y;
+      }
+      placed.push({ id: w.id, x: w.x, y: w.y, hw: half.hw, hh: half.hh });
+    }
+  }
+
+  function snapAlignment(srcPos, srcHalf, dstPos, dstHalf) {
+    const raw = srcPos - dstPos;
+    const high = dstHalf - srcHalf, low = -dstHalf + srcHalf;
+    if (Math.abs(raw) < 22) return 0;
+    if (Math.abs(raw - high) < 22) return high;
+    if (Math.abs(raw - low) < 22) return low;
+    return raw;
+  }
+
+  function findSnapCandidate(sourceId, proposed, windows, cluster, globalScale) {
+    const src = windows.find(w => w.id === sourceId);
+    if (!src || src.presentation !== "floating") return null;
+    const sSz = winSizePx(src, globalScale);
+    const sHalf = { hw: sSz.width * 0.5, hh: sSz.height * 0.5 };
+    const occupied = windows
+      .filter(w => w.isOpen && !w.isMinimized && w.presentation === "floating" && !cluster.has(w.id))
+      .map(w => { const sz = winSizePx(w, globalScale); return { id: w.id, x: w.x, y: w.y, hw: sz.width * 0.5, hh: sz.height * 0.5 }; });
+
+    let best = null, bestDist = SNAP_THRESH;
+    for (const dst of windows) {
+      if (!dst.isOpen || dst.isMinimized || dst.presentation !== "floating" || cluster.has(dst.id)) continue;
+      const dSz = winSizePx(dst, globalScale);
+      const dHalf = { hw: dSz.width * 0.5, hh: dSz.height * 0.5 };
+      for (const edge of ["right", "left", "top", "bottom"]) {
+        const gapX = sizeAwarePadX(dHalf.hw, sHalf.hw);
+        let edgeDist = 9999, crossOk = false, rawSlide = 0;
+        if (edge === "right") {
+          edgeDist = Math.abs(proposed.x - (dst.x + dHalf.hw + sHalf.hw + gapX));
+          crossOk = Math.abs(proposed.y - dst.y) < (dHalf.hh + sHalf.hh + 60);
+          rawSlide = snapAlignment(proposed.y, sHalf.hh, dst.y, dHalf.hh);
+        } else if (edge === "left") {
+          edgeDist = Math.abs(proposed.x - (dst.x - dHalf.hw - sHalf.hw - gapX));
+          crossOk = Math.abs(proposed.y - dst.y) < (dHalf.hh + sHalf.hh + 60);
+          rawSlide = snapAlignment(proposed.y, sHalf.hh, dst.y, dHalf.hh);
+        } else if (edge === "top") {
+          edgeDist = Math.abs(proposed.y - (dst.y - dHalf.hh - sHalf.hh - DOCK_GAP_Y));
+          crossOk = Math.abs(proposed.x - dst.x) < (dHalf.hw + sHalf.hw + 60);
+          rawSlide = snapAlignment(proposed.x, sHalf.hw, dst.x, dHalf.hw);
+        } else {
+          edgeDist = Math.abs(proposed.y - (dst.y + dHalf.hh + sHalf.hh + DOCK_GAP_Y));
+          crossOk = Math.abs(proposed.x - dst.x) < (dHalf.hw + sHalf.hw + 60);
+          rawSlide = snapAlignment(proposed.x, sHalf.hw, dst.x, dHalf.hw);
+        }
+        if (!crossOk || edgeDist >= bestDist) continue;
+        const solved = overlapFreeSlide(sourceId, sHalf, dst, dHalf, edge, rawSlide, occupied);
+        bestDist = edgeDist;
+        best = {
+          sourceId, targetId: dst.id, edge, slideOffset: solved.slideOffset,
+          snappedPos: solved.pos, width: sSz.width, height: sSz.height,
+          adjusted: solved.adjusted, dst, dHalf
+        };
+      }
+    }
+    return best;
+  }
+
+  // Full global pairwise cluster separation with size-aware perspective clearance + Position Lock (#7) anchor support!
+  function resolveNonDockedOverlaps(movingCluster, windows, globalScale) {
+    for (let iter = 0; iter < 14; iter++) {
+      let moved = false;
+      const roots = windows
+        .filter(w => w.isOpen && !w.isMinimized && w.presentation === "floating" && !w.dock)
+        .sort((a, b) => {
+          const am = movingCluster.has(a.id) ? 0 : 1;
+          const bm = movingCluster.has(b.id) ? 0 : 1;
+          return am !== bm ? am - bm : a.zOrder - b.zOrder;
+        });
+
+      for (const root of roots) {
+        const clusterA = collectMoveCluster(root.id, windows);
+        if (windows.some(w => clusterA.has(w.id) && w.isPositionLocked)) continue;
+        let pushX = 0, pushY = 0;
+        for (const wA of windows) {
+          if (!clusterA.has(wA.id) || !wA.isOpen || wA.isMinimized || wA.presentation !== "floating") continue;
+          const sA = winSizePx(wA, globalScale);
+          for (const o of windows) {
+            if (clusterA.has(o.id) || !o.isOpen || o.isMinimized || o.presentation !== "floating") continue;
+            const sB = winSizePx(o, globalScale);
+            const dx = wA.x - o.x, dy = wA.y - o.y;
+            const padX = sizeAwarePadX(sA.width * 0.5, sB.width * 0.5);
+            const penX = (sA.width + sB.width) * 0.5 + padX - Math.abs(dx);
+            const penY = (sA.height + sB.height) * 0.5 + SEP_GAP_Y - Math.abs(dy);
+            if (penX > 0 && penY > 0) {
+              if (penX <= penY) pushX += (dx >= 0 ? 1 : -1) * (penX + 5);
+              else pushY += (dy >= 0 ? 1 : -1) * (penY + 5);
+            }
+          }
+        }
+        if (Math.hypot(pushX, pushY) > 0.5) {
+          for (const cw of windows) {
+            if (clusterA.has(cw.id)) { cw.x += pushX; cw.y += pushY; }
+          }
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    resolveDockedLayout(windows, globalScale);
+  }
+
+  // =========================================================================
+  // 4. WMStore — Complete Reactive Store with Undo/Redo, Presets & Persistence
+  // =========================================================================
+  const GROUP_COLORS = {
+    cyan: "#38bdf8", mint: "#34d399", lavender: "#c084fc", amber: "#fbbf24", rose: "#fb7185"
+  };
+  const GROUP_COLOR_KEYS = Object.keys(GROUP_COLORS);
+
+  const KINDS = {
+    waila:       { id: "waila",       title: "WAILA Inspector", short: "WAILA",  icon: "◰", w: 360, h: 288 },
+    alerts:      { id: "alerts",      title: "Machine Alerts",  short: "Alerts", icon: "⚠", w: 350, h: 250 },
+    dashboards:  { id: "dashboards",  title: "Custom GUIs",     short: "GUIs",   icon: "▦", w: 350, h: 240 },
+    environment: { id: "environment", title: "Environment",     short: "Env",    icon: "☀", w: 340, h: 220 }
+  };
+
+  // Soft-Delete Undo Toast (#3)
+  let toastTimer = null;
+  const undoToast = document.getElementById("undo-toast");
+  const undoToastMsg = document.getElementById("undo-toast-msg");
+  const toastUndoBtn = document.getElementById("btn-toast-undo");
+  function showToast(msg, canUndo = true) {
+    undoToastMsg.textContent = msg;
+    toastUndoBtn.style.display = canUndo ? "inline-flex" : "none";
+    undoToast.classList.add("open");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => undoToast.classList.remove("open"), 4200);
+  }
+  toastUndoBtn.onclick = () => { undo(); undoToast.classList.remove("open"); };
+
+  // Confirmation Dialog Controller (every delete requires explicit confirmation!)
+  let pendingConfirmAction = null;
+  const confirmOverlay = document.getElementById("confirm-overlay");
+  const confirmTitleEl = document.getElementById("confirm-title");
+  const confirmMsgEl = document.getElementById("confirm-msg");
+  const confirmOkBtn = document.getElementById("confirm-ok");
+  const confirmCancelBtn = document.getElementById("confirm-cancel");
+
+  function askConfirm(title, message, okLabel, onConfirm) {
+    confirmTitleEl.textContent = title;
+    confirmMsgEl.textContent = message;
+    confirmOkBtn.textContent = okLabel || "Delete";
+    pendingConfirmAction = onConfirm;
+    confirmOverlay.classList.add("open");
+  }
+  function closeConfirm() {
+    pendingConfirmAction = null;
+    confirmOverlay.classList.remove("open");
+  }
+  confirmCancelBtn.onclick = closeConfirm;
+  confirmOverlay.onclick = (e) => { if (e.target === confirmOverlay) closeConfirm(); };
+  confirmOkBtn.onclick = () => {
+    const fn = pendingConfirmAction;
+    closeConfirm();
+    if (fn) fn();
+  };
+
+  const STORE_KEY = "gtnhvision.spatialwm.v2.preview";
+  const imageCache = new WMImageCache();
+
+  const state = {
+    activeMode: "tabletop",
+    hubTab: "windows",
+    hubOpen: true,
+    reduceMotion: false,
+    liveTickEnabled: true,
+    syncDockedResize: true,
+    selectedMachineId: "ebf",
+    globalUIScale: 1.0,
+    areAllHidden: false,
+    workspaceOrbit: { x: 0, y: 0 },
+    windows: [],
+    lockGroups: [],
+    customGuis: [],
+    activeGuiId: null,
+    guiDraft: { kind: "progressBar", sourceType: "blocks", blockIds: ["hv_buf", "lsc"], metric: "tps", field: "energy", op: "sum", drawerSlot: 0, label: "", accent: "cyan", colSpan: 2, alarmEnabled: false, alarmComp: "below", alarmPct: 20, alarmBeacon: true },
+    renamingGuiId: null,
+    sparkHistory: { tps: [19.9, 19.8, 20.0, 19.9, 19.7, 20.0, 19.9, 20.0], mspt: [11.2, 12.1, 10.8, 11.5, 13.0, 11.4, 11.1, 11.6] },
+    modeSnapshots: {},
+    presets: [],
+    undoStack: [],
+    redoStack: [],
+    nextZ: 20,
+    counter: 1,
+    openMenuId: null,
+    renamingWinId: null,
+    renamingPresetId: null,
+    renamingGroupId: null,
+    selectedForGroup: new Set(),
+    activeSnap: null
+  };
+
+  function clone(v) { return JSON.parse(JSON.stringify(v)); }
+
+  function captureSnapshot() {
+    return clone({
+      windows: state.windows,
+      lockGroups: state.lockGroups,
+      globalUIScale: state.globalUIScale,
+      areAllHidden: state.areAllHidden,
+      syncDockedResize: state.syncDockedResize,
+      workspaceOrbit: state.workspaceOrbit
+    });
+  }
+
+  function recordUndo(label) {
+    state.undoStack.push({ label, snapshot: captureSnapshot() });
+    if (state.undoStack.length > 60) state.undoStack.shift();
+    state.redoStack.length = 0;
+  }
+
+  function applySnapshot(snap) {
+    state.windows = clone(snap.windows).map(w => {
+      const k = KINDS[w.kind];
+      // Upgrade legacy compact heights so buttons never clip!
+      if (k && w.baseHeight < k.h) w.baseHeight = k.h;
+      return w;
+    });
+    state.lockGroups = clone(snap.lockGroups || []);
+    state.globalUIScale = snap.globalUIScale;
+    state.areAllHidden = snap.areAllHidden;
+    state.syncDockedResize = snap.syncDockedResize !== undefined ? snap.syncDockedResize : true;
+    state.workspaceOrbit = clone(snap.workspaceOrbit || { x: 0, y: 0 });
+    resolveDockedLayout(state.windows, state.globalUIScale);
+    resolveNonDockedOverlaps(new Set(), state.windows, state.globalUIScale);
+  }
+
+  function undo() {
+    const entry = state.undoStack.pop();
+    if (!entry) return;
+    state.redoStack.push({ label: entry.label, snapshot: captureSnapshot() });
+    applySnapshot(entry.snapshot);
+    persistAndRender();
+  }
+
+  function redo() {
+    const entry = state.redoStack.pop();
+    if (!entry) return;
+    state.undoStack.push({ label: entry.label, snapshot: captureSnapshot() });
+    applySnapshot(entry.snapshot);
+    persistAndRender();
+  }
+
+  function defaultWindows() {
+    const cx = Math.max(380, (window.innerWidth - 480) * 0.5);
+    const cy = Math.max(260, window.innerHeight * 0.44);
+    return [
+      { id: "waila", kind: "waila", title: "WAILA Inspector", customName: null, baseWidth: 360, baseHeight: 288, userScale: 1, x: cx - 225, y: cy - 20, isOpen: true, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 10 },
+      { id: "alerts", kind: "alerts", title: "Machine Alerts", customName: null, baseWidth: 350, baseHeight: 250, userScale: 1, x: cx + 225, y: cy - 20, isOpen: true, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 11 },
+      { id: "dashboards", kind: "dashboards", title: "Custom GUIs", customName: null, baseWidth: 350, baseHeight: 240, userScale: 1, x: cx, y: cy + 250, isOpen: false, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 12 },
+      { id: "environment", kind: "environment", title: "Environment", customName: null, baseWidth: 340, baseHeight: 220, userScale: 1, x: cx - 190, y: cy + 230, isOpen: false, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 13 }
+    ];
+  }
+
+  function defaultCustomGuis() {
+    return [
+      {
+        id: "gui_petro_power",
+        title: "Petrochem & Power Line",
+        widgets: [
+          { id: "w_chain", kind: "productionChain", label: "Oil → Fuel → Power Chain", sourceType: "chain", accent: "cyan", colSpan: 2,
+            stages: [
+              { label: "Oil Berries", blockIds: ["berry_drawer"], drawerSlot: 0, field: "items", accent: "lavender" },
+              { label: "Crude Oil", blockIds: ["oil_tank"], field: "fluid", accent: "amber" },
+              { label: "Diesel Fuel", blockIds: ["fuel_tank"], field: "fluid", accent: "amber" },
+              { label: "Total Power", blockIds: ["hv_buf", "lsc"], field: "energy", accent: "cyan" }
+            ]
+          },
+          { id: "w_tot_eu", kind: "progressBar", label: "Total System Power (LSC + HV Buf)", sourceType: "blocks", blockIds: ["hv_buf", "lsc"], field: "energy", op: "sum", accent: "cyan", colSpan: 2, alarm: { comp: "below", pct: 20, beacon: true } },
+          { id: "w_oil", kind: "progressBar", label: "Tank of Crude Oil", sourceType: "blocks", blockIds: ["oil_tank"], field: "fluid", op: "sum", accent: "amber", colSpan: 1 },
+          { id: "w_fuel", kind: "progressBar", label: "Tank of Diesel Fuel", sourceType: "blocks", blockIds: ["fuel_tank"], field: "fluid", op: "sum", accent: "amber", colSpan: 1, alarm: { comp: "below", pct: 25, beacon: true } },
+          { id: "w_berries", kind: "metricText", label: "Drawer: Oil Berries", sourceType: "blocks", blockIds: ["berry_drawer"], drawerSlot: 0, field: "items", op: "sum", accent: "lavender", colSpan: 1 },
+          { id: "w_runway", kind: "runway", label: "Fuel Runway", sourceType: "blocks", blockIds: ["fuel_tank"], field: "fluid", op: "sum", accent: "rose", colSpan: 1 },
+          { id: "w_waila", kind: "wailaThumbnail", label: "EBF Live Snapshot", sourceType: "waila", blockIds: ["ebf"], accent: "mint", colSpan: 2 }
+        ]
+      }
+    ];
+  }
+
+  function persist() {
+    state.modeSnapshots[state.activeMode] = captureSnapshot();
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify({
+        schemaVersion: 2,
+        activeMode: state.activeMode,
+        reduceMotion: state.reduceMotion,
+        modeSnapshots: state.modeSnapshots,
+        presets: state.presets,
+        customGuis: state.customGuis,
+        activeGuiId: state.activeGuiId
+      }));
+    } catch (_) {}
+  }
+
+  function loadPersisted() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw) {
+        const doc = JSON.parse(raw);
+        if (doc && doc.schemaVersion === 2) {
+          state.activeMode = doc.activeMode || "tabletop";
+          state.reduceMotion = !!doc.reduceMotion;
+          state.modeSnapshots = doc.modeSnapshots || {};
+          state.presets = doc.presets || [];
+          state.customGuis = (doc.customGuis && doc.customGuis.length) ? doc.customGuis : defaultCustomGuis();
+          state.activeGuiId = doc.activeGuiId || state.customGuis[0]?.id || null;
+          if (state.modeSnapshots[state.activeMode]) {
+            applySnapshot(state.modeSnapshots[state.activeMode]);
+            return;
+          }
+        }
+      }
+    } catch (_) {}
+    state.windows = defaultWindows();
+    state.customGuis = defaultCustomGuis();
+    state.activeGuiId = state.customGuis[0].id;
+    // Pre-cache all machine WAILA PNGs
+    for (const m of MACHINES) imageCache.set("machine_" + m.id, imageCache.renderWailaPng(m));
+  }
+
+  function displayTitle(w) {
+    return (w.customName && w.customName.trim()) ? w.customName.trim() : w.title;
+  }
+
+  function focusWindow(id) {
+    const w = state.windows.find(x => x.id === id);
+    if (!w) return;
+    w.zOrder = ++state.nextZ;
+    renderWorkspace();
+  }
+
+  function openKind(kindId) {
+    recordUndo("Open " + KINDS[kindId].short);
+    const w = state.windows.find(x => x.id === kindId);
+    if (w) {
+      w.isOpen = true; w.isMinimized = false; w.zOrder = ++state.nextZ;
+      state.areAllHidden = false;
+      resolveNonDockedOverlaps(new Set([w.id]), state.windows, state.globalUIScale);
+    }
+    persistAndRender();
+  }
+
+  function toggleKind(kindId) {
+    const w = state.windows.find(x => x.id === kindId);
+    if (w && w.isOpen && !w.isMinimized) closeWindow(w.id);
+    else openKind(kindId);
+  }
+
+  function popOutWindow(kindId, opts = {}) {
+    const k = KINDS[kindId] || KINDS.waila;
+    if (opts.recordUndo !== false) recordUndo("Pop Out " + (opts.title || k.short));
+    const id = "pop_" + kindId + "_" + (++state.counter) + "_" + Math.random().toString(36).slice(2, 6);
+    const cx = Math.max(300, (window.innerWidth - 460) * 0.5) + ((state.counter % 5) - 2) * 34;
+    const cy = Math.max(220, window.innerHeight * 0.44) + ((state.counter % 3) - 1) * 28;
+    const nw = {
+      id, kind: kindId,
+      title: opts.title || `${k.title} #${state.counter}`,
+      customName: opts.customName || null,
+      baseWidth: opts.w || k.w, baseHeight: opts.h || k.h,
+      userScale: 1.0,
+      x: opts.x ?? cx, y: opts.y ?? cy,
+      isOpen: true, isMinimized: false,
+      presentation: opts.presentation || "floating",
+      dock: null, lockGroupId: null, isPopOut: true,
+      payload: opts.payload || { type: "live" },
+      zOrder: ++state.nextZ
+    };
+    state.windows.push(nw);
+    state.areAllHidden = false;
+    if (nw.presentation === "floating") {
+      resolveNonDockedOverlaps(new Set([nw.id]), state.windows, state.globalUIScale);
+    }
+    persistAndRender();
+    return nw;
+  }
+
+  function duplicateWindow(id) {
+    const src = state.windows.find(w => w.id === id);
+    if (!src) return;
+    recordUndo("Duplicate " + displayTitle(src));
+    const payload = clone(src.payload);
+    if (payload.type === "lockedWaila" && payload.cacheKey) {
+      const existing = imageCache.get(payload.cacheKey);
+      const newKey = "waila_dup_" + Date.now().toString(36);
+      if (existing) imageCache.set(newKey, existing);
+      payload.cacheKey = newKey;
+    }
+    popOutWindow(src.kind, {
+      title: displayTitle(src) + " Copy",
+      w: src.baseWidth, h: src.baseHeight,
+      x: src.x + 60, y: src.y + 40,
+      payload, recordUndo: false
+    });
+  }
+
+  function duplicateAndLockWaila(machineId, presentation = "floating") {
+    const m = MACHINES.find(x => x.id === machineId) || MACHINES[0];
+    recordUndo("Duplicate & Lock " + m.name);
+    const cacheKey = "locked_" + m.id + "_" + Date.now().toString(36);
+    imageCache.set(cacheKey, imageCache.renderWailaPng(m));
+    popOutWindow("waila", {
+      title: m.name,
+      presentation,
+      payload: { type: "lockedWaila", machineId: m.id, liveAutoUpdate: true, cacheKey, snapshot: clone(m) },
+      recordUndo: false
+    });
+  }
+
+  function requestCloseWindow(id) {
+    const w = state.windows.find(x => x.id === id);
+    if (!w) return;
+    if (w.isPopOut || w.payload?.type === "lockedWaila") {
+      askConfirm(
+        `Delete "${displayTitle(w)}"?`,
+        "This removes the popped-out window from your workspace (you can still restore it with Undo).",
+        "Delete Window",
+        () => closeWindow(id)
+      );
+    } else {
+      closeWindow(id);
+    }
+  }
+
+  function closeWindow(id) {
+    const idx = state.windows.findIndex(w => w.id === id);
+    if (idx < 0) return;
+    const w = state.windows[idx];
+    recordUndo("Close " + displayTitle(w));
+    for (const c of state.windows) if (c.dock?.parentId === id) c.dock = null;
+    if (w.isPopOut) {
+      if (w.payload?.cacheKey) imageCache.remove(w.payload.cacheKey);
+      state.windows.splice(idx, 1);
+      showToast(`Deleted "${displayTitle(w)}"`, true);
+    } else {
+      w.isOpen = false; w.isMinimized = false; w.dock = null;
+    }
+    state.selectedForGroup.delete(id);
+    const usedGrps = new Set(state.windows.map(x => x.lockGroupId).filter(Boolean));
+    state.lockGroups = state.lockGroups.filter(g => usedGrps.has(g.id));
+    resolveDockedLayout(state.windows, state.globalUIScale);
+    persistAndRender();
+  }
+
+  function matchNeighborHeight(id) {
+    const w = state.windows.find(x => x.id === id);
+    if (!w || !w.dock) return;
+    const p = state.windows.find(x => x.id === w.dock.parentId);
+    if (!p) return;
+    recordUndo("Match Neighbor Height");
+    const parentH = (p.baseHeight + 64) * p.userScale;
+    w.userScale = Math.min(2.2, Math.max(0.55, parentH / (w.baseHeight + 64)));
+    w.dock.slideOffset = 0;
+    resolveDockedLayout(state.windows, state.globalUIScale);
+    resolveNonDockedOverlaps(collectMoveCluster(id, state.windows), state.windows, state.globalUIScale);
+    persistAndRender();
+  }
+
+  function exceedsComfortableFov() {
+    const vis = state.areAllHidden ? [] : state.windows.filter(w => w.isOpen && !w.isMinimized && w.presentation === "floating");
+    if (!vis.length) return false;
+    const maxW = Math.max(540, window.innerWidth - (state.hubOpen ? 500 : 80));
+    let minX = Infinity, maxX = -Infinity;
+    for (const w of vis) {
+      const sz = winSizePx(w, state.globalUIScale);
+      minX = Math.min(minX, w.x - sz.width * 0.5);
+      maxX = Math.max(maxX, w.x + sz.width * 0.5);
+    }
+    return (maxX - minX) > maxW * 0.98 || minX < 12;
+  }
+
+  function minimizeWindow(id) {
+    const w = state.windows.find(x => x.id === id);
+    if (!w) return;
+    recordUndo("Minimize " + displayTitle(w));
+    for (const c of state.windows) if (c.dock?.parentId === id) c.dock = null;
+    w.dock = null; w.isMinimized = true;
+    resolveDockedLayout(state.windows, state.globalUIScale);
+    persistAndRender();
+  }
+
+  function restoreWindow(id) {
+    const w = state.windows.find(x => x.id === id);
+    if (!w) return;
+    recordUndo("Restore " + displayTitle(w));
+    w.isOpen = true; w.isMinimized = false; w.zOrder = ++state.nextZ;
+    state.areAllHidden = false;
+    resolveNonDockedOverlaps(new Set([id]), state.windows, state.globalUIScale);
+    persistAndRender();
+  }
+
+  function setPresentation(id, mode) {
+    const w = state.windows.find(x => x.id === id);
+    if (!w || w.presentation === mode) return;
+    recordUndo("Switch to " + mode);
+    if (mode !== "floating") {
+      w.dock = null;
+      for (const c of state.windows) if (c.dock?.parentId === id) c.dock = null;
+    }
+    w.presentation = mode;
+    resolveDockedLayout(state.windows, state.globalUIScale);
+    persistAndRender();
+  }
+
+  function adjustDockSlide(id, delta) {
+    const w = state.windows.find(x => x.id === id);
+    if (!w || !w.dock) return;
+    recordUndo("Adjust Dock Alignment");
+    w.dock.slideOffset += delta;
+    resolveDockedLayout(state.windows, state.globalUIScale);
+    persistAndRender();
+  }
+
+  function autoTidy(style) {
+    const vis = state.windows.filter(w => w.isOpen && !w.isMinimized && w.presentation === "floating").sort((a, b) => a.zOrder - b.zOrder);
+    if (!vis.length) return;
+    recordUndo("Auto-Tidy " + style);
+    for (const w of vis) w.dock = null;
+    const areaW = Math.max(520, window.innerWidth - 520);
+    const cx = areaW * 0.5 + 30;
+    const cy = window.innerHeight * 0.46;
+    const gapX = DOCK_GAP_X, gapY = DOCK_GAP_Y;
+
+    if (style === "arc" || style === "row") {
+      const totalW = vis.reduce((s, w) => s + winSizePx(w, state.globalUIScale).width, 0) + Math.max(0, vis.length - 1) * gapX;
+      // Apple visionOS HIG primary FoV wrap: wrap to 2 balanced rows if exceeding comfortable width!
+      const useTwoRows = style === "arc" && vis.length >= 3 && totalW > areaW * 0.94;
+      const rows = useTwoRows ? [vis.slice(0, Math.ceil(vis.length / 2)), vis.slice(Math.ceil(vis.length / 2))] : [vis];
+      rows.forEach((row, rIdx) => {
+        const rw = row.reduce((s, w) => s + winSizePx(w, state.globalUIScale).width, 0) + Math.max(0, row.length - 1) * gapX;
+        let cur = cx - rw * 0.5;
+        const rowY = useTwoRows ? (rIdx === 0 ? cy - 155 : cy + 155) : cy;
+        for (const w of row) {
+          const sz = winSizePx(w, state.globalUIScale);
+          w.x = cur + sz.width * 0.5;
+          w.y = rowY;
+          cur += sz.width + gapX;
+        }
+      });
+    } else if (style === "stack") {
+      const totalH = vis.reduce((s, w) => s + winSizePx(w, state.globalUIScale).height, 0) + Math.max(0, vis.length - 1) * gapY;
+      let curY = Math.max(120, cy - totalH * 0.5);
+      for (const w of vis) {
+        const sz = winSizePx(w, state.globalUIScale);
+        w.x = cx; w.y = curY + sz.height * 0.5;
+        curY += sz.height + gapY;
+      }
+    } else if (style === "grid") {
+      const cols = Math.max(1, Math.ceil(Math.sqrt(vis.length)));
+      const rows = Math.ceil(vis.length / cols);
+      const cellW = Math.max(...vis.map(w => winSizePx(w, state.globalUIScale).width)) + gapX;
+      const cellH = Math.max(...vis.map(w => winSizePx(w, state.globalUIScale).height)) + gapY;
+      vis.forEach((w, i) => {
+        const r = Math.floor(i / cols), c = i % cols;
+        w.x = cx + (c - (cols - 1) * 0.5) * cellW;
+        w.y = cy + (r - (rows - 1) * 0.5) * cellH;
+      });
+    }
+    persistAndRender();
+  }
+
+  function setGlobalScale(next) {
+    const clamped = Math.min(1.75, Math.max(0.70, Math.round(next * 20) / 20));
+    if (Math.abs(clamped - state.globalUIScale) < 0.001) return;
+    recordUndo("UI Scale " + Math.round(clamped * 100) + "%");
+    const ratio = clamped / state.globalUIScale;
+    state.globalUIScale = clamped;
+    for (const w of state.windows) if (w.dock) w.dock.slideOffset *= ratio;
+    resolveDockedLayout(state.windows, state.globalUIScale);
+    for (const w of state.windows) {
+      if (w.isOpen && !w.isMinimized && w.presentation === "floating" && !w.dock) {
+        resolveNonDockedOverlaps(collectMoveCluster(w.id, state.windows), state.windows, state.globalUIScale);
+      }
+    }
+    persistAndRender();
+  }
+
+  function setMode(mode) {
+    if (mode === state.activeMode) return;
+    state.modeSnapshots[state.activeMode] = captureSnapshot();
+    state.activeMode = mode;
+    if (state.modeSnapshots[mode]) applySnapshot(state.modeSnapshots[mode]);
+    state.undoStack.length = 0; state.redoStack.length = 0;
+    persistAndRender();
+  }
+
+  function syncUIsAcrossModes() {
+    const targetMode = state.activeMode === "tabletop" ? "immersive" : "tabletop";
+    const snap = captureSnapshot();
+    // Preserve destination mode's workspace orbit offset if it already had one
+    const prevTargetOrbit = state.modeSnapshots[targetMode]?.workspaceOrbit || { x: 0, y: 0 };
+    snap.workspaceOrbit = clone(prevTargetOrbit);
+    state.modeSnapshots[targetMode] = snap;
+    showToast(`Synced UI's to ${targetMode === "tabletop" ? "Tabletop" : "1:1 Immersive"}`, false);
+    persistAndRender();
+  }
+
+  // =========================================================================
+  // 5. Rendering: Workspace Windows, Status Bar, Snap Ghost & 3D Tethers
+  // =========================================================================
+  const wsRoot = document.getElementById("workspace-root");
+  const statusZone = document.getElementById("status-bar-zone");
+  const snapGhost = document.getElementById("snap-ghost");
+  const snapGhostBadge = document.getElementById("snap-ghost-badge");
+  const snapSeam = document.getElementById("snap-seam");
+  const tetherSvg = document.getElementById("tether-svg");
+
+  function renderSnapPreview(snap) {
+    if (!snap) {
+      snapGhost.style.display = "none";
+      snapSeam.style.display = "none";
+      return;
+    }
+    snapGhost.style.display = "block";
+    snapGhost.classList.toggle("adjusted", !!snap.adjusted);
+    snapGhost.style.width = snap.width + "px";
+    snapGhost.style.height = snap.height + "px";
+    snapGhost.style.left = (snap.snappedPos.x - snap.width * 0.5) + "px";
+    snapGhost.style.top = (snap.snappedPos.y - snap.height * 0.5) + "px";
+    snapGhostBadge.textContent = snap.adjusted ? `Snap ${snap.edge} (Overlap Shifted)` : `Snap ${snap.edge}`;
+
+    snapSeam.style.display = "block";
+    snapSeam.classList.toggle("adjusted", !!snap.adjusted);
+    const isH = snap.edge === "left" || snap.edge === "right";
+    if (isH) {
+      const sx = snap.edge === "right" ? snap.dst.x + snap.dHalf.hw + DOCK_GAP_X * 0.5 : snap.dst.x - snap.dHalf.hw - DOCK_GAP_X * 0.5;
+      const sh = Math.min(snap.height, snap.dHalf.hh * 2) * 0.85;
+      snapSeam.style.width = "6px"; snapSeam.style.height = sh + "px";
+      snapSeam.style.left = (sx - 3) + "px"; snapSeam.style.top = (snap.snappedPos.y - sh * 0.5) + "px";
+    } else {
+      const sy = snap.edge === "bottom" ? snap.dst.y + snap.dHalf.hh + DOCK_GAP_Y * 0.5 : snap.dst.y - snap.dHalf.hh - DOCK_GAP_Y * 0.5;
+      const sw = Math.min(snap.width, snap.dHalf.hw * 2) * 0.85;
+      snapSeam.style.height = "6px"; snapSeam.style.width = sw + "px";
+      snapSeam.style.left = (snap.snappedPos.x - sw * 0.5) + "px"; snapSeam.style.top = (sy - 3) + "px";
+    }
+  }
+
+  function renderWindowBody(w) {
+    if (w.kind === "waila") {
+      const isLocked = w.payload?.type === "lockedWaila";
+      const m = isLocked ? (w.payload.snapshot || MACHINES[0]) : (MACHINES.find(x => x.id === state.selectedMachineId) || MACHINES[0]);
+      const imgKey = isLocked ? w.payload.cacheKey : ("machine_" + m.id);
+      let imgSrc = imageCache.get(imgKey);
+      if (!imgSrc) { imgSrc = imageCache.renderWailaPng(m); imageCache.set(imgKey, imgSrc); }
+      return `
+        <img class="waila-png-img" src="${imgSrc}" alt="Cached WAILA PNG" />
+        <div class="wm-inner-card">
+          <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:700;margin-bottom:6px;">
+            <span>${m.eu}</span>
+            <span style="color:${m.fault ? "var(--red)" : "var(--green)"};">${m.status}</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.round(m.progress * 100)}%"></div></div>
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            ${!isLocked ? `<button class="pill-btn primary" data-act="dup-lock" data-mid="${m.id}" style="flex:1;min-height:38px;font-size:12px;">🔒 Duplicate & Lock</button>` : ""}
+            <button class="pill-btn" data-act="pin-3d" data-mid="${m.id}" data-wid="${w.id}" style="flex:1;min-height:38px;font-size:12px;">📍 Pin in 3D</button>
+          </div>
+        </div>`;
+    }
+    if (w.kind === "alerts") {
+      return MACHINES.filter(m => m.fault || m.progress < 0.5).map(m => `
+        <div class="wm-inner-card" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div>
+            <div style="font-size:13px;font-weight:700;color:${m.fault ? "#fca5a5" : "#fde68a"};">${m.name}</div>
+            <div style="font-size:11px;color:var(--fg-secondary);">${m.status} · (${m.x}, ${m.y}, ${m.z})</div>
+          </div>
+          <button class="pill-btn" data-act="inspect-m" data-mid="${m.id}" style="min-height:36px;padding:0 10px;font-size:12px;">Inspect</button>
+        </div>`).join("");
+    }
+    if (w.kind === "environment") {
+      return `
+        <div class="wm-inner-card">
+          <div style="font-size:20px;font-weight:800;">08:42 · Day 418</div>
+          <div style="font-size:12px;color:var(--fg-secondary);margin-top:4px;">Overworld · Clear · Plains Biome</div>
+          <div style="font-size:12px;color:var(--accent);margin-top:8px;">Distant Horizons: 8km (T1–T6 Active)</div>
+        </div>`;
+    }
+    // Custom GUIs — Wave 1 & Wave 2 Mix-and-Match Renderer (Tanks + Drawers + Total Power + Chains + Runway + WAILA + Alarms!)
+    const guiId = w.payload?.dashboardId || state.activeGuiId || state.customGuis[0]?.id;
+    const gui = state.customGuis.find(g => g.id === guiId) || state.customGuis[0];
+    if (!gui || !gui.widgets.length) {
+      return `<div class="wm-inner-card" style="font-size:13px;color:var(--fg-secondary);">No widgets yet. Open <strong>GUI Maker</strong> in the Control Hub to mix tanks, drawers & batteries!</div>`;
+    }
+    const evalBlocks = (blockIds, field, drawerSlot = 0) => {
+      const refs = (blockIds || []).map(id => MACHINES.find(x => x.id === id)).filter(Boolean);
+      if (!refs.length) return { primary: "—", sub: "Unassigned", pct: null, rate: "", runway: "", firstId: null };
+      let st = 0, cap = 0, rate = 0, unit = "", nameHint = "";
+      for (const m of refs) {
+        if (field === "energy") {
+          st += (m.euStoredNum || 0); cap += (m.euCapNum || 0); rate += (m.euRateNum || 0) * 20; unit = "EU";
+        } else if (field === "fluid") {
+          st += (m.fluidStored || 0); cap += (m.fluidCap || 0); rate += (m.ratePerSec || 0); unit = "L";
+          if (!nameHint && m.fluidName) nameHint = m.fluidName;
+        } else if (field === "items") {
+          const sl = m.drawerSlots ? (m.drawerSlots.find(s => s.slot === drawerSlot) || m.drawerSlots[0]) : null;
+          st += (sl ? sl.itemCount : (m.itemCount || 0));
+          cap += (sl ? sl.itemCap : (m.itemCap || 0));
+          rate += (m.ratePerSec || 0); unit = "items";
+          if (!nameHint) nameHint = sl ? sl.itemName : (m.itemName || m.name);
+        } else {
+          st += Math.round((m.progress || 0) * 100); cap += 100; unit = "%";
+          if (!nameHint) nameHint = m.status;
+        }
+      }
+      const pct = cap > 0 ? Math.max(0, Math.min(1, st / cap)) : null;
+      let primary = pct !== null ? (pct * 100).toFixed(1) + "%" : "—";
+      let sub = refs.length > 1 ? `${refs.length} blocks summed` : refs[0].name;
+      if (field === "energy" && cap > 0) sub = `${fmtCompact(st)} / ${fmtCompact(cap)} EU`;
+      if (field === "fluid" && cap > 0) sub = `${fmtCompact(st)} / ${fmtCompact(cap)} L ${nameHint}`;
+      if (field === "items") { primary = fmtCompact(st); sub = cap > 0 ? `${nameHint} · max ${fmtCompact(cap)}` : nameHint; }
+      const rateStr = Math.abs(rate) > 0.1 ? `${rate >= 0 ? "+" : ""}${fmtCompact(field === "energy" ? rate / 20 : rate)} ${field === "energy" ? "EU/t" : unit + "/s"}` : "";
+      let runway = "";
+      if (rate < -0.1 && st > 0) runway = "Empty in " + fmtDuration(st / Math.abs(rate));
+      else if (rate > 0.1 && cap > st) runway = "Full in " + fmtDuration((cap - st) / rate);
+      return { primary, sub, pct, rate: rateStr, runway, firstId: refs[0].id };
+    };
+
+    const renderWidget = (wd) => {
+      const col = GROUP_COLORS[wd.accent] || GROUP_COLORS.cyan;
+      const spanCls = wd.colSpan === 2 ? "cgui-span-2" : "";
+      if (wd.sourceType === "static" || wd.kind === "sectionLabel") {
+        return `<div class="${spanCls}" style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.06em;color:${col};padding:4px 2px 0;">${wd.label}</div>`;
+      }
+      if (wd.kind === "productionChain" && wd.stages) {
+        return `<div class="cgui-widget ${spanCls}">
+          <div style="font-size:11px;font-weight:800;color:var(--fg-secondary);">${wd.label}</div>
+          <div class="chain-strip">
+            ${wd.stages.map((st, idx) => {
+              const ev = evalBlocks(st.blockIds, st.field, st.drawerSlot || 0);
+              const low = ev.pct !== null && ev.pct < 0.22;
+              const c = low ? "#f87171" : (GROUP_COLORS[st.accent] || col);
+              return `
+                ${idx > 0 ? `<div class="chain-arrow">↓</div>` : ""}
+                <div class="chain-node">
+                  <span style="width:8px;height:8px;border-radius:999px;background:${c};flex-shrink:0;"></span>
+                  <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${st.label}</span>
+                  <span style="color:${c};">${ev.primary}${low ? " ⚠" : ""}</span>
+                  ${ev.firstId ? `<button class="pill-btn" data-act="inspect-m" data-mid="${ev.firstId}" style="min-height:24px;padding:0 7px;font-size:10px;" title="Focus ${st.label}">◎</button>` : ""}
+                </div>
+                ${ev.pct !== null ? `<div class="progress-track" style="height:5px;"><div class="progress-fill" style="width:${Math.round(ev.pct * 100)}%;background:${c};"></div></div>` : ""}`;
+            }).join("")}
+          </div>
+        </div>`;
+      }
+      if (wd.kind === "wailaThumbnail") {
+        const mid = (wd.blockIds && wd.blockIds[0]) || "ebf";
+        const m = MACHINES.find(x => x.id === mid) || MACHINES[0];
+        let src = imageCache.get("machine_" + m.id);
+        if (!src) { src = imageCache.renderWailaPng(m); imageCache.set("machine_" + m.id, src); }
+        return `<div class="cgui-widget ${spanCls}">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:11px;font-weight:700;color:var(--fg-secondary);">${wd.label}</span>
+            <button class="pill-btn" data-act="inspect-m" data-mid="${m.id}" style="min-height:24px;padding:0 8px;font-size:10px;">◎ Focus</button>
+          </div>
+          <img class="waila-png-img" src="${src}" alt="Embedded WAILA PNG" />
+        </div>`;
+      }
+      let ev = { primary: "—", sub: "", pct: null, rate: "", runway: "", firstId: null };
+      let series = null;
+      if (wd.sourceType === "system") {
+        const arr = wd.metric === "mspt" ? state.sparkHistory.mspt : state.sparkHistory.tps;
+        ev.primary = wd.metric === "mspt" ? arr[arr.length - 1].toFixed(1) + " ms" : arr[arr.length - 1].toFixed(1) + " TPS";
+        ev.sub = "GTNH Server"; ev.pct = wd.metric === "mspt" ? Math.min(1, arr[arr.length - 1] / 50) : Math.min(1, arr[arr.length - 1] / 20);
+        series = arr;
+      } else {
+        ev = evalBlocks(wd.blockIds || [wd.machineId], wd.field || "energy", wd.drawerSlot || 0);
+        series = [0.42, 0.48, 0.51, 0.55, ev.pct ?? 0.5];
+      }
+      let alarmCls = "", alarmTag = "";
+      if (wd.alarm && ev.pct !== null) {
+        const p100 = ev.pct * 100;
+        const tripped = wd.alarm.comp === "below" ? p100 < wd.alarm.pct : p100 > wd.alarm.pct;
+        if (tripped) {
+          alarmCls = wd.alarm.pct <= 15 ? "alarm-critical" : "alarm-warn";
+          alarmTag = `<span class="wm-badge" style="background:rgba(248,113,113,0.28);color:#fecaca;padding:2px 7px;font-size:10px;">⚠ ${wd.alarm.comp === "below" ? "<" : ">"}${wd.alarm.pct}%</span>`;
+        }
+      }
+      const focusBtn = ev.firstId ? `<button class="pill-btn" data-act="inspect-m" data-mid="${ev.firstId}" style="min-height:22px;padding:0 6px;font-size:10px;" title="Focus bound block">◎</button>` : "";
+      if (wd.kind === "runway") {
+        return `<div class="cgui-widget ${spanCls} ${alarmCls}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;"><span style="font-size:11px;font-weight:700;color:var(--fg-secondary);">${wd.label}</span>${focusBtn}</div>
+          <div style="font-size:14px;font-weight:800;color:${alarmCls ? "#fca5a5" : col};">${ev.runway || ev.primary}</div>
+          <div style="font-size:10px;color:var(--fg-secondary);">${ev.rate || ev.sub}</div>
+        </div>`;
+      }
+      if (wd.kind === "graph" && series) {
+        const mn = Math.min(...series), mx = Math.max(...series), span = Math.max(0.01, mx - mn);
+        const pts = series.map((v, i) => `${(i / Math.max(1, series.length - 1)) * 220},${34 - ((v - mn) / span) * 28}`).join(" ");
+        return `<div class="cgui-widget ${spanCls} ${alarmCls}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span style="font-size:11px;font-weight:700;color:var(--fg-secondary);">${wd.label}</span>
+            <div style="display:flex;align-items:center;gap:6px;">${alarmTag}<strong style="font-size:13px;color:${col};">${ev.primary}</strong>${focusBtn}</div>
+          </div>
+          <svg viewBox="0 0 220 38" style="width:100%;height:34px;display:block;">
+            <polyline fill="none" stroke="${col}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${pts}" />
+          </svg>
+        </div>`;
+      }
+      if (wd.kind === "progressBar") {
+        return `<div class="cgui-widget ${spanCls} ${alarmCls}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;font-size:12px;font-weight:700;">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${wd.label}</span>
+            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">${alarmTag}<span style="color:${alarmCls ? "#fca5a5" : col};">${ev.primary}</span>${focusBtn}</div>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.round((ev.pct ?? 0.5) * 100)}%;background:${alarmCls ? "#f87171" : col};"></div></div>
+          <div style="display:flex;justify-content:space-between;gap:6px;font-size:10px;color:var(--fg-secondary);">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${ev.sub}</span>
+            <span style="flex-shrink:0;color:var(--accent);">${ev.runway || ev.rate}</span>
+          </div>
+        </div>`;
+      }
+      return `<div class="cgui-widget ${spanCls} ${alarmCls}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;"><span style="font-size:11px;color:var(--fg-secondary);font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${wd.label}</span>${focusBtn}</div>
+        <div style="font-size:15px;font-weight:800;color:${col};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${ev.primary}</div>
+        <div style="font-size:10px;color:var(--fg-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${ev.sub}${ev.rate ? " · " + ev.rate : ""}</div>
+      </div>`;
+    };
+    return `<div class="cgui-grid">${gui.widgets.map(renderWidget).join("")}</div>`;
+  }
+
+  function renderWorkspace() {
+    document.body.classList.toggle("mode-immersive", state.activeMode === "immersive");
+    document.body.classList.toggle("reduce-motion", state.reduceMotion);
+    wsRoot.style.transform = `translate3d(${state.workspaceOrbit.x}px, ${state.workspaceOrbit.y}px, 0)`;
+
+    // Clear previous windows (keep snap ghost & seam)
+    for (const el of [...wsRoot.querySelectorAll(".wm-window-wrap")]) el.remove();
+    statusZone.innerHTML = "";
+    tetherSvg.innerHTML = "";
+
+    const vis = state.areAllHidden ? [] : state.windows.filter(w => w.isOpen && !w.isMinimized);
+    const orbitCenter = Math.max(320, (window.innerWidth - 460) * 0.5);
+
+    for (const w of vis) {
+      if (w.presentation === "statusBar") {
+        const pill = document.createElement("div");
+        pill.className = "wm-status-capsule";
+        const k = KINDS[w.kind] || KINDS.waila;
+        pill.innerHTML = `
+          <span class="wm-kind-icon">${w.payload?.type === "lockedWaila" ? "🔒" : k.icon}</span>
+          <div>
+            <div style="font-size:14px;font-weight:700;">${displayTitle(w)}</div>
+            <div style="font-size:11px;color:var(--fg-secondary);">Status Bar HUD</div>
+          </div>
+          <button class="hig-icon-btn accent" data-restore-float="${w.id}" title="Restore from Status Bar">⤢</button>`;
+        statusZone.appendChild(pill);
+        continue;
+      }
+
+      const sz = winSizePx(w, state.globalUIScale);
+      let wx = w.x, wy = w.y;
+      if (w.presentation === "worldPinned") {
+        const mId = w.payload?.machineId || state.selectedMachineId;
+        const pt = machineScreenPos(mId);
+        wx = pt.x - state.workspaceOrbit.x;
+        wy = pt.y - sz.height * 0.5 - 64 - state.workspaceOrbit.y;
+        // Draw glowing cyan 3D tether rod & dot
+        const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        line.setAttribute("x1", pt.x); line.setAttribute("y1", pt.y);
+        line.setAttribute("x2", pt.x); line.setAttribute("y2", pt.y - 64);
+        line.setAttribute("stroke", "#38bdf8"); line.setAttribute("stroke-width", "3");
+        const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        dot.setAttribute("cx", pt.x); dot.setAttribute("cy", pt.y); dot.setAttribute("r", "6");
+        dot.setAttribute("fill", "#38bdf8");
+        tetherSvg.appendChild(line); tetherSvg.appendChild(dot);
+      }
+
+      const wrap = document.createElement("div");
+      wrap.className = "wm-window-wrap";
+      wrap.dataset.winId = w.id;
+      wrap.style.zIndex = String(w.zOrder);
+      wrap.style.left = (wx - sz.width * 0.5) + "px";
+      wrap.style.top = (wy - sz.height * 0.5) + "px";
+      const relX = (wx - orbitCenter) / 1100;
+      const yawDeg = w.presentation === "floating" ? Math.max(-10, Math.min(10, -relX * 12)) : 0;
+      wrap.style.transform = `rotateY(${yawDeg.toFixed(1)}deg)`;
+
+      const isLockedWaila = w.payload?.type === "lockedWaila";
+      const k = KINDS[w.kind] || KINDS.waila;
+      const grp = w.lockGroupId ? state.lockGroups.find(g => g.id === w.lockGroupId) : null;
+      const grpColor = grp ? (GROUP_COLORS[grp.color] || GROUP_COLORS.cyan) : null;
+      const isEditing = state.renamingWinId === w.id;
+      const menuOpen = state.openMenuId === w.id;
+      const isPinnedPos = !!w.isPositionLocked;
+
+      wrap.style.width = sz.width + "px";
+      wrap.style.height = sz.height + "px";
+      wrap.innerHTML = `
+        <div class="wm-scale-box" style="width:${w.baseWidth}px;height:${w.baseHeight + 64}px;zoom:${sz.scale.toFixed(4)};">
+        <div class="wm-window ${w.dock ? "is-docked" : ""}" style="width:${w.baseWidth}px;height:${w.baseHeight + 64}px;${grpColor ? `border-color:${grpColor};box-shadow:0 22px 54px rgba(0,0,0,0.34),0 0 0 2px ${grpColor}55,inset 0 1.2px 0 var(--glass-specular);` : ""}">
+          <div class="wm-titlebar">
+            <div class="wm-title-left">
+              <div class="wm-kind-icon">${isLockedWaila ? "🔒" : k.icon}</div>
+              ${isEditing ? `
+                <input type="text" id="rename-input-${w.id}" value="${displayTitle(w).replace(/"/g, "&quot;")}" />
+                <button class="hig-icon-btn accent" data-save-rename="${w.id}" title="Save Name">✓</button>
+              ` : `
+                <div class="wm-title-text">${displayTitle(w)}</div>
+                ${isPinnedPos ? `<span class="wm-badge pinned">📌 Pinned</span>` : ""}
+                ${grp ? `<button class="wm-badge group-btn" data-jump-group="${grp.id}" style="color:${grpColor};background:${grpColor}26;" title="Configure ${grp.name}">${grp.name}</button>` : ""}
+                ${!isPinnedPos && !grp && isLockedWaila ? `<span class="wm-badge ${w.payload.liveAutoUpdate ? "live" : ""}">${w.payload.liveAutoUpdate ? "Live" : "Frozen"}</span>` : ""}
+                ${!isPinnedPos && !grp && w.dock ? `<span class="wm-badge dock">Docked</span>` : ""}
+              `}
+            </div>
+            ${!isEditing ? `
+              <div class="wm-actions">
+                <button class="hig-icon-btn" data-menu-btn="${w.id}" title="Window Actions (Rename, Duplicate, Pin, Dock)">⋯</button>
+                <button class="hig-icon-btn" data-min-btn="${w.id}" title="Minimize ${displayTitle(w)}">−</button>
+                <button class="hig-icon-btn danger" data-close-btn="${w.id}" title="${w.isPopOut || isLockedWaila ? "Delete" : "Close"} ${displayTitle(w)}">✕</button>
+                ${menuOpen ? `
+                  <div class="wm-menu">
+                    <button data-act="rename" data-wid="${w.id}">✎ Rename Window</button>
+                    <button data-act="duplicate" data-wid="${w.id}">⧉ Duplicate Window</button>
+                    <button data-act="toggle-pos-lock" data-wid="${w.id}">${isPinnedPos ? "🔓 Unpin Position & Size" : "📌 Pin Position & Freeze Size"}</button>
+                    <button data-act="mode-status" data-wid="${w.id}">▭ Send to Status Bar</button>
+                    <button data-act="mode-3d" data-wid="${w.id}">📍 Pin to 3D Machine</button>
+                    ${w.presentation !== "floating" ? `<button data-act="mode-float" data-wid="${w.id}">❏ Return to Floating</button>` : ""}
+                    ${isLockedWaila ? `<button data-act="toggle-live" data-wid="${w.id}">${w.payload.liveAutoUpdate ? "❄ Freeze Live Updates" : "◉ Enable Live Auto-Update"}</button>` : ""}
+                    ${w.dock ? `
+                      <hr/>
+                      ${(w.dock.edge === "left" || w.dock.edge === "right") ? `<button data-act="match-height" data-wid="${w.id}">↕ Match Neighbor Height</button>` : ""}
+                      <button data-act="nudge-neg" data-wid="${w.id}">◀ Nudge Seam −36px</button>
+                      <button data-act="nudge-pos" data-wid="${w.id}">▶ Nudge Seam +36px</button>
+                      <button class="danger" data-act="undock" data-wid="${w.id}">⛓ Undock from Neighbor</button>
+                    ` : ""}
+                    ${grp ? `<hr/><button class="danger" data-act="ungroup" data-wid="${w.id}">🔓 Leave ${grp.name}</button>` : ""}
+                  </div>` : ""}
+              </div>` : ""}
+          </div>
+          <div class="wm-body">${renderWindowBody(w)}</div>
+        </div>
+        </div>
+        ${w.presentation === "floating" && !isPinnedPos ? `
+          <div class="wm-grab-bar" data-grab-id="${w.id}" title="Drag to move (moves docked subtree & lock group together)"></div>
+          <div class="wm-resize-arc bl" data-resize-id="${w.id}" data-corner="bl" title="Resize Bottom-Left"></div>
+          <div class="wm-resize-arc br" data-resize-id="${w.id}" data-corner="br" title="Resize Bottom-Right"></div>
+        ` : ""}`;
+      wsRoot.appendChild(wrap);
+    }
+
+    renderSnapPreview(state.activeSnap);
+    wireWorkspaceEvents();
+  }
+
+  // =========================================================================
+  // 6. Native XROS Control Hub Rendering (Leading + Bottom Ornaments)
+  // =========================================================================
+  const hubBody = document.getElementById("hub-body");
+  const hubLead = document.getElementById("hub-leading-ornament");
+  const hubBot = document.getElementById("hub-bottom-ornament");
+  const hubSub = document.getElementById("hub-subtitle");
+
+  const fovBanner = document.getElementById("fov-banner");
+  const escapeHatch = document.getElementById("escape-hatch");
+
+  function renderHub() {
+    const openWins = state.windows.filter(w => w.isOpen);
+    hubSub.textContent = `${state.activeMode === "tabletop" ? "Tabletop" : "1:1 Space"} · ${openWins.length} Active Window${openWins.length === 1 ? "" : "s"}`;
+    hubShell.style.display = state.hubOpen ? "flex" : "none";
+    fovBanner.classList.toggle("open", exceedsComfortableFov());
+    escapeHatch.classList.toggle("open", !state.hubOpen || state.activeMode === "immersive");
+    document.getElementById("btn-escape-tabletop").style.display = state.activeMode === "immersive" ? "inline-flex" : "none";
+    document.getElementById("btn-escape-hub").style.display = state.hubOpen ? "none" : "inline-flex";
+
+    // Leading Tab Ornament
+    const tabs = [
+      { id: "windows", ico: "❏", label: "Windows" },
+      { id: "guimaker", ico: "⊞", label: "GUI Maker" },
+      { id: "presets", ico: "❖", label: "Presets" },
+      { id: "settings", ico: "⚙", label: "Settings" }
+    ];
+    hubLead.innerHTML = tabs.map(t => `
+      <button class="orn-tab-btn ${state.hubTab === t.id ? "active" : ""}" data-hub-tab="${t.id}" title="${t.label}">
+        <span class="ico">${t.ico}</span><span>${t.label}</span>
+      </button>`).join("");
+
+    // Bottom Workspace Toolbar Ornament (Undo/Redo, UI Scale, Hide/Show All)
+    const undoTip = state.undoStack.length ? `Undo ${state.undoStack[state.undoStack.length - 1].label}` : "Undo";
+    const redoTip = state.redoStack.length ? `Redo ${state.redoStack[state.redoStack.length - 1].label}` : "Redo";
+    hubBot.innerHTML = `
+      <button class="hig-icon-btn" id="btn-undo" ${state.undoStack.length ? "" : "disabled"} title="${undoTip}">↶</button>
+      <button class="hig-icon-btn" id="btn-redo" ${state.redoStack.length ? "" : "disabled"} title="${redoTip}">↷</button>
+      <div class="orn-div"></div>
+      <button class="hig-icon-btn" id="btn-scale-down" title="Decrease Spatial UI Scale">−</button>
+      <button class="pill-btn" id="btn-scale-reset" style="min-height:40px;padding:0 10px;" title="Reset UI Scale to 100%">${Math.round(state.globalUIScale * 100)}%</button>
+      <button class="hig-icon-btn" id="btn-scale-up" title="Increase Spatial UI Scale">+</button>
+      <div class="orn-div"></div>
+      <button class="pill-btn ${state.areAllHidden ? "primary" : ""}" id="btn-hide-all" style="min-height:44px;">${state.areAllHidden ? "👁 Show All" : "◌ Hide All"}</button>`;
+
+    if (state.hubTab === "windows") {
+      hubBody.innerHTML = `
+        <div>
+          <div class="section-label">Spawn & Unlimited Pop-Out</div>
+          <div class="spawn-grid">
+            ${Object.values(KINDS).map(k => {
+              const w = state.windows.find(x => x.id === k.id);
+              const active = w && w.isOpen && !w.isMinimized;
+              return `
+                <div class="spawn-cell">
+                  <button class="pill-btn ${active ? "active" : ""}" data-toggle-kind="${k.id}">${k.icon} ${k.short}</button>
+                  <button class="hig-icon-btn" data-popout-kind="${k.id}" title="Pop out new ${k.short} window">+</button>
+                </div>`;
+            }).join("")}
+          </div>
+        </div>
+        <div>
+          <div class="section-label">Auto-Tidy (Primary ±38° FoV)</div>
+          <div class="tidy-row">
+            <button class="pill-btn" data-tidy="arc">✦ Arc</button>
+            <button class="pill-btn" data-tidy="stack">☰ Stack</button>
+            <button class="pill-btn" data-tidy="row">⋯ Row</button>
+            <button class="pill-btn" data-tidy="grid">⊞ Grid</button>
+          </div>
+          <label style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:12px;font-weight:700;cursor:pointer;">
+            <span>Sync Docked Sibling Resize</span>
+            <input type="checkbox" id="chk-sync-resize" ${state.syncDockedResize ? "checked" : ""} />
+          </label>
+        </div>
+        ${state.lockGroups.length ? `
+          <div>
+            <div class="section-label">Lock Groups · Quick Config</div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              ${state.lockGroups.map(g => {
+                const gc = GROUP_COLORS[g.color] || GROUP_COLORS.cyan;
+                const members = state.windows.filter(w => w.lockGroupId === g.id && w.isOpen);
+                const allPin = members.length && members.every(m => m.isPositionLocked);
+                const allMin = members.length && members.every(m => m.isMinimized);
+                return `
+                  <div class="wm-inner-card" style="padding:10px 12px;border-color:${gc}77;display:flex;flex-direction:column;gap:8px;">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <span style="width:10px;height:10px;border-radius:999px;background:${gc};flex-shrink:0;"></span>
+                      ${state.renamingGroupId === g.id ? `
+                        <input type="text" id="grp-rename-${g.id}" value="${g.name.replace(/"/g, "&quot;")}" style="height:34px;" />
+                        <button class="hig-icon-btn accent" data-save-grp-rename="${g.id}" style="width:34px;height:34px;">✓</button>
+                      ` : `
+                        <div style="font-size:13px;font-weight:800;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${g.name} (${members.length})</div>
+                        <button class="hig-icon-btn" data-ren-grp="${g.id}" title="Rename Group" style="width:34px;height:34px;font-size:13px;">✎</button>
+                        <button class="hig-icon-btn" data-foc-grp="${g.id}" title="Focus Group" style="width:34px;height:34px;font-size:13px;">❏</button>
+                      `}
+                    </div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                      <div style="display:flex;gap:6px;">
+                        ${GROUP_COLOR_KEYS.map(ck => `<button class="swatch-dot ${g.color === ck ? "active" : ""}" data-grp-color="${g.id}:${ck}" style="background:${GROUP_COLORS[ck]};" title="Color: ${ck}"></button>`).join("")}
+                      </div>
+                      <div style="display:flex;gap:6px;">
+                        <button class="pill-btn" data-grp-pin="${g.id}" style="min-height:30px;padding:0 9px;font-size:11px;">${allPin ? "Unpin" : "Pin"}</button>
+                        <button class="pill-btn" data-grp-min="${g.id}" style="min-height:30px;padding:0 9px;font-size:11px;">${allMin ? "Show" : "Hide"}</button>
+                        <button class="pill-btn" data-grp-ungroup="${g.id}" style="min-height:30px;padding:0 9px;font-size:11px;color:#fca5a5;">Ungroup</button>
+                      </div>
+                    </div>
+                  </div>`;
+              }).join("")}
+            </div>
+          </div>` : ""}
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+            <div class="section-label" style="margin:0;">Active & Minimized (${openWins.length})</div>
+            ${state.selectedForGroup.size >= 2 ? `<button class="pill-btn primary" id="btn-lock-group" style="min-height:32px;font-size:11px;padding:0 10px;">🔗 Lock ${state.selectedForGroup.size} Together</button>` : `<span style="font-size:11px;color:var(--fg-secondary);">Check 2+ to lock group</span>`}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            ${openWins.length ? openWins.map(w => `
+              <div class="list-row">
+                <input type="checkbox" data-grp-chk="${w.id}" ${state.selectedForGroup.has(w.id) ? "checked" : ""} title="Select for Lock Group" />
+                <div class="meta">
+                  <div class="name">${displayTitle(w)}</div>
+                  <div class="sub">${w.presentation}${w.isMinimized ? " · Minimized" : ""}${w.dock ? " · Docked" : ""}${w.lockGroupId ? " · Locked Group" : ""}</div>
+                </div>
+                <button class="hig-icon-btn" data-hub-pin="${w.id}" title="${w.isPositionLocked ? "Unpin Position" : "Pin Position & Freeze Size"}" style="width:36px;height:36px;${w.isPositionLocked ? "color:var(--amber);background:rgba(251,191,36,0.22);" : ""}">📌</button>
+                <button class="hig-icon-btn" data-hub-dup="${w.id}" title="Duplicate Window" style="width:36px;height:36px;">⧉</button>
+                <button class="hig-icon-btn" data-hub-min="${w.id}" title="${w.isMinimized ? "Restore" : "Minimize"}" style="width:36px;height:36px;">${w.isMinimized ? "⤢" : "−"}</button>
+                <button class="hig-icon-btn danger" data-hub-close="${w.id}" title="${w.isPopOut || w.payload?.type === "lockedWaila" ? "Delete" : "Close"}" style="width:36px;height:36px;">✕</button>
+              </div>`).join("") : `<div style="font-size:13px;color:var(--fg-secondary);">No spawned windows open. Tap a panel above!</div>`}
+          </div>
+        </div>`;
+    } else if (state.hubTab === "guimaker") {
+      const activeGui = state.customGuis.find(g => g.id === state.activeGuiId) || state.customGuis[0];
+      const d = state.guiDraft;
+      hubBody.innerHTML = `
+        <div>
+          <div class="section-label">Custom GUI Maker</div>
+          <div style="display:flex;gap:8px;">
+            <input type="text" id="new-gui-title" placeholder="New GUI name (e.g. EBF Wall)" />
+            <button class="pill-btn primary" id="btn-create-gui" style="min-height:40px;">+ New</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+            ${state.customGuis.map(g => {
+              const sel = activeGui && activeGui.id === g.id;
+              return `
+                <div class="list-row" style="${sel ? "border-color:var(--accent);" : ""}">
+                  ${state.renamingGuiId === g.id ? `
+                    <input type="text" id="rename-gui-inp-${g.id}" value="${g.title.replace(/"/g, "&quot;")}" style="height:36px;" />
+                    <button class="hig-icon-btn accent" data-save-gui-ren="${g.id}" style="width:36px;height:36px;">✓</button>
+                  ` : `
+                    <div class="meta" data-select-gui="${g.id}" style="cursor:pointer;">
+                      <div class="name" style="${sel ? "color:var(--accent);" : ""}">${g.title}</div>
+                      <div class="sub">${g.widgets.length} widget${g.widgets.length === 1 ? "" : "s"}${sel ? " · Editing" : ""}</div>
+                    </div>
+                    <button class="pill-btn primary" data-spawn-gui="${g.id}" style="min-height:36px;padding:0 10px;font-size:12px;">⤢ Spawn</button>
+                    <button class="hig-icon-btn" data-ren-gui="${g.id}" title="Rename GUI" style="width:36px;height:36px;">✎</button>
+                    <button class="hig-icon-btn danger" data-del-gui="${g.id}" title="Delete GUI" style="width:36px;height:36px;">🗑</button>
+                  `}
+                </div>`;
+            }).join("")}
+          </div>
+        </div>
+        ${activeGui ? `
+          <div class="wm-inner-card" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="section-label" style="margin:0;">Mix & Match Widget Builder</div>
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;">
+              <select id="gm-kind">
+                <option value="progressBar" ${d.kind === "progressBar" ? "selected" : ""}>Fill Bar</option>
+                <option value="graph" ${d.kind === "graph" ? "selected" : ""}>Live Graph</option>
+                <option value="metricText" ${d.kind === "metricText" ? "selected" : ""}>Metric Text</option>
+                <option value="runway" ${d.kind === "runway" ? "selected" : ""}>Runway / ETA</option>
+                <option value="productionChain" ${d.kind === "productionChain" ? "selected" : ""}>Production Chain</option>
+                <option value="wailaThumbnail" ${d.kind === "wailaThumbnail" ? "selected" : ""}>WAILA Snapshot</option>
+                <option value="sectionLabel" ${d.kind === "sectionLabel" ? "selected" : ""}>Section Label</option>
+              </select>
+              <select id="gm-src-type">
+                <option value="blocks" ${d.sourceType === "blocks" ? "selected" : ""}>Blocks / Totals</option>
+                <option value="system" ${d.sourceType === "system" ? "selected" : ""}>System Metric</option>
+                <option value="static" ${d.sourceType === "static" ? "selected" : ""}>Static Header</option>
+              </select>
+            </div>
+            ${d.sourceType === "blocks" ? `
+              <div style="font-size:11px;color:var(--fg-secondary);font-weight:700;">Check 1 block (or 2+ for Combined Total / Chain):</div>
+              <div style="display:flex;flex-direction:column;gap:5px;">
+                ${MACHINES.map(m => {
+                  const chk = (d.blockIds || []).includes(m.id);
+                  return `<label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:10px;background:${chk ? "rgba(56,189,248,0.18)" : "rgba(255,255,255,0.06)"};font-size:12px;font-weight:600;cursor:pointer;">
+                    <input type="checkbox" data-gm-blk="${m.id}" ${chk ? "checked" : ""} />
+                    <span style="width:8px;height:8px;border-radius:999px;background:${m.color};flex-shrink:0;"></span>
+                    <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${m.name}</span>
+                    <span style="font-size:10px;color:var(--fg-secondary);">${m.cat}</span>
+                  </label>`;
+                }).join("")}
+              </div>
+              <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;">
+                <select id="gm-field">
+                  <option value="energy" ${d.field === "energy" ? "selected" : ""}>EU Power Total</option>
+                  <option value="fluid" ${d.field === "fluid" ? "selected" : ""}>Fluid Tank Level</option>
+                  <option value="items" ${d.field === "items" ? "selected" : ""}>Drawer Item Count</option>
+                  <option value="progress" ${d.field === "progress" ? "selected" : ""}>Machine Progress</option>
+                </select>
+                ${d.field === "items" ? `
+                  <select id="gm-drawer-slot">
+                    <option value="0" ${d.drawerSlot === 0 ? "selected" : ""}>Slot 0 (Oil Berry)</option>
+                    <option value="1" ${d.drawerSlot === 1 ? "selected" : ""}>Slot 1 (Stickreed)</option>
+                    <option value="2" ${d.drawerSlot === 2 ? "selected" : ""}>Slot 2 (Sugar Cane)</option>
+                    <option value="3" ${d.drawerSlot === 3 ? "selected" : ""}>Slot 3 (Empty)</option>
+                  </select>` : `
+                  <select id="gm-op">
+                    <option value="sum" ${d.op === "sum" ? "selected" : ""}>Combine: Sum Total</option>
+                    <option value="avg" ${d.op === "avg" ? "selected" : ""}>Combine: Average</option>
+                  </select>`}
+              </div>` : (d.sourceType === "system" ? `
+              <select id="gm-metric">
+                <option value="tps" ${d.metric === "tps" ? "selected" : ""}>Server TPS</option>
+                <option value="mspt" ${d.metric === "mspt" ? "selected" : ""}>Server MSPT</option>
+              </select>` : "")}
+            <input type="text" id="gm-label" value="${d.label.replace(/"/g, "&quot;")}" placeholder="Widget label (e.g. Total System Power)" />
+            <label style="display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:700;cursor:pointer;">
+              <span>Threshold Alarm (&lt; ${d.alarmPct}% → Alert + 3D Beacon)</span>
+              <input type="checkbox" id="gm-alarm-chk" ${d.alarmEnabled ? "checked" : ""} />
+            </label>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div style="display:flex;gap:6px;">
+                ${GROUP_COLOR_KEYS.map(ck => `<button class="swatch-dot ${d.accent === ck ? "active" : ""}" data-gm-accent="${ck}" style="background:${GROUP_COLORS[ck]};" title="Accent: ${ck}"></button>`).join("")}
+              </div>
+              <button class="pill-btn" id="gm-span-toggle" style="min-height:34px;padding:0 10px;font-size:11px;">${d.colSpan === 2 ? "Full Width (2-Col)" : "Half Width (1-Col)"}</button>
+            </div>
+            <button class="pill-btn primary" id="btn-add-widget" style="width:100%;">+ Add Mix-and-Match Widget</button>
+          </div>
+          <div>
+            <div class="section-label">Widgets (${activeGui.widgets.length})</div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              ${activeGui.widgets.map((wd, i) => `
+                <div class="list-row">
+                  <span style="width:10px;height:10px;border-radius:999px;background:${GROUP_COLORS[wd.accent] || GROUP_COLORS.cyan};flex-shrink:0;"></span>
+                  <div class="meta">
+                    <div class="name">${wd.label}</div>
+                    <div class="sub">${wd.kind} · ${wd.colSpan === 2 ? "Full" : "Half"}</div>
+                  </div>
+                  <button class="hig-icon-btn" data-w-up="${wd.id}" ${i === 0 ? "disabled" : ""} style="width:32px;height:32px;font-size:12px;" title="Move Up">▲</button>
+                  <button class="hig-icon-btn" data-w-dn="${wd.id}" ${i === activeGui.widgets.length - 1 ? "disabled" : ""} style="width:32px;height:32px;font-size:12px;" title="Move Down">▼</button>
+                  <button class="hig-icon-btn" data-w-span="${wd.id}" style="width:32px;height:32px;font-size:11px;" title="Toggle 1-Col / 2-Col">${wd.colSpan}C</button>
+                  <button class="hig-icon-btn danger" data-w-del="${wd.id}" style="width:32px;height:32px;font-size:12px;" title="Delete Widget">✕</button>
+                </div>`).join("")}
+            </div>
+          </div>` : ""}`;
+    } else if (state.hubTab === "presets") {
+      hubBody.innerHTML = `
+        <div style="display:flex;gap:10px;">
+          <input type="text" id="preset-name-input" placeholder="Preset name (e.g. Power Ops)" />
+          <button class="pill-btn primary" id="btn-save-preset">Save</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${state.presets.length ? state.presets.map(p => `
+            <div class="list-row">
+              ${state.renamingPresetId === p.id ? `
+                <input type="text" id="preset-rename-${p.id}" value="${p.name.replace(/"/g, "&quot;")}" />
+                <button class="hig-icon-btn accent" data-save-preset-rename="${p.id}">✓</button>
+              ` : `
+                <div class="meta">
+                  <div class="name">${p.name}</div>
+                  <div class="sub">${p.mode} · ${p.snapshot.windows.filter(w => w.isOpen).length} open · ${Math.round(p.snapshot.globalUIScale * 100)}%</div>
+                </div>
+                <button class="pill-btn primary" data-load-preset="${p.id}" style="min-height:38px;">Load</button>
+                <button class="hig-icon-btn" data-rename-preset="${p.id}" title="Rename Preset" style="width:38px;height:38px;">✎</button>
+                <button class="hig-icon-btn danger" data-del-preset="${p.id}" title="Delete Preset" style="width:38px;height:38px;">🗑</button>
+              `}
+            </div>`).join("") : `<div style="font-size:13px;color:var(--fg-secondary);">No saved presets yet. Arrange your windows and save one above!</div>`}
+        </div>`;
+    } else {
+      const pngStats = imageCache.stats();
+      hubBody.innerHTML = `
+        <div class="wm-inner-card" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="section-label" style="margin:0;">Viewing Mode (Independent Persisted Layouts)</div>
+          <div style="display:flex;gap:10px;">
+            <button class="pill-btn ${state.activeMode === "tabletop" ? "primary" : ""}" data-set-mode="tabletop" style="flex:1;">Tabletop Volume</button>
+            <button class="pill-btn ${state.activeMode === "immersive" ? "primary" : ""}" data-set-mode="immersive" style="flex:1;">1:1 Immersive</button>
+          </div>
+          <button class="pill-btn primary" id="btn-sync-uis" style="width:100%;" title="Copy current UI layout, lock groups, and scale to the other viewing mode">
+            ⇄ Sync UI's (${state.activeMode === "tabletop" ? "Tabletop → 1:1" : "1:1 → Tabletop"})
+          </button>
+        </div>
+        <div class="wm-inner-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <div style="min-width:0;">
+            <div style="font-size:14px;font-weight:800;">Custom GUI Maker</div>
+            <div style="font-size:11px;color:var(--fg-secondary);">${state.customGuis.length} saved GUI${state.customGuis.length === 1 ? "" : "s"} · Build & spawn telemetry walls</div>
+          </div>
+          <button class="pill-btn primary" id="btn-open-gui-maker" style="min-height:40px;flex-shrink:0;">⊞ Open Maker</button>
+        </div>
+        <div class="wm-inner-card" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="section-label" style="margin:0;">Apple visionOS HIG & Runtime</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:13px;font-weight:600;">Accessibility: Reduce Motion</span>
+            <button class="pill-btn ${state.reduceMotion ? "primary" : ""}" id="btn-reduce-motion" style="min-height:36px;">${state.reduceMotion ? "On" : "Off"}</button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:13px;font-weight:600;">Live Auto-Update Locked WAILA</span>
+            <button class="pill-btn ${state.liveTickEnabled ? "primary" : ""}" id="btn-live-tick" style="min-height:36px;">${state.liveTickEnabled ? "Running" : "Paused"}</button>
+          </div>
+          <div style="font-size:12px;color:var(--fg-secondary);">
+            WMImageCache: <strong>${pngStats.count}</strong> PNGs cached (${pngStats.kb} KB)
+          </div>
+        </div>
+        <button class="pill-btn" id="btn-reset-session" style="border-color:rgba(248,113,113,0.45);color:#fecaca;">Reset Saved Session Persistence</button>`;
+    }
+
+    wireHubEvents();
+  }
+
+  function persistAndRender() {
+    persist();
+    renderWorkspace();
+    renderHub();
+  }
+
+  // =========================================================================
+  // 7. Interactive Gestures (3D Drag, Subtree/Lock Move, Magnetic Snap,
+  //    Dual-Corner 3D Resize, Workspace Orbit, Native Hub Drag)
+  // =========================================================================
+  function wireWorkspaceEvents() {
+    wsRoot.querySelectorAll(".wm-window-wrap").forEach(el => {
+      el.addEventListener("pointerdown", () => {
+        const id = el.dataset.winId;
+        if (state.openMenuId && state.openMenuId !== id) { state.openMenuId = null; }
+        focusWindow(id);
+      });
+    });
+
+    statusZone.querySelectorAll("[data-restore-float]").forEach(btn => {
+      btn.onclick = () => setPresentation(btn.dataset.restoreFloat, "floating");
+    });
+
+    wsRoot.querySelectorAll("[data-menu-btn]").forEach(b => {
+      b.onclick = (e) => { e.stopPropagation(); state.openMenuId = state.openMenuId === b.dataset.menuBtn ? null : b.dataset.menuBtn; renderWorkspace(); };
+    });
+    wsRoot.querySelectorAll("[data-min-btn]").forEach(b => {
+      b.onclick = (e) => { e.stopPropagation(); minimizeWindow(b.dataset.minBtn); };
+    });
+    wsRoot.querySelectorAll("[data-close-btn]").forEach(b => {
+      b.onclick = (e) => { e.stopPropagation(); requestCloseWindow(b.dataset.closeBtn); };
+    });
+    wsRoot.querySelectorAll("[data-save-rename]").forEach(b => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const id = b.dataset.saveRename;
+        const inp = document.getElementById("rename-input-" + id);
+        const w = state.windows.find(x => x.id === id);
+        if (w && inp) { recordUndo("Rename Window"); w.customName = inp.value.trim() || null; }
+        state.renamingWinId = null;
+        persistAndRender();
+      };
+    });
+
+    wsRoot.querySelectorAll("[data-jump-group]").forEach(b => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        state.hubOpen = true; state.hubTab = "windows";
+        state.renamingGroupId = b.dataset.jumpGroup;
+        renderHub();
+      };
+    });
+
+    wsRoot.querySelectorAll("[data-act]").forEach(b => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const act = b.dataset.act, wid = b.dataset.wid, mid = b.dataset.mid;
+        state.openMenuId = null;
+        if (act === "rename") { state.renamingWinId = wid; renderWorkspace(); return; }
+        if (act === "duplicate") return duplicateWindow(wid);
+        if (act === "toggle-pos-lock") {
+          const w = state.windows.find(x => x.id === wid);
+          if (w) { recordUndo(w.isPositionLocked ? "Unpin Position" : "Pin Position"); w.isPositionLocked = !w.isPositionLocked; persistAndRender(); }
+          return;
+        }
+        if (act === "match-height") return matchNeighborHeight(wid);
+        if (act === "mode-status") return setPresentation(wid, "statusBar");
+        if (act === "mode-3d") return setPresentation(wid, "worldPinned");
+        if (act === "mode-float") return setPresentation(wid, "floating");
+        if (act === "nudge-neg") return adjustDockSlide(wid, -36);
+        if (act === "nudge-pos") return adjustDockSlide(wid, 36);
+        if (act === "undock") {
+          const w = state.windows.find(x => x.id === wid);
+          if (w && w.dock) { recordUndo("Undock Window"); w.dock = null; persistAndRender(); }
+          return;
+        }
+        if (act === "ungroup") {
+          const w = state.windows.find(x => x.id === wid);
+          if (w) { recordUndo("Unlock Group"); w.lockGroupId = null; persistAndRender(); }
+          return;
+        }
+        if (act === "toggle-live") {
+          const w = state.windows.find(x => x.id === wid);
+          if (w?.payload?.type === "lockedWaila") {
+            recordUndo("Toggle Live Auto-Update");
+            w.payload.liveAutoUpdate = !w.payload.liveAutoUpdate;
+            persistAndRender();
+          }
+          return;
+        }
+        if (act === "dup-lock") return duplicateAndLockWaila(mid, "floating");
+        if (act === "pin-3d") {
+          const w = state.windows.find(x => x.id === wid);
+          if (w?.payload?.type === "lockedWaila") setPresentation(wid, "worldPinned");
+          else duplicateAndLockWaila(mid, "worldPinned");
+          return;
+        }
+        if (act === "inspect-m") { state.selectedMachineId = mid; openKind("waila"); }
+      };
+    });
+
+    // 3D Bottom Grab Bar Dragging (Subtree + Lock Group + Magnetic Snap + Seam Slide)
+    wsRoot.querySelectorAll("[data-grab-id]").forEach(bar => {
+      bar.onpointerdown = (e) => {
+        e.stopPropagation();
+        const id = bar.dataset.grabId;
+        const root = state.windows.find(x => x.id === id);
+        if (!root) return;
+        const beforeSnap = captureSnapshot();
+        const startX = e.clientX, startY = e.clientY;
+        const cluster = collectMoveCluster(id, state.windows);
+        const startPos = new Map();
+        for (const cid of cluster) {
+          const cw = state.windows.find(x => x.id === cid);
+          if (cw) startPos.set(cid, { x: cw.x, y: cw.y });
+        }
+        const wasDocked = !!root.dock;
+        const origSlide = root.dock ? root.dock.slideOffset : 0;
+        let didBreak = false;
+        bar.setPointerCapture(e.pointerId);
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX, dy = ev.clientY - startY;
+          if (wasDocked && !didBreak) {
+            if (Math.hypot(dx, dy) >= BREAKAWAY_PX) {
+              didBreak = true;
+            } else {
+              const isH = root.dock.edge === "left" || root.dock.edge === "right";
+              root.dock.slideOffset = origSlide + (isH ? dy : dx);
+              resolveDockedLayout(state.windows, state.globalUIScale);
+              updateLiveDomPositions();
+              return;
+            }
+          }
+          for (const cid of cluster) {
+            const cw = state.windows.find(x => x.id === cid);
+            const sp = startPos.get(cid);
+            if (cw && sp) { cw.x = sp.x + dx; cw.y = sp.y + dy; }
+          }
+          state.activeSnap = findSnapCandidate(id, { x: root.x, y: root.y }, state.windows, cluster, state.globalUIScale);
+          updateLiveDomPositions();
+          renderSnapPreview(state.activeSnap);
+        };
+
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          const snap = state.activeSnap;
+          state.activeSnap = null;
+          state.undoStack.push({ label: snap ? "Snap Window" : "Move Window", snapshot: beforeSnap });
+          state.redoStack.length = 0;
+
+          if (didBreak) root.dock = null;
+          if (snap) {
+            const sdx = snap.snappedPos.x - root.x, sdy = snap.snappedPos.y - root.y;
+            root.dock = { parentId: snap.targetId, edge: snap.edge, slideOffset: snap.slideOffset };
+            for (const cid of cluster) {
+              const cw = state.windows.find(x => x.id === cid);
+              if (cw) { cw.x += sdx; cw.y += sdy; }
+            }
+            resolveDockedLayout(state.windows, state.globalUIScale);
+          } else if (!wasDocked || didBreak) {
+            resolveNonDockedOverlaps(cluster, state.windows, state.globalUIScale);
+          }
+          persistAndRender();
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      };
+    });
+
+    // Dual-Corner 3D Resizing (Bottom-Right & Bottom-Left)
+    wsRoot.querySelectorAll("[data-resize-id]").forEach(arc => {
+      arc.onpointerdown = (e) => {
+        e.stopPropagation();
+        const id = arc.dataset.resizeId, corner = arc.dataset.corner;
+        const w = state.windows.find(x => x.id === id);
+        if (!w) return;
+        const beforeSnap = captureSnapshot();
+        const startX = e.clientX, startY = e.clientY;
+        const startScale = w.userScale, startPos = { x: w.x, y: w.y };
+        const startSz = winSizePx(w, state.globalUIScale);
+        arc.setPointerCapture(e.pointerId);
+
+        const onMove = (ev) => {
+          const dx = (corner === "br" ? 1 : -1) * (ev.clientX - startX);
+          const dy = ev.clientY - startY;
+          const delta = ((dx / (w.baseWidth * state.globalUIScale)) + (dy / ((w.baseHeight + 64) * state.globalUIScale))) * 0.5;
+          w.userScale = Math.min(2.2, Math.max(0.55, startScale + delta));
+          const newSz = winSizePx(w, state.globalUIScale);
+          w.x = startPos.x + (newSz.width - startSz.width) * 0.5 * (corner === "br" ? 1 : -1);
+          w.y = startPos.y + (newSz.height - startSz.height) * 0.5;
+          // Live chrome-clearance separation during resize so handles NEVER cross neighbors!
+          resolveDockedLayout(state.windows, state.globalUIScale);
+          resolveNonDockedOverlaps(collectMoveCluster(id, state.windows), state.windows, state.globalUIScale);
+          renderWorkspace();
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          const ratio = w.userScale / Math.max(0.05, startScale);
+          if (state.syncDockedResize && Math.abs(ratio - 1) > 0.005) {
+            const cluster = collectMoveCluster(id, state.windows);
+            for (const cw of state.windows) {
+              if (cw.id !== id && cluster.has(cw.id) && !cw.isPositionLocked) {
+                cw.userScale = Math.min(2.2, Math.max(0.55, cw.userScale * ratio));
+              }
+            }
+          }
+          state.undoStack.push({ label: "Resize " + displayTitle(w), snapshot: beforeSnap });
+          state.redoStack.length = 0;
+          resolveDockedLayout(state.windows, state.globalUIScale);
+          resolveNonDockedOverlaps(collectMoveCluster(id, state.windows), state.windows, state.globalUIScale);
+          persistAndRender();
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      };
+    });
+  }
+
+  function updateLiveDomPositions() {
+    const orbitCenter = Math.max(320, (window.innerWidth - 460) * 0.5);
+    for (const w of state.windows) {
+      const el = wsRoot.querySelector(`[data-win-id="${w.id}"]`);
+      if (!el) continue;
+      el.classList.add("no-transition");
+      const sz = winSizePx(w, state.globalUIScale);
+      el.style.left = (w.x - sz.width * 0.5) + "px";
+      el.style.top = (w.y - sz.height * 0.5) + "px";
+      const yawDeg = Math.max(-24, Math.min(24, -((w.x - orbitCenter) / 920) * 26));
+      el.style.transform = `rotateY(${yawDeg.toFixed(1)}deg)`;
+    }
+  }
+
+  function wireHubEvents() {
+    hubLead.querySelectorAll("[data-hub-tab]").forEach(b => {
+      b.onclick = () => { state.hubTab = b.dataset.hubTab; renderHub(); };
+    });
+    document.getElementById("btn-undo").onclick = undo;
+    document.getElementById("btn-redo").onclick = redo;
+    document.getElementById("btn-scale-down").onclick = () => setGlobalScale(state.globalUIScale - 0.10);
+    document.getElementById("btn-scale-reset").onclick = () => setGlobalScale(1.0);
+    document.getElementById("btn-scale-up").onclick = () => setGlobalScale(state.globalUIScale + 0.10);
+    document.getElementById("btn-hide-all").onclick = () => {
+      recordUndo(state.areAllHidden ? "Show All" : "Hide All");
+      state.areAllHidden = !state.areAllHidden;
+      persistAndRender();
+    };
+
+    hubBody.querySelectorAll("[data-toggle-kind]").forEach(b => { b.onclick = () => toggleKind(b.dataset.toggleKind); });
+    hubBody.querySelectorAll("[data-popout-kind]").forEach(b => { b.onclick = () => popOutWindow(b.dataset.popoutKind); });
+    hubBody.querySelectorAll("[data-tidy]").forEach(b => { b.onclick = () => autoTidy(b.dataset.tidy); });
+    const syncChk = document.getElementById("chk-sync-resize");
+    if (syncChk) syncChk.onchange = () => { state.syncDockedResize = syncChk.checked; persist(); };
+    hubBody.querySelectorAll("[data-hub-pin]").forEach(b => {
+      b.onclick = () => {
+        const w = state.windows.find(x => x.id === b.dataset.hubPin);
+        if (w) { recordUndo(w.isPositionLocked ? "Unpin Position" : "Pin Position"); w.isPositionLocked = !w.isPositionLocked; persistAndRender(); }
+      };
+    });
+    hubBody.querySelectorAll("[data-ren-grp]").forEach(b => {
+      b.onclick = () => { state.renamingGroupId = b.dataset.renGrp; renderHub(); };
+    });
+    hubBody.querySelectorAll("[data-save-grp-rename]").forEach(b => {
+      b.onclick = () => {
+        const g = state.lockGroups.find(x => x.id === b.dataset.saveGrpRename);
+        const inp = document.getElementById("grp-rename-" + g?.id);
+        if (g && inp && inp.value.trim()) { recordUndo("Rename Group"); g.name = inp.value.trim(); }
+        state.renamingGroupId = null; persistAndRender();
+      };
+    });
+    hubBody.querySelectorAll("[data-foc-grp]").forEach(b => {
+      b.onclick = () => {
+        for (const w of state.windows) if (w.lockGroupId === b.dataset.focGrp && w.isOpen) { w.isMinimized = false; w.zOrder = ++state.nextZ; }
+        persistAndRender();
+      };
+    });
+    hubBody.querySelectorAll("[data-grp-color]").forEach(b => {
+      b.onclick = () => {
+        const [gid, col] = b.dataset.grpColor.split(":");
+        const g = state.lockGroups.find(x => x.id === gid);
+        if (g) { recordUndo("Change Group Color"); g.color = col; persistAndRender(); }
+      };
+    });
+    hubBody.querySelectorAll("[data-grp-pin]").forEach(b => {
+      b.onclick = () => {
+        const members = state.windows.filter(w => w.lockGroupId === b.dataset.grpPin);
+        const allPin = members.every(m => m.isPositionLocked);
+        recordUndo(allPin ? "Unpin Group" : "Pin Group");
+        for (const m of members) m.isPositionLocked = !allPin;
+        persistAndRender();
+      };
+    });
+    hubBody.querySelectorAll("[data-grp-min]").forEach(b => {
+      b.onclick = () => {
+        const members = state.windows.filter(w => w.lockGroupId === b.dataset.grpMin && w.isOpen);
+        const allMin = members.every(m => m.isMinimized);
+        recordUndo(allMin ? "Show Group" : "Hide Group");
+        for (const m of members) m.isMinimized = !allMin;
+        persistAndRender();
+      };
+    });
+    hubBody.querySelectorAll("[data-grp-ungroup]").forEach(b => {
+      b.onclick = () => {
+        recordUndo("Ungroup All");
+        for (const w of state.windows) if (w.lockGroupId === b.dataset.grpUngroup) w.lockGroupId = null;
+        state.lockGroups = state.lockGroups.filter(g => g.id !== b.dataset.grpUngroup);
+        persistAndRender();
+      };
+    });
+
+    hubBody.querySelectorAll("[data-hub-dup]").forEach(b => { b.onclick = () => duplicateWindow(b.dataset.hubDup); });
+    hubBody.querySelectorAll("[data-hub-min]").forEach(b => {
+      b.onclick = () => {
+        const w = state.windows.find(x => x.id === b.dataset.hubMin);
+        if (w?.isMinimized) restoreWindow(w.id); else minimizeWindow(b.dataset.hubMin);
+      };
+    });
+    hubBody.querySelectorAll("[data-hub-close]").forEach(b => { b.onclick = () => requestCloseWindow(b.dataset.hubClose); });
+    hubBody.querySelectorAll("[data-grp-chk]").forEach(chk => {
+      chk.onchange = () => {
+        if (chk.checked) state.selectedForGroup.add(chk.dataset.grpChk);
+        else state.selectedForGroup.delete(chk.dataset.grpChk);
+        renderHub();
+      };
+    });
+    const lockGrpBtn = document.getElementById("btn-lock-group");
+    if (lockGrpBtn) {
+      lockGrpBtn.onclick = () => {
+        recordUndo("Lock Group");
+        const gid = "grp_" + Date.now().toString(36);
+        const color = GROUP_COLOR_KEYS[state.lockGroups.length % GROUP_COLOR_KEYS.length];
+        state.lockGroups.push({ id: gid, name: `Group ${state.lockGroups.length + 1}`, color });
+        for (const w of state.windows) if (state.selectedForGroup.has(w.id)) w.lockGroupId = gid;
+        state.selectedForGroup.clear();
+        persistAndRender();
+      };
+    }
+
+    const savePresetBtn = document.getElementById("btn-save-preset");
+    if (savePresetBtn) {
+      savePresetBtn.onclick = () => {
+        const inp = document.getElementById("preset-name-input");
+        const name = (inp?.value || "").trim() || `Preset ${state.presets.length + 1}`;
+        state.presets.unshift({ id: "pre_" + Date.now().toString(36), name, mode: state.activeMode, snapshot: captureSnapshot() });
+        persistAndRender();
+      };
+    }
+    hubBody.querySelectorAll("[data-load-preset]").forEach(b => {
+      b.onclick = () => {
+        const p = state.presets.find(x => x.id === b.dataset.loadPreset);
+        if (!p) return;
+        recordUndo("Load " + p.name);
+        applySnapshot(p.snapshot);
+        persistAndRender();
+      };
+    });
+    hubBody.querySelectorAll("[data-rename-preset]").forEach(b => {
+      b.onclick = () => { state.renamingPresetId = b.dataset.renamePreset; renderHub(); };
+    });
+    hubBody.querySelectorAll("[data-save-preset-rename]").forEach(b => {
+      b.onclick = () => {
+        const p = state.presets.find(x => x.id === b.dataset.savePresetRename);
+        const inp = document.getElementById("preset-rename-" + p?.id);
+        if (p && inp && inp.value.trim()) p.name = inp.value.trim();
+        state.renamingPresetId = null;
+        persistAndRender();
+      };
+    });
+    hubBody.querySelectorAll("[data-del-preset]").forEach(b => {
+      b.onclick = () => {
+        const p = state.presets.find(x => x.id === b.dataset.delPreset);
+        if (!p) return;
+        askConfirm(
+          `Delete Preset "${p.name}"?`,
+          "This permanently deletes the saved preset.",
+          "Delete Preset",
+          () => { state.presets = state.presets.filter(x => x.id !== p.id); showToast(`Deleted preset "${p.name}"`, false); persistAndRender(); }
+        );
+      };
+    });
+
+    hubBody.querySelectorAll("[data-set-mode]").forEach(b => { b.onclick = () => setMode(b.dataset.setMode); });
+    const syncUiBtn = document.getElementById("btn-sync-uis");
+    if (syncUiBtn) syncUiBtn.onclick = syncUIsAcrossModes;
+    const openMakerBtn = document.getElementById("btn-open-gui-maker");
+    if (openMakerBtn) openMakerBtn.onclick = () => { state.hubTab = "guimaker"; renderHub(); };
+
+    // Custom GUI Maker events
+    const createGuiBtn = document.getElementById("btn-create-gui");
+    if (createGuiBtn) {
+      createGuiBtn.onclick = () => {
+        const inp = document.getElementById("new-gui-title");
+        const title = (inp?.value || "").trim() || `Custom GUI ${state.customGuis.length + 1}`;
+        const g = { id: "gui_" + Date.now().toString(36), title, widgets: [] };
+        state.customGuis.push(g);
+        state.activeGuiId = g.id;
+        persistAndRender();
+      };
+    }
+    hubBody.querySelectorAll("[data-select-gui]").forEach(el => {
+      el.onclick = () => { state.activeGuiId = el.dataset.selectGui; renderHub(); };
+    });
+    hubBody.querySelectorAll("[data-ren-gui]").forEach(b => {
+      b.onclick = () => { state.renamingGuiId = b.dataset.renGui; renderHub(); };
+    });
+    hubBody.querySelectorAll("[data-save-gui-ren]").forEach(b => {
+      b.onclick = () => {
+        const g = state.customGuis.find(x => x.id === b.dataset.saveGuiRen);
+        const inp = document.getElementById("rename-gui-inp-" + g?.id);
+        if (g && inp && inp.value.trim()) g.title = inp.value.trim();
+        state.renamingGuiId = null; persistAndRender();
+      };
+    });
+    hubBody.querySelectorAll("[data-spawn-gui]").forEach(b => {
+      b.onclick = () => {
+        const g = state.customGuis.find(x => x.id === b.dataset.spawnGui);
+        if (!g) return;
+        popOutWindow("dashboards", { title: g.title, payload: { type: "poppedDashboard", dashboardId: g.id } });
+      };
+    });
+    hubBody.querySelectorAll("[data-del-gui]").forEach(b => {
+      b.onclick = () => {
+        const g = state.customGuis.find(x => x.id === b.dataset.delGui);
+        if (!g) return;
+        askConfirm(`Delete Custom GUI "${g.title}"?`, "This permanently deletes this custom GUI and all its widgets.", "Delete GUI", () => {
+          state.customGuis = state.customGuis.filter(x => x.id !== g.id);
+          if (state.activeGuiId === g.id) state.activeGuiId = state.customGuis[0]?.id || null;
+          showToast(`Deleted GUI "${g.title}"`, false);
+          persistAndRender();
+        });
+      };
+    });
+    const gmKind = document.getElementById("gm-kind");
+    if (gmKind) gmKind.onchange = () => { state.guiDraft.kind = gmKind.value; state.guiDraft.colSpan = (gmKind.value === "metricText" || gmKind.value === "runway") ? 1 : 2; renderHub(); };
+    const gmSrc = document.getElementById("gm-src-type");
+    if (gmSrc) gmSrc.onchange = () => { state.guiDraft.sourceType = gmSrc.value; renderHub(); };
+    hubBody.querySelectorAll("[data-gm-blk]").forEach(chk => {
+      chk.onchange = () => {
+        const id = chk.dataset.gmBlk;
+        const set = new Set(state.guiDraft.blockIds || []);
+        if (chk.checked) {
+          set.add(id);
+          const m = MACHINES.find(x => x.id === id);
+          if (m && set.size === 1) {
+            state.guiDraft.field = m.cat === "fluid" ? "fluid" : (m.cat === "item" ? "items" : (m.cat === "power" ? "energy" : "progress"));
+          }
+        } else set.delete(id);
+        state.guiDraft.blockIds = [...set];
+        renderHub();
+      };
+    });
+    const gmField = document.getElementById("gm-field");
+    if (gmField) gmField.onchange = () => { state.guiDraft.field = gmField.value; renderHub(); };
+    const gmSlot = document.getElementById("gm-drawer-slot");
+    if (gmSlot) gmSlot.onchange = () => { state.guiDraft.drawerSlot = Number(gmSlot.value); };
+    const gmOp = document.getElementById("gm-op");
+    if (gmOp) gmOp.onchange = () => { state.guiDraft.op = gmOp.value; };
+    const gmMetric = document.getElementById("gm-metric");
+    if (gmMetric) gmMetric.onchange = () => { state.guiDraft.metric = gmMetric.value; };
+    const gmLabel = document.getElementById("gm-label");
+    if (gmLabel) gmLabel.oninput = () => { state.guiDraft.label = gmLabel.value; };
+    const gmAlarm = document.getElementById("gm-alarm-chk");
+    if (gmAlarm) gmAlarm.onchange = () => { state.guiDraft.alarmEnabled = gmAlarm.checked; };
+    hubBody.querySelectorAll("[data-gm-accent]").forEach(b => {
+      b.onclick = () => { state.guiDraft.accent = b.dataset.gmAccent; renderHub(); };
+    });
+    const gmSpan = document.getElementById("gm-span-toggle");
+    if (gmSpan) gmSpan.onclick = () => { state.guiDraft.colSpan = state.guiDraft.colSpan === 2 ? 1 : 2; renderHub(); };
+    const addWBtn = document.getElementById("btn-add-widget");
+    if (addWBtn) {
+      addWBtn.onclick = () => {
+        const g = state.customGuis.find(x => x.id === state.activeGuiId) || state.customGuis[0];
+        if (!g) return;
+        const d = state.guiDraft;
+        const ids = (d.blockIds && d.blockIds.length) ? [...d.blockIds] : ["oil_tank"];
+        const firstM = MACHINES.find(x => x.id === ids[0]) || MACHINES[0];
+        const autoLabel = d.kind === "productionChain"
+          ? "Custom Chain"
+          : (d.sourceType === "blocks" ? (ids.length > 1 ? `Total ${d.field} (${ids.length})` : firstM.name) : (d.sourceType === "system" ? d.metric.toUpperCase() : "Section"));
+        const wd = {
+          id: "wd_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 4),
+          kind: d.kind,
+          sourceType: d.kind === "productionChain" ? "chain" : (d.kind === "wailaThumbnail" ? "waila" : d.sourceType),
+          blockIds: ids, drawerSlot: d.drawerSlot, field: d.field, op: d.op, metric: d.metric,
+          label: d.label.trim() || autoLabel, accent: d.accent, colSpan: d.colSpan
+        };
+        if (d.kind === "productionChain") {
+          wd.stages = ids.map(mid => {
+            const m = MACHINES.find(x => x.id === mid) || MACHINES[0];
+            return { label: m.name.split(" ")[0], blockIds: [mid], drawerSlot: d.drawerSlot, field: m.cat === "fluid" ? "fluid" : (m.cat === "item" ? "items" : (m.cat === "power" ? "energy" : "progress")), accent: d.accent };
+          });
+        }
+        if (d.alarmEnabled) wd.alarm = { comp: d.alarmComp, pct: d.alarmPct, beacon: d.alarmBeacon };
+        g.widgets.push(wd);
+        state.guiDraft.label = "";
+        persistAndRender();
+      };
+    }
+    const activeGuiObj = state.customGuis.find(x => x.id === state.activeGuiId) || state.customGuis[0];
+    if (activeGuiObj) {
+      hubBody.querySelectorAll("[data-w-up]").forEach(b => {
+        b.onclick = () => {
+          const i = activeGuiObj.widgets.findIndex(w => w.id === b.dataset.wUp);
+          if (i > 0) { [activeGuiObj.widgets[i - 1], activeGuiObj.widgets[i]] = [activeGuiObj.widgets[i], activeGuiObj.widgets[i - 1]]; persistAndRender(); }
+        };
+      });
+      hubBody.querySelectorAll("[data-w-dn]").forEach(b => {
+        b.onclick = () => {
+          const i = activeGuiObj.widgets.findIndex(w => w.id === b.dataset.wDn);
+          if (i >= 0 && i < activeGuiObj.widgets.length - 1) { [activeGuiObj.widgets[i + 1], activeGuiObj.widgets[i]] = [activeGuiObj.widgets[i], activeGuiObj.widgets[i + 1]]; persistAndRender(); }
+        };
+      });
+      hubBody.querySelectorAll("[data-w-span]").forEach(b => {
+        b.onclick = () => {
+          const w = activeGuiObj.widgets.find(x => x.id === b.dataset.wSpan);
+          if (w) { w.colSpan = w.colSpan === 2 ? 1 : 2; persistAndRender(); }
+        };
+      });
+      hubBody.querySelectorAll("[data-w-del]").forEach(b => {
+        b.onclick = () => {
+          const w = activeGuiObj.widgets.find(x => x.id === b.dataset.wDel);
+          if (!w) return;
+          askConfirm(`Delete Widget "${w.label}"?`, "Removes this widget from the custom GUI.", "Delete Widget", () => {
+            activeGuiObj.widgets = activeGuiObj.widgets.filter(x => x.id !== w.id);
+            persistAndRender();
+          });
+        };
+      });
+    }
+    const rmBtn = document.getElementById("btn-reduce-motion");
+    if (rmBtn) rmBtn.onclick = () => { state.reduceMotion = !state.reduceMotion; persistAndRender(); };
+    const ltBtn = document.getElementById("btn-live-tick");
+    if (ltBtn) ltBtn.onclick = () => { state.liveTickEnabled = !state.liveTickEnabled; renderHub(); };
+    const rsBtn = document.getElementById("btn-reset-session");
+    if (rsBtn) rsBtn.onclick = () => {
+      askConfirm(
+        "Reset Saved Session?",
+        "This clears all persisted layouts, presets, and window positions across sessions.",
+        "Reset Session",
+        () => {
+          localStorage.removeItem(STORE_KEY);
+          state.presets = []; state.modeSnapshots = {}; state.workspaceOrbit = { x: 0, y: 0 };
+          state.globalUIScale = 1.0; state.areAllHidden = false; state.windows = defaultWindows();
+          persistAndRender();
+        }
+      );
+    };
+  }
+
+  // Orbit Workspace Handle Dragging
+  const orbitHandle = document.getElementById("orbit-handle");
+  orbitHandle.onpointerdown = (e) => {
+    const before = captureSnapshot();
+    const sx = e.clientX, sy = e.clientY;
+    const ox = state.workspaceOrbit.x, oy = state.workspaceOrbit.y;
+    wsRoot.classList.add("dragging-orbit");
+    orbitHandle.setPointerCapture(e.pointerId);
+    const onMove = (ev) => {
+      state.workspaceOrbit.x = Math.max(-340, Math.min(340, ox + (ev.clientX - sx)));
+      state.workspaceOrbit.y = Math.max(-220, Math.min(220, oy + (ev.clientY - sy)));
+      wsRoot.style.transform = `translate3d(${state.workspaceOrbit.x}px, ${state.workspaceOrbit.y}px, 0)`;
+    };
+    const onUp = () => {
+      wsRoot.classList.remove("dragging-orbit");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      state.undoStack.push({ label: "Orbit Workspace", snapshot: before });
+      state.redoStack.length = 0;
+      persistAndRender();
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // Recenter, Close Hub, FoV Repack, and 1:1 Safety Escape Hatch (#5 & #6)
+  document.getElementById("btn-recenter").onclick = () => {
+    recordUndo("Recenter Workspace");
+    state.workspaceOrbit = { x: 0, y: 0 };
+    persistAndRender();
+  };
+  document.getElementById("btn-close-hub").onclick = () => { state.hubOpen = false; renderHub(); };
+  document.getElementById("btn-escape-hub").onclick = () => { state.hubOpen = true; renderHub(); };
+  document.getElementById("btn-escape-tabletop").onclick = () => { setMode("tabletop"); state.hubOpen = true; renderHub(); };
+  document.getElementById("btn-fov-repack").onclick = () => autoTidy("arc");
+
+  // Native XROS Control Hub Window Dragging
+  const hubShell = document.getElementById("xros-hub-shell");
+  const hubGrab = document.getElementById("hub-grab-bar");
+  hubGrab.onpointerdown = (e) => {
+    const rect = hubShell.getBoundingClientRect();
+    const sx = e.clientX, sy = e.clientY;
+    hubShell.style.right = "auto";
+    hubShell.style.left = rect.left + "px";
+    hubShell.style.top = rect.top + "px";
+    hubGrab.setPointerCapture(e.pointerId);
+    const onMove = (ev) => {
+      hubShell.style.left = Math.max(100, Math.min(window.innerWidth - 260, rect.left + ev.clientX - sx)) + "px";
+      hubShell.style.top = Math.max(24, Math.min(window.innerHeight - 240, rect.top + ev.clientY - sy)) + "px";
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // Keyboard shortcuts for Undo/Redo & Escape to dismiss confirmation dialog
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && confirmOverlay.classList.contains("open")) {
+      e.preventDefault(); closeConfirm(); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      if (e.shiftKey) redo(); else undo();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+      e.preventDefault(); redo();
+    }
+  });
+
+  // =========================================================================
+  // 8. Live 3D Isometric Tabletop GTNH Factory Diorama Canvas + Click Inspect
+  // =========================================================================
+  const canvas = document.getElementById("diorama-canvas");
+  const ctx = canvas.getContext("2d");
+  let animT = 0;
+
+  function resizeCanvas() {
+    canvas.width = window.innerWidth * devicePixelRatio;
+    canvas.height = window.innerHeight * devicePixelRatio;
+  }
+  window.addEventListener("resize", () => { resizeCanvas(); renderWorkspace(); });
+  resizeCanvas();
+
+  function machineScreenPos(mid) {
+    const m = MACHINES.find(x => x.id === mid) || MACHINES[0];
+    const cx = Math.max(300, (window.innerWidth - 460) * 0.5);
+    const cy = window.innerHeight * 0.72;
+    const ang = animT * 0.14;
+    const rx = m.gx * Math.cos(ang) - m.gz * Math.sin(ang);
+    const rz = m.gx * Math.sin(ang) + m.gz * Math.cos(ang);
+    return { x: cx + rx * 76, y: cy + rz * 34 - 24 };
+  }
+
+  function drawDiorama() {
+    const w = canvas.width, h = canvas.height;
+    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = Math.max(300, (window.innerWidth - 460) * 0.5);
+    const cy = window.innerHeight * 0.72;
+    const ang = animT * 0.14;
+
+    // Subtle tabletop terrain slab
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.beginPath();
+    ctx.ellipse(0, 12, 230, 92, 0, 0, Math.PI * 2);
+    ctx.fillStyle = state.activeMode === "immersive" ? "rgba(56, 189, 248, 0.08)" : "rgba(74, 222, 128, 0.14)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.20)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Grid lines
+    ctx.strokeStyle = "rgba(255,255,255,0.08)";
+    for (let i = -3; i <= 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(i * 48 - 70, -52);
+      ctx.lineTo(i * 48 + 70, 52);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Draw interactive GregTech machines
+    for (const m of MACHINES) {
+      const p = machineScreenPos(m.id);
+      const selected = m.id === state.selectedMachineId;
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.fillStyle = m.color;
+      ctx.globalAlpha = selected ? 0.95 : 0.78;
+      ctx.beginPath();
+      ctx.roundRect(-18, -18, 36, 36, 8);
+      ctx.fill();
+      ctx.strokeStyle = selected ? "#ffffff" : "rgba(255,255,255,0.45)";
+      ctx.lineWidth = selected ? 2.5 : 1.2;
+      ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.88)";
+      ctx.font = "600 11px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(m.name.split(" ")[0], 0, 32);
+      ctx.restore();
+    }
+
+    if (!state.reduceMotion) animT += 0.016;
+    requestAnimationFrame(drawDiorama);
+  }
+
+  canvas.addEventListener("click", (e) => {
+    for (const m of MACHINES) {
+      const p = machineScreenPos(m.id);
+      if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < 32) {
+        state.selectedMachineId = m.id;
+        imageCache.set("machine_" + m.id, imageCache.renderWailaPng(m));
+        openKind("waila");
+        return;
+      }
+    }
+  });
+
+  // Live Auto-Update Timer for Locked WAILA Cards
+  setInterval(() => {
+    if (!state.liveTickEnabled) return;
+    let touched = false;
+    for (const m of MACHINES) {
+      if (m.cat === "fluid" && m.fluidCap > 0) {
+        m.fluidStored = Math.max(80000, (m.fluidStored + m.ratePerSec * 150) % m.fluidCap);
+        m.progress = m.fluidStored / m.fluidCap;
+      } else if (m.cat === "item" && m.drawerSlots) {
+        const sl0 = m.drawerSlots[0];
+        sl0.itemCount = Math.min(sl0.itemCap, sl0.itemCount + 18);
+        m.itemCount = sl0.itemCount; m.progress = sl0.itemCount / sl0.itemCap;
+      } else if (m.cat === "power" && m.euCapNum > 0) {
+        m.euStoredNum = Math.min(m.euCapNum, m.euStoredNum + (m.euRateNum || 1000) * 300);
+        m.progress = m.euStoredNum / m.euCapNum;
+      } else if (!m.fault && m.progress < 1) {
+        m.progress = (m.progress + 0.04) % 1.0;
+      }
+    }
+    // Feed live rolling TPS / MSPT sparkline history for Custom GUI live graphs
+    state.sparkHistory.tps.push(+(19.6 + Math.random() * 0.4).toFixed(2));
+    if (state.sparkHistory.tps.length > 16) state.sparkHistory.tps.shift();
+    state.sparkHistory.mspt.push(+(10.5 + Math.random() * 2.8).toFixed(1));
+    if (state.sparkHistory.mspt.length > 16) state.sparkHistory.mspt.shift();
+    if (state.windows.some(w => w.isOpen && w.kind === "dashboards")) touched = true;
+    for (const w of state.windows) {
+      if (w.isOpen && w.payload?.type === "lockedWaila" && w.payload.liveAutoUpdate) {
+        const liveM = MACHINES.find(x => x.id === w.payload.machineId);
+        if (liveM) {
+          w.payload.snapshot = clone(liveM);
+          if (w.payload.cacheKey) imageCache.set(w.payload.cacheKey, imageCache.renderWailaPng(liveM));
+          touched = true;
+        }
+      }
+    }
+    const primaryWaila = state.windows.find(w => w.id === "waila" && w.isOpen);
+    if (primaryWaila) {
+      const m = MACHINES.find(x => x.id === state.selectedMachineId);
+      if (m) { imageCache.set("machine_" + m.id, imageCache.renderWailaPng(m)); touched = true; }
+    }
+    if (touched && !state.openMenuId && !state.renamingWinId) renderWorkspace();
+  }, 1500);
+
+  // Boot
+  loadPersisted();
+  renderWorkspace();
+  renderHub();
+  requestAnimationFrame(drawDiorama);
+
+  // Expose debug hook for automated headless E2E verification
+  window.__SPATIAL_WM_V2__ = { state, undo, redo, popOutWindow, duplicateAndLockWaila, autoTidy, setGlobalScale, imageCache };
+})();
+</script>
+</body>
+</html>

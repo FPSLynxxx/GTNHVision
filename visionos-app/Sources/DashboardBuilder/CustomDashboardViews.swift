@@ -12,7 +12,7 @@ import SwiftUI
 struct CustomDashboardCanvasView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
-    @EnvironmentObject private var windowManager: SpatialWindowManager
+    @EnvironmentObject private var wm: WMStore
     @ObservedObject var store: CustomDashboardStore
     /// When non-nil, this view is running inside a dedicated Popped-Out Custom GUI window locked to this dashboard ID.
     var lockedDashboardId: String? = nil
@@ -137,9 +137,9 @@ struct CustomDashboardCanvasView: View {
                 }
 
                 if let dash = dashboard {
-                    let alreadyPopped = windowManager.isDashboardPoppedOut(dash.id)
+                    let alreadyPopped = wm.windows.contains { $0.payload.dashboardId == dash.id && $0.isOpen }
                     Button {
-                        windowManager.popOutDashboard(dash)
+                        _ = wm.popOutDashboard(dash)
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: alreadyPopped ? "rectangle.portrait.on.rectangle.portrait.fill" : "arrow.up.right.square")
@@ -336,6 +336,108 @@ struct CustomDashboardCanvasView: View {
 
                 case .sectionLabel:
                     EmptyView()
+
+                case .productionChain:
+                    if let stages = reading.chainStages, !stages.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(stages) { stage in
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(stage.color)
+                                        .frame(width: 8, height: 8)
+                                    Text(stage.label)
+                                        .font(.caption.bold())
+                                        .foregroundStyle(Color.white)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(stage.valueText)
+                                        .font(.caption.monospacedDigit().bold())
+                                        .foregroundStyle(stage.color)
+                                    if let coord = stage.primaryCoord, !isEditing {
+                                        Button {
+                                            sceneManager.teleportTo(x: coord.x, y: coord.y, z: coord.z)
+                                        } label: {
+                                            Image(systemName: "location.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(Color.cyan)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                if let ratio = stage.fillRatio {
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(Color.white.opacity(0.12))
+                                            Capsule().fill(stage.color).frame(width: max(6, geo.size.width * CGFloat(ratio)))
+                                        }
+                                    }
+                                    .frame(height: 6)
+                                }
+                            }
+                        }
+                    } else {
+                        Text(reading.primaryText)
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    }
+
+                case .runway:
+                    Text(reading.runwayText ?? reading.primaryText)
+                        .font(.title3.monospacedDigit().bold())
+                        .foregroundStyle(reading.accentColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    if let rate = reading.rateText {
+                        Text("\(rate) · \(reading.secondaryText)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                    }
+
+                case .wailaThumbnail:
+                    if let coords = reading.boundCoords {
+                        WMCachedImageView(
+                            cacheKey: "dash_waila_\(coords.x),\(coords.y),\(coords.z)",
+                            fallbackBase64: reading.wailaImageBase64
+                        )
+                        .frame(maxHeight: 112)
+                    }
+                    HStack {
+                        Text(reading.primaryText)
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(reading.secondaryText)
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                // Optional live Delta / Runway / Threshold Alarm footer
+                if widget.kind != .runway && (reading.rateText != nil || reading.runwayText != nil || reading.alarmSeverity != nil) {
+                    HStack(spacing: 8) {
+                        if let rate = reading.rateText {
+                            Text(rate)
+                                .font(.caption2.monospacedDigit().bold())
+                                .foregroundStyle(Color.secondary)
+                        }
+                        if let run = reading.runwayText {
+                            Text("· \(run)")
+                                .font(.caption2.monospacedDigit().bold())
+                                .foregroundStyle(reading.alarmSeverity != nil ? reading.accentColor : Color.cyan)
+                        }
+                        Spacer(minLength: 0)
+                        if let sev = reading.alarmSeverity {
+                            Text(sev == .critical ? "CRITICAL" : "LOW")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(sev == .critical ? Color.red : Color.orange, in: Capsule())
+                        }
+                    }
                 }
             }
 

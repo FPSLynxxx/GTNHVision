@@ -28,13 +28,14 @@ private final class DioramaRenderState {
 struct DioramaView: View {
     @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
-    @EnvironmentObject private var windowManager: SpatialWindowManager
+    @EnvironmentObject private var wm: WMStore
     @EnvironmentObject private var dashboardStore: CustomDashboardStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var windowRig = SpatialWindowRig()
+    @State private var windowRig = WMRig()
     @State private var rs = DioramaRenderState()
     @State private var alertPulse: Bool = false
 
@@ -45,10 +46,9 @@ struct DioramaView: View {
             content.add(sceneManager.dioramaContainer)
             sceneManager.applyDioramaTransform()
 
-            // Mount detached SpatialWindowManager workspace & Interaction Pill cleanly BEHIND (-Z) and ABOVE (+Y)
-            // the close-low Tabletop 3D hologram so the pill & UIs stay in clear sightlines (never below/behind the player)!
+            // Mount SpatialWM v2 workspace cleanly BEHIND (-Z) and ABOVE (+Y) the Tabletop volume
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = windowManager.workspaceAnchor(for: .tabletop)
+            windowRig.workspaceRoot.position = wm.workspaceAnchor(for: .tabletop)
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.80)
             content.add(windowRig.workspaceRoot)
 
@@ -57,11 +57,11 @@ struct DioramaView: View {
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
-                manager: windowManager,
+                store: wm,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.22, 0.06),
                 sceneManager: sceneManager,
                 isImmersive: false,
+                orbitHandlePosition: SIMD3<Float>(0, -0.24, 0.06),
                 force: true
             )
 
@@ -99,10 +99,10 @@ struct DioramaView: View {
                 }
                 windowRig.stepAnimations(
                     dt: dt,
-                    manager: windowManager,
-                    sceneManager: sceneManager,
+                    store: wm,
                     isImmersive: false,
-                    headWorldPos: nil
+                    headWorldPos: nil,
+                    reduceMotion: reduceMotion
                 )
                 if !sceneManager.isImmersiveOpen {
                     bridge.profiler.recordFrame(
@@ -124,28 +124,20 @@ struct DioramaView: View {
                 updateTabletopSun(sun)
             }
             windowRig.sync(
-                manager: windowManager,
+                store: wm,
                 attachments: attachments,
-                dockPosition: SIMD3<Float>(0, -0.22, 0.06),
                 sceneManager: sceneManager,
-                isImmersive: false
+                isImmersive: false,
+                orbitHandlePosition: SIMD3<Float>(0, -0.24, 0.06)
             )
         } attachments: {
-            Attachment(id: SpatialWindowRig.dockAttachmentId) {
-                SpatialDockPillView(
-                    windowManager: windowManager,
-                    bridge: bridge,
-                    profiler: bridge.profiler,
-                    sceneManager: sceneManager
-                )
-            }
-            ForEach(windowManager.visibleWindows) { win in
+            ForEach(wm.visibleWindows) { win in
                 Attachment(id: win.id) {
-                    SpatialManagedWindowView(window: win)
+                    WMSpawnedWindowView(window: win)
                         .environmentObject(bridge)
                         .environmentObject(sceneManager)
                         .environmentObject(bridge.profiler)
-                        .environmentObject(windowManager)
+                        .environmentObject(wm)
                         .environmentObject(dashboardStore)
                 }
             }
@@ -160,25 +152,31 @@ struct DioramaView: View {
             sceneManager.onResetMixedTabletop = {
                 sceneManager.resetDioramaView()
             }
-            windowManager.setActiveMode(.tabletop)
-            windowManager.onRecenterWorkspace = {
-                windowManager.resetWorkspaceAnchor(for: .tabletop)
+            wm.setActiveMode(.tabletop)
+            wm.onRecenterWorkspace = {
+                wm.resetWorkspaceAnchor(for: .tabletop)
             }
-            windowManager.onWorkspaceAnchorChanged = { mode, anchor in
+            wm.onWorkspaceAnchorChanged = { mode, anchor in
                 guard mode == .tabletop else { return }
                 windowRig.orbitWorkspaceInTabletop(to: anchor)
             }
-            windowManager.onWindowClosed = { kind in
-                if kind == .inspector {
+            wm.onPrimaryWindowClosed = { kind in
+                if kind == .waila {
                     bridge.dismissInspector()
                 }
             }
+            wm.onSummonControlHub = {
+                openWindow(id: "ControlHub")
+            }
+            if !sceneManager.isCompanionWindowOpen {
+                openWindow(id: "ControlHub")
+            }
             bridge.onInspectResult = { result in
-                windowManager.updatePinnedCopiesIfMatching(result)
+                wm.applyLiveWailaUpdate(result)
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
-                let hasOpenDash = windowManager.visibleWindows.contains { $0.kind == .dashboards }
+                let hasOpenDash = wm.visibleWindows.contains { $0.kind == .dashboards } || sceneManager.isCompanionWindowOpen
                 if hasOpenDash {
                     dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
                     let assigned = dashboardStore.allAssignedBlockCoords
@@ -186,7 +184,7 @@ struct DioramaView: View {
                         bridge.sendWidgetPoll(coords: assigned)
                     }
                 }
-                windowManager.pollNextLivePinnedWaila(using: bridge)
+                wm.pollNextLiveWaila(using: bridge)
             }
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
@@ -195,15 +193,15 @@ struct DioramaView: View {
                 OnDeviceSelfTest.run(
                     bridge: bridge,
                     sceneManager: sceneManager,
-                    windowManager: windowManager,
+                    wm: wm,
                     dashboardStore: dashboardStore
                 )
             }
             bridge.onValidateResult = { result in
-                windowManager.applyValidationResult(result)
+                wm.applyLiveWailaUpdate(result)
             }
             bridge.onConnected = {
-                windowManager.validatePersistedLockedElements(using: bridge)
+                wm.validateLockedWindows(using: bridge)
                 bridge.sendCameraFocus(
                     dim: sceneManager.currentDimension,
                     x: 0, y: 8, z: 0,
@@ -213,7 +211,7 @@ struct DioramaView: View {
                 )
             }
             if bridge.isConnected {
-                windowManager.validatePersistedLockedElements(using: bridge)
+                wm.validateLockedWindows(using: bridge)
                 bridge.sendCameraFocus(
                     dim: sceneManager.currentDimension,
                     x: 0, y: 8, z: 0,
@@ -238,11 +236,11 @@ struct DioramaView: View {
             SpatialTapGesture()
                 .targetedToAnyEntity()
                 .onEnded { value in
-                    if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
+                    if WMRig.isChromeEntity(value.entity) { return }
                     if sceneManager.companionViewLocked { return }
                     if value.entity.name == "TabletopPedestal" {
-                        if windowManager.window(kind: .inspector)?.pinMode == .floating {
-                            windowManager.close(.inspector)
+                        if wm.primaryWindow(kind: .waila)?.presentation == .floating {
+                            wm.close(.waila)
                         }
                         return
                     }
@@ -251,7 +249,7 @@ struct DioramaView: View {
                         forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
                     )
                     bridge.sendInspectRequest(fx: worldPt.x, fy: worldPt.y, fz: worldPt.z, dim: sceneManager.currentDimension)
-                    windowManager.open(.inspector)
+                    _ = wm.open(.waila)
                 }
         )
         // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize & Taskbar Workspace handles first, otherwise pans diorama
@@ -260,22 +258,22 @@ struct DioramaView: View {
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if rs.activeWindowDragId == nil && rs.activeWindowResizeId == nil && !rs.isDraggingDockWorkspace && rs.lastPanTranslation == nil {
-                        if SpatialWindowRig.isDockGrabEntity(value.entity) {
+                        if WMRig.isOrbitHandle(value.entity) {
                             rs.isDraggingDockWorkspace = true
                             rs.dockDragStartWorkspacePos = windowRig.workspaceRoot.position
                             let loc = value.convert(value.location3D, from: .local, to: .scene)
                             rs.dockDragStartSceneLoc = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
-                            windowRig.isDraggingDock = true
-                        } else if let winId = SpatialWindowRig.grabWindowId(from: value.entity) {
+                            windowRig.isOrbitingWorkspace = true
+                        } else if let winId = WMRig.grabWindowId(from: value.entity) {
                             rs.activeWindowDragId = winId
                             let loc = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
                             rs.windowDragStartInWorkspace = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
-                            windowManager.beginDrag(id: winId)
-                        } else if let target = SpatialWindowRig.resizeTarget(from: value.entity) {
+                            wm.beginDrag(id: winId)
+                        } else if let target = WMRig.resizeTarget(from: value.entity) {
                             rs.activeWindowResizeId = target.id
                             let loc = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
                             rs.windowDragStartInWorkspace = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
-                            windowManager.beginResize(id: target.id, corner: target.corner)
+                            wm.beginResize(id: target.id, corner: target.corner)
                         } else if !rs.isRotating && !rs.isMagnifying && !sceneManager.companionViewLocked {
                             let d0 = value.convert(value.translation3D, from: .local, to: .scene)
                             rs.lastPanTranslation = SIMD3<Float>(Float(d0.x), Float(d0.y), Float(d0.z))
@@ -290,13 +288,13 @@ struct DioramaView: View {
                     } else if let winId = rs.activeWindowDragId, let startLoc = rs.windowDragStartInWorkspace {
                         let cur = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
                         let d = SIMD3<Float>(Float(cur.x), Float(cur.y), Float(cur.z)) - startLoc
-                        windowManager.updateDrag(id: winId, deltaWorkspace: d)
-                        windowRig.applyLiveTransforms(manager: windowManager)
+                        wm.updateDrag(id: winId, deltaWorkspace: d)
+                        windowRig.applyLiveTransforms(store: wm)
                     } else if let winId = rs.activeWindowResizeId, let startLoc = rs.windowDragStartInWorkspace {
                         let cur = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
                         let d = SIMD3<Float>(Float(cur.x), Float(cur.y), Float(cur.z)) - startLoc
-                        windowManager.updateResize(id: winId, deltaWorkspace: d)
-                        windowRig.applyLiveTransforms(manager: windowManager)
+                        wm.updateResize(id: winId, deltaWorkspace: d)
+                        windowRig.applyLiveTransforms(store: wm)
                     } else if !rs.isRotating && !rs.isMagnifying && !sceneManager.companionViewLocked {
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
                         let cur = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
@@ -323,14 +321,14 @@ struct DioramaView: View {
                         rs.isDraggingDockWorkspace = false
                         rs.dockDragStartWorkspacePos = nil
                         rs.dockDragStartSceneLoc = nil
-                        windowRig.isDraggingDock = false
-                        windowManager.setWorkspaceAnchor(windowRig.workspaceRoot.position, for: .tabletop)
+                        windowRig.isOrbitingWorkspace = false
+                        wm.setWorkspaceAnchor(windowRig.workspaceRoot.position, for: .tabletop, recordUndo: true)
                     } else if let winId = rs.activeWindowDragId {
-                        windowManager.endDrag(id: winId)
+                        wm.endDrag(id: winId)
                         rs.activeWindowDragId = nil
                         rs.windowDragStartInWorkspace = nil
                     } else if let winId = rs.activeWindowResizeId {
-                        windowManager.endResize(id: winId)
+                        wm.endResize(id: winId)
                         rs.activeWindowResizeId = nil
                         rs.windowDragStartInWorkspace = nil
                     }
@@ -342,7 +340,7 @@ struct DioramaView: View {
             RotateGesture3D(constrainedToAxis: .y)
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
+                    if WMRig.isChromeEntity(value.entity) { return }
                     if sceneManager.companionViewLocked { return }
                     rs.isRotating = true
                     if sceneManager.companionHeadingUp {
@@ -364,7 +362,7 @@ struct DioramaView: View {
             MagnifyGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if SpatialWindowRig.isWindowChromeEntity(value.entity) { return }
+                    if WMRig.isChromeEntity(value.entity) { return }
                     if sceneManager.companionViewLocked { return }
                     rs.isMagnifying = true
                     let curMag = max(Float(value.magnification), 0.05)
@@ -549,11 +547,11 @@ struct DioramaView: View {
                 .help("Lock Tabletop gestures while typing & mousing on your Virtual Monitor")
 
                 Button {
-                    openWindow(id: "CompanionWindow")
+                    openWindow(id: "ControlHub")
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "sidebar.right")
-                        Text("Side HUD")
+                        Image(systemName: "slider.horizontal.3")
+                        Text("Control Hub")
                             .font(.caption.bold())
                             .lineLimit(1)
                             .fixedSize()
@@ -564,9 +562,9 @@ struct DioramaView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .tint(sceneManager.isCompanionWindowOpen ? Color.green.opacity(0.75) : Color.gray.opacity(0.32))
+                .tint(sceneManager.isCompanionWindowOpen ? Color.green.opacity(0.75) : Color.cyan)
                 .hoverEffect(.highlight)
-                .help("Open detachable 2D Side-HUD window to park beside your Virtual Monitor")
+                .help("Open native XROS Control Hub window for Settings, GUI Maker, Presets & Window Management")
 
                 Button {
                     guard !sceneManager.isTransitioningSpace else { return }
@@ -616,7 +614,7 @@ struct DioramaView: View {
             fz: Float(alert.z) + 0.5,
             dim: sceneManager.currentDimension
         )
-        windowManager.open(.inspector)
+        _ = wm.open(.waila)
     }
 
     private func updateTabletopSun(_ sun: DirectionalLight) {

@@ -128,53 +128,11 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertEqual(batch.blocks[0].euPercent, 78.0)
     }
 
-    // MARK: - 2. SpatialWindowManager (Pop-Out Custom GUIs, Snapping, Tab Merge)
-
-    @MainActor
-    func testPopOutDashboardFocusesExistingInsteadOfDuplicating() {
-        let mgr = SpatialWindowManager()
-        let spec = CustomDashboardSpec(id: "test-power-1", title: "Power Grid", icon: "bolt.fill", widgets: [])
-
-        XCTAssertFalse(mgr.isDashboardPoppedOut(spec.id))
-        mgr.popOutDashboard(spec)
-        XCTAssertTrue(mgr.isDashboardPoppedOut(spec.id))
-
-        let countAfterFirst = mgr.windows.filter { $0.poppedDashboardId == spec.id }.count
-        XCTAssertEqual(countAfterFirst, 1)
-
-        // Calling popOutDashboard again focuses instead of duplicating
-        mgr.popOutDashboard(spec)
-        let countAfterSecond = mgr.windows.filter { $0.poppedDashboardId == spec.id }.count
-        XCTAssertEqual(countAfterSecond, 1)
-
-        // Closing removes only the popped-out instance without affecting the main GUIs studio
-        let popId = mgr.poppedDashboardWindowId(for: spec.id)
-        mgr.close(id: popId)
-        XCTAssertFalse(mgr.isDashboardPoppedOut(spec.id))
-        XCTAssertNotNil(mgr.window(kind: .dashboards))
-    }
-
-    @MainActor
-    func testTabMergeAndDetachRestoresSeparateWindows() {
-        let mgr = SpatialWindowManager()
-        mgr.open(.controls)
-        mgr.open(.alerts)
-        mgr.mergeIntoTab(sourceId: SpatialWindowKind.alerts.rawValue, targetId: SpatialWindowKind.controls.rawValue)
-
-        let members = mgr.tabMembers(for: SpatialWindowKind.controls.rawValue)
-        XCTAssertEqual(members.count, 2)
-        XCTAssertEqual(mgr.window(kind: .alerts)?.tabParentId, SpatialWindowKind.controls.rawValue)
-
-        mgr.detachTab(tabId: SpatialWindowKind.alerts.rawValue)
-        XCTAssertNil(mgr.window(kind: .alerts)?.tabParentId)
-        XCTAssertEqual(mgr.tabMembers(for: SpatialWindowKind.controls.rawValue).count, 1)
-    }
-
-    // MARK: - 3. CustomDashboardStore (Manual Assignment & 60-Sample Sparkline Cap)
+    // MARK: - 2. CustomDashboardStore (Manual Assignment & 60-Sample Sparkline Cap)
 
     @MainActor
     func testCustomDashboardStoreManualBlockCoordsAndSparklineCap() {
-        let store = CustomDashboardStore()
+        let store = CustomDashboardStore(ephemeral: true)
         let dash = store.createBlankDashboard(title: "Unit Test GUI")
         let graphWidget = DashboardWidget(
             kind: .graph,
@@ -192,10 +150,10 @@ final class GTNHVisionTests: XCTestCase {
             let m = AssignedBlockMetric(
                 x: -240, y: 63, z: 132, name: "LSC", status: "Running",
                 progress: nil, progressText: nil,
-                euStored: "8G", euCapacity: "10G", euPercent: 80.0,
+                euStored: "8G", euCapacity: "10G", euStoredNum: 8_000_000_000, euCapacityNum: 10_000_000_000, euPercent: 80.0,
                 euRate: "+\(i) EU/t", euRateNum: Double(i * 100),
                 fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
-                itemName: nil, itemCount: nil, itemCapacity: nil
+                itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil
             )
             store.recordPolledBlockMetrics([m])
         }
@@ -206,54 +164,7 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertEqual(hist.last, 7500.0)
     }
 
-    // MARK: - 4. Zoom-Aware Snap Repositioning & Named Custom HUD Layouts
-
-    @MainActor
-    func testGlobalZoomScalesDockedPositionsWithoutOverlapOrDrift() {
-        let mgr = SpatialWindowManager()
-        mgr.setActiveMode(.immersive)
-        mgr.open(.controls)
-        mgr.open(.inspector)
-        guard let cIdx = mgr.windows.firstIndex(where: { $0.kind == .controls }),
-              let iIdx = mgr.windows.firstIndex(where: { $0.kind == .inspector }) else {
-            return XCTFail("Missing core windows")
-        }
-        mgr.windows[cIdx].position = SIMD3<Float>(-0.30, 0.0, 0.0)
-        mgr.windows[iIdx].dockedTo = DockLink(targetId: mgr.windows[cIdx].id, edge: .right, alignOffset: 0.04)
-        mgr.adjustGlobalScale(delta: 0.35) // 1.0 -> 1.35x
-
-        let cWin = mgr.window(kind: .controls)!
-        let iWin = mgr.window(kind: .inspector)!
-        let minNonOverlapDist = mgr.effectiveHalfWidthMeters(for: cWin) + mgr.effectiveHalfWidthMeters(for: iWin)
-        XCTAssertGreaterThan(abs(iWin.position.x - cWin.position.x), minNonOverlapDist)
-        XCTAssertEqual(iWin.dockedTo?.alignOffset ?? 0, 0.04 * 1.35, accuracy: 0.002)
-    }
-
-    @MainActor
-    func testSaveLoadAndDeleteNamedCustomHudLayout() {
-        let mgr = SpatialWindowManager()
-        mgr.open(.controls)
-        mgr.open(.dashboards)
-        mgr.adjustGlobalScale(delta: 0.20) // 1.20x
-        let saved = mgr.saveCurrentLayout(named: "Factory Power Ops")
-
-        // Mutate workspace and zoom
-        mgr.resetGlobalScale()
-        mgr.close(.dashboards)
-        XCTAssertEqual(mgr.globalUIScale, 1.0, accuracy: 0.001)
-        XCTAssertFalse(mgr.window(kind: .dashboards)?.isOpen ?? true)
-
-        // Restore named layout
-        mgr.loadSavedLayout(id: saved.id)
-        XCTAssertEqual(mgr.globalUIScale, 1.20, accuracy: 0.01)
-        XCTAssertTrue(mgr.window(kind: .dashboards)?.isOpen ?? false)
-
-        // Clean up test layout
-        mgr.deleteSavedLayout(id: saved.id)
-        XCTAssertFalse(mgr.savedLayouts.contains { $0.id == saved.id })
-    }
-
-    // MARK: - 5. Live Environment Telemetry (Clock, Weather, Rain Hazard, Pollution)
+    // MARK: - 3. Live Environment Telemetry (Clock, Weather, Rain Hazard, Pollution)
 
     @MainActor
     func testEnvironmentTelemetryClockWeatherAndPollution() {
@@ -316,34 +227,7 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertNil(WireDecoder.decodeNearSubchunk(badIdx))
     }
 
-    @MainActor
-    func testDuplicateLockedIdsNeverCollideAndZoomDoesNotRatchet() {
-        let mgr = SpatialWindowManager(ephemeral: true)
-        let snap = InspectResult(
-            x: 10, y: 64, z: -20, meta: 0, name: "EBF", mod: "gregtech", category: "machine",
-            status: "Running", statusColor: "green", progress: 0.5, progressText: "50%",
-            euText: "120 EU/t", lines: [], items: [],
-            wailaImage: "iVBORw0KGgo=", wailaImageWidth: 32, wailaImageHeight: 32,
-            wailaError: nil, validateId: nil, isValid: nil
-        )
-        mgr.duplicateAndLockInspector(result: snap)
-        mgr.duplicateAndLockInspector(result: snap)
-        let lockedIds = mgr.pinnedCopies.map { $0.id }
-        XCTAssertEqual(Set(lockedIds).count, lockedIds.count)
-        XCTAssertNil(snap.strippingWailaImage().wailaImage)
-
-        // Repeated Tabletop zoom in -> zoom out must return to original X position (no inward ratchet)
-        mgr.open(.controls)
-        let origX = mgr.window(kind: .controls)!.position.x
-        for _ in 0..<4 {
-            mgr.adjustGlobalScale(delta: 0.50)
-            mgr.resetGlobalScale()
-        }
-        let finalX = mgr.window(kind: .controls)!.position.x
-        XCTAssertEqual(finalX, origX, accuracy: 0.02)
-    }
-
-    // MARK: - 7. Virtual-Monitor Companion, Cylindrical Orbit, Snap Ghost, Auto-Tidy, Live Pinned WAILA & Perf Regressions
+    // MARK: - 7. Virtual-Monitor Companion, Cylindrical Orbit & Perf Regressions
 
     func testPlayerBeaconExtendedCrosshairDecodeAndLegacyBackcompat() {
         func appendI32(_ d: inout Data, _ v: Int32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
@@ -399,170 +283,20 @@ final class GTNHVisionTests: XCTestCase {
     func testCylindricalOrbitProjectAndUnprojectRoundTripWithoutDoubleZDrift() {
         let samples: [SIMD3<Float>] = [
             SIMD3<Float>(0.0, 0.0, 0.0),
-            SIMD3<Float>(1.15, 0.12, 0.0),    // ~43° right (past old 39° clamp wall!)
-            SIMD3<Float>(-1.75, -0.18, 0.15), // ~66° left, slightly closer
-            SIMD3<Float>(1.85, 0.25, -0.20)   // ~70° right, slightly farther
+            SIMD3<Float>(1.15, 0.12, 0.0),
+            SIMD3<Float>(-1.75, -0.18, 0.15),
+            SIMD3<Float>(1.85, 0.25, -0.20)
         ]
         for orig in samples {
-            let (worldPos, _) = SpatialWindowRig.projectToCockpit(orig)
-            let back = SpatialWindowRig.unprojectFromCockpit(worldPos)
+            let (worldPos, _) = WMLayoutEngine.projectToOrbit(orig)
+            let back = WMLayoutEngine.unprojectFromOrbit(worldPos)
             XCTAssertEqual(back.x, orig.x, accuracy: 0.004)
             XCTAssertEqual(back.y, orig.y, accuracy: 0.002)
             XCTAssertEqual(back.z, orig.z, accuracy: 0.004)
         }
-        // Orbiting past ±0.68 rad (1.03m) must keep increasing worldX rather than clamping flat
-        let (p45, _) = SpatialWindowRig.projectToCockpit(SIMD3<Float>(1.19, 0, 0))
-        let (p70, _) = SpatialWindowRig.projectToCockpit(SIMD3<Float>(1.85, 0, 0))
+        let (p45, _) = WMLayoutEngine.projectToOrbit(SIMD3<Float>(1.19, 0, 0))
+        let (p70, _) = WMLayoutEngine.projectToOrbit(SIMD3<Float>(1.85, 0, 0))
         XCTAssertGreaterThan(p70.x, p45.x + 0.25)
-    }
-
-    @MainActor
-    func testSnapGhostOutlineDimensionsAndNonClippingSideSnap() {
-        let mgr = SpatialWindowManager(ephemeral: true)
-        mgr.setActiveMode(.immersive)
-        mgr.open(.inspector)
-        mgr.open(.alerts)
-        guard let iIdx = mgr.windows.firstIndex(where: { $0.kind == .inspector }),
-              let aIdx = mgr.windows.firstIndex(where: { $0.kind == .alerts }) else {
-            return XCTFail("Missing inspector/alerts windows")
-        }
-        let insId = mgr.windows[iIdx].id
-        let altId = mgr.windows[aIdx].id
-        mgr.windows[iIdx].position = SIMD3<Float>(0.20, 0.0, 0.0)
-        mgr.windows[aIdx].position = SIMD3<Float>(0.90, 0.0, 0.0)
-
-        let startWorld = SpatialWindowRig.projectToCockpit(mgr.windows[aIdx].position).0
-        let desiredSnapArcX = mgr.windows[iIdx].position.x
-            + mgr.effectiveHalfWidthMeters(for: mgr.windows[iIdx])
-            + mgr.effectiveHalfWidthMeters(for: mgr.windows[aIdx]) + 0.04
-        let targetWorld = SpatialWindowRig.projectToCockpit(SIMD3<Float>(desiredSnapArcX, 0.0, 0.0)).0
-
-        mgr.beginDrag(id: altId)
-        mgr.updateDrag(id: altId, deltaWorkspace: targetWorld - startWorld)
-        guard let snap = mgr.liveSnapPreview else {
-            return XCTFail("Expected live snap preview when dragging next to Inspector")
-        }
-        XCTAssertEqual(snap.targetId, insId)
-        XCTAssertEqual(snap.kind, .edge(.right))
-        XCTAssertGreaterThan(snap.ghostSize.x, 0.15)
-        XCTAssertGreaterThan(snap.ghostSize.y, 0.15)
-
-        mgr.endDrag(id: altId)
-        let ins = mgr.window(id: insId)!
-        let alt = mgr.window(id: altId)!
-        // Verify 3D right edge of Inspector and left edge of Alerts do NOT clip on the curved cylinder
-        let (pIns, rIns) = SpatialWindowRig.projectToCockpit(ins.position)
-        let (pAlt, rAlt) = SpatialWindowRig.projectToCockpit(alt.position)
-        let insRightEdge = pIns + rIns.act(SIMD3<Float>(mgr.effectiveHalfWidthMeters(for: ins), 0, 0))
-        let altLeftEdge = pAlt + rAlt.act(SIMD3<Float>(-mgr.effectiveHalfWidthMeters(for: alt), 0, 0))
-        XCTAssertGreaterThan(simd_distance(insRightEdge, altLeftEdge), 0.020)
-    }
-
-    @MainActor
-    func testAutoTidyArcArrangesSingleAndMultiRowWithoutOverlap() {
-        let mgr = SpatialWindowManager(ephemeral: true)
-        mgr.setActiveMode(.immersive)
-        mgr.open(.controls)
-        mgr.open(.inspector)
-        mgr.open(.alerts)
-        // Stack them directly on top of each other first
-        for i in mgr.windows.indices where mgr.windows[i].isOpen {
-            mgr.windows[i].position = .zero
-        }
-        mgr.autoTidyVisibleWindows()
-        let open3 = mgr.visibleWindows.filter { $0.pinMode == .floating }
-        XCTAssertEqual(open3.count, 3)
-        for i in 0..<open3.count {
-            for j in (i + 1)..<open3.count {
-                let a = open3[i], b = open3[j]
-                let minSep = mgr.effectiveHalfWidthMeters(for: a) + mgr.effectiveHalfWidthMeters(for: b)
-                XCTAssertGreaterThan(abs(a.position.x - b.position.x), minSep)
-            }
-        }
-
-        // Now open 5+ windows -> must form balanced 2-row grid with zero overlap
-        mgr.open(.dashboards)
-        mgr.open(.environment)
-        mgr.autoTidyVisibleWindows()
-        let open5 = mgr.visibleWindows.filter { $0.pinMode == .floating }
-        let distinctYs = Set(open5.map { Int(round($0.position.y * 100)) })
-        XCTAssertEqual(distinctYs.count, 2)
-    }
-
-    @MainActor
-    func testSeparateTabletopAndImmersiveLayoutsForMenusGuisPinsScaleAndAnchors() {
-        let mgr = SpatialWindowManager(ephemeral: true)
-        let snap = InspectResult(
-            x: 5, y: 64, z: 5, meta: 0, name: "LCR", mod: "gregtech", category: "machine",
-            status: "Active", statusColor: "green", progress: 0.25, progressText: "25%",
-            euText: "480 EU/t", lines: [], items: [],
-            wailaImage: "iVBORw0KGgo=", wailaImageWidth: 32, wailaImageHeight: 32,
-            wailaError: nil, validateId: nil, isValid: nil
-        )
-        let spec = CustomDashboardSpec(id: "sep-gui-1", title: "Reactor", icon: "bolt.fill", widgets: [])
-        mgr.setActiveMode(.tabletop)
-        mgr.open(.controls)
-        mgr.popOutDashboard(spec)
-        mgr.duplicateAndLockInspector(result: snap)
-        let popId = mgr.poppedDashboardWindowId(for: spec.id)
-        let lockId = mgr.pinnedCopies.first!.id
-
-        let ttCtrlPos = SIMD3<Float>(-0.45, 0.12, 0.0)
-        let ttPopPos = SIMD3<Float>(0.35, 0.18, 0.0)
-        let ttLockPos = SIMD3<Float>(0.42, -0.18, 0.0)
-        mgr.windows[mgr.windows.firstIndex { $0.id == SpatialWindowKind.controls.rawValue }!].position = ttCtrlPos
-        mgr.windows[mgr.windows.firstIndex { $0.id == popId }!].position = ttPopPos
-        mgr.windows[mgr.windows.firstIndex { $0.id == lockId }!].position = ttLockPos
-        mgr.adjustGlobalScale(delta: -0.15) // 0.85x in Tabletop
-        mgr.setWorkspaceAnchor(SIMD3<Float>(0.10, 0.05, 0.30), for: .tabletop)
-
-        // Switch to Immersive and place everything differently
-        mgr.setActiveMode(.immersive)
-        mgr.windows[mgr.windows.firstIndex { $0.id == SpatialWindowKind.controls.rawValue }!].position = SIMD3<Float>(-0.88, -0.10, 0.0)
-        mgr.windows[mgr.windows.firstIndex { $0.id == popId }!].position = SIMD3<Float>(0.80, 0.30, 0.0)
-        mgr.windows[mgr.windows.firstIndex { $0.id == lockId }!].position = SIMD3<Float>(-0.20, 0.40, 0.0)
-        mgr.adjustGlobalScale(delta: 0.25) // 1.25x in Immersive
-        mgr.setWorkspaceAnchor(SIMD3<Float>(-0.20, 0.10, 1.70), for: .immersive)
-
-        // Return to Tabletop -> every menu, popped GUI, locked pin, scale, and anchor must be untouched!
-        mgr.setActiveMode(.tabletop)
-        XCTAssertEqual(mgr.globalUIScale, 0.85, accuracy: 0.01)
-        XCTAssertEqual(mgr.workspaceAnchor(for: .tabletop).x, 0.10, accuracy: 0.001)
-        XCTAssertEqual(mgr.workspaceAnchor(for: .immersive).z, 1.70, accuracy: 0.001)
-        XCTAssertEqual(mgr.window(kind: .controls)!.position.x, ttCtrlPos.x, accuracy: 0.02)
-        XCTAssertEqual(mgr.window(id: popId)!.position.x, ttPopPos.x, accuracy: 0.02)
-        XCTAssertEqual(mgr.window(id: lockId)!.position.x, ttLockPos.x, accuracy: 0.02)
-    }
-
-    @MainActor
-    func testLivePinnedWailaToggleAndValidationImageHydration() {
-        let mgr = SpatialWindowManager(ephemeral: true)
-        let strippedSnap = InspectResult(
-            x: 12, y: 70, z: -30, meta: 0, name: "EBF", mod: "gregtech", category: "machine",
-            status: "Idle", statusColor: "cyan", progress: 0, progressText: "",
-            euText: "", lines: [], items: [],
-            wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
-            wailaError: nil, validateId: nil, isValid: nil
-        )
-        mgr.duplicateAndLockInspector(result: strippedSnap)
-        let lockId = mgr.pinnedCopies.first!.id
-        XCTAssertTrue(mgr.window(id: lockId)?.isLiveRefreshEnabled ?? false)
-
-        mgr.toggleLiveRefresh(id: lockId)
-        XCTAssertFalse(mgr.window(id: lockId)?.isLiveRefreshEnabled ?? true)
-
-        // Apply fresh live validation response with PNG -> must hydrate image & clear validationError
-        let liveResp = InspectResult(
-            x: 12, y: 70, z: -30, meta: 0, name: "Electric Blast Furnace", mod: "gregtech", category: "validate",
-            status: "Valid", statusColor: "green", progress: -1, progressText: "",
-            euText: "", lines: [], items: [],
-            wailaImage: "iVBORw0KGgoAAAANSUhEUg==", wailaImageWidth: 240, wailaImageHeight: 96,
-            wailaError: nil, validateId: lockId, isValid: true
-        )
-        mgr.applyValidationResult(liveResp)
-        XCTAssertNil(mgr.window(id: lockId)?.validationError)
-        XCTAssertEqual(mgr.window(id: lockId)?.pinnedInspectSnapshot?.wailaImage, "iVBORw0KGgoAAAANSUhEUg==")
-        XCTAssertEqual(mgr.window(id: lockId)?.pinnedInspectSnapshot?.wailaImageWidth, 240)
     }
 
     @MainActor
@@ -584,7 +318,7 @@ final class GTNHVisionTests: XCTestCase {
 
         // Tabletop spawns close & low (+Z, -Y) while UI workspace spawns cleanly BEHIND (-Z) and ABOVE (+Y) it
         let ttWorld = SceneManager.defaultTabletopWorldOffset
-        let ttUi = SpatialWindowManager.defaultTabletopWorkspaceAnchor
+        let ttUi = WMLayoutEngine.defaultTabletopAnchor
         XCTAssertLessThanOrEqual(ttWorld.y, -0.30)
         XCTAssertGreaterThanOrEqual(ttWorld.z, 0.30)
         XCTAssertGreaterThan(ttUi.y, ttWorld.y + 0.40)

@@ -8,6 +8,9 @@ enum DashboardWidgetKind: String, CaseIterable, Codable, Identifiable {
     case metricText
     case statusBadge
     case sectionLabel
+    case productionChain
+    case runway
+    case wailaThumbnail
 
     var id: String { rawValue }
 
@@ -18,6 +21,9 @@ enum DashboardWidgetKind: String, CaseIterable, Codable, Identifiable {
         case .metricText: return "Metric Text"
         case .statusBadge: return "Status Pill"
         case .sectionLabel: return "Section Label"
+        case .productionChain: return "Production Chain"
+        case .runway: return "Runway / ETA"
+        case .wailaThumbnail: return "WAILA Snapshot"
         }
     }
 
@@ -28,13 +34,16 @@ enum DashboardWidgetKind: String, CaseIterable, Codable, Identifiable {
         case .metricText: return "textformat.123"
         case .statusBadge: return "checkmark.seal.fill"
         case .sectionLabel: return "text.alignleft"
+        case .productionChain: return "point.3.connected.trianglepath.dotted"
+        case .runway: return "timer"
+        case .wailaThumbnail: return "photo.on.rectangle"
         }
     }
 
     var defaultColSpan: Int {
         switch self {
-        case .graph, .progressBar, .sectionLabel: return 2
-        case .metricText, .statusBadge: return 1
+        case .graph, .progressBar, .sectionLabel, .productionChain, .wailaThumbnail: return 2
+        case .metricText, .statusBadge, .runway: return 1
         }
     }
 }
@@ -110,11 +119,118 @@ enum BlockFieldExtractor: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-/// Data binding for a single widget — allows combining widgets from multiple blocks AND system telemetry
-/// inside one unified custom spatial dashboard.
+/// Reference to an explicitly user-assigned world block (optionally targeting a specific Storage Drawer slot `0–3`).
+struct BoundBlockRef: Equatable, Codable, Identifiable, Hashable {
+    let id: UUID
+    var x: Int
+    var y: Int
+    var z: Int
+    var blockName: String
+    /// Optional slot index for multi-slot Storage Drawers (`0`–`3`) or multi-tank blocks.
+    var slot: Int?
+
+    init(id: UUID = UUID(), x: Int, y: Int, z: Int, blockName: String, slot: Int? = nil) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.z = z
+        self.blockName = blockName
+        self.slot = slot
+    }
+
+    var coordKey: String { "\(x),\(y),\(z)" }
+}
+
+enum AggregateOp: String, CaseIterable, Codable, Identifiable {
+    case sum
+    case average
+    case min
+    case max
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .sum: return "Total (Sum)"
+        case .average: return "Average"
+        case .min: return "Minimum"
+        case .max: return "Maximum"
+        }
+    }
+}
+
+/// One node in a multi-stage Production Chain Strip widget (e.g., `Oil Berries → Crude Oil → Diesel → Power`).
+struct ChainStageBinding: Equatable, Codable, Identifiable {
+    let id: UUID
+    var label: String
+    var blocks: [BoundBlockRef]
+    var field: BlockFieldExtractor
+    var accent: DashboardAccent
+
+    init(id: UUID = UUID(), label: String, blocks: [BoundBlockRef], field: BlockFieldExtractor, accent: DashboardAccent = .cyan) {
+        self.id = id
+        self.label = label
+        self.blocks = blocks
+        self.field = field
+        self.accent = accent
+    }
+}
+
+enum ThresholdComparator: String, CaseIterable, Codable, Identifiable {
+    case below
+    case above
+    var id: String { rawValue }
+    var symbol: String { self == .below ? "<" : ">" }
+}
+
+enum ThresholdSeverity: String, CaseIterable, Codable, Identifiable {
+    case warn
+    case critical
+    var id: String { rawValue }
+}
+
+/// Per-widget threshold alarm rule (Wave 2): turns card amber/red and can emit a 3D world beacon.
+struct DashboardThresholdRule: Equatable, Codable {
+    var comparator: ThresholdComparator
+    var thresholdPercent: Double
+    var severity: ThresholdSeverity
+    var spawn3DBeacon: Bool = false
+}
+
+/// Recently inspected block remembered by `CustomDashboardStore` for 1-tap mix-and-match binding.
+enum RecentBlockCategory: String, Codable {
+    case fluid
+    case item
+    case power
+    case machine
+
+    var systemImage: String {
+        switch self {
+        case .fluid: return "drop.fill"
+        case .item: return "shippingbox.fill"
+        case .power: return "bolt.fill"
+        case .machine: return "gearshape.fill"
+        }
+    }
+}
+
+struct RecentBlockEntry: Identifiable, Equatable, Codable {
+    var id: String { "\(x),\(y),\(z)" }
+    let x: Int
+    let y: Int
+    let z: Int
+    var name: String
+    var category: RecentBlockCategory
+    var drawerSlotNames: [String] = []
+}
+
+/// Data binding for a single widget — allows mixing single blocks, multi-block aggregates ("Total System Power"),
+/// multi-stage production chains, embedded WAILA snapshots, and global telemetry inside ONE Custom GUI.
 enum DashboardDataSource: Equatable, Codable {
     case systemMetric(SystemMetricKind)
     case worldBlock(x: Int, y: Int, z: Int, blockName: String, field: BlockFieldExtractor)
+    case multiBlockAggregate(blocks: [BoundBlockRef], field: BlockFieldExtractor, op: AggregateOp)
+    case productionChain(stages: [ChainStageBinding])
+    case wailaSnapshot(x: Int, y: Int, z: Int, blockName: String)
     case staticText(String)
 
     var summaryLabel: String {
@@ -123,16 +239,33 @@ enum DashboardDataSource: Equatable, Codable {
             return metric.displayName
         case .worldBlock(let x, let y, let z, let blockName, let field):
             return "\(blockName) (\(x), \(y), \(z)) · \(field.displayName)"
+        case .multiBlockAggregate(let blocks, let field, let op):
+            return "\(op.displayName) of \(blocks.count) block\(blocks.count == 1 ? "" : "s") · \(field.displayName)"
+        case .productionChain(let stages):
+            return stages.map(\.label).joined(separator: " → ")
+        case .wailaSnapshot(let x, let y, let z, let blockName):
+            return "WAILA PNG · \(blockName) (\(x), \(y), \(z))"
         case .staticText(let text):
             return text.isEmpty ? "Custom Label" : text
         }
     }
 
-    var boundBlockCoords: (x: Int, y: Int, z: Int)? {
-        if case .worldBlock(let x, let y, let z, _, _) = self {
-            return (x, y, z)
+    var allBoundCoords: [(x: Int, y: Int, z: Int)] {
+        switch self {
+        case .worldBlock(let x, let y, let z, _, _),
+             .wailaSnapshot(let x, let y, let z, _):
+            return [(x, y, z)]
+        case .multiBlockAggregate(let blocks, _, _):
+            return blocks.map { ($0.x, $0.y, $0.z) }
+        case .productionChain(let stages):
+            return stages.flatMap { $0.blocks.map { ($0.x, $0.y, $0.z) } }
+        default:
+            return []
         }
-        return nil
+    }
+
+    var boundBlockCoords: (x: Int, y: Int, z: Int)? {
+        allBoundCoords.first
     }
 }
 
@@ -143,9 +276,11 @@ struct DashboardWidget: Identifiable, Equatable, Codable {
     var label: String
     var subtitle: String
     var accent: DashboardAccent
-    /// `1` = half-width column card, `2` = full-width banner/graph/bar.
+    /// `1` = half-width column card, `2` = full-width banner/graph/bar/chain.
     var colSpan: Int
     var source: DashboardDataSource
+    /// Optional threshold alarm rule (`< 20%` → amber/red + optional 3D beacon).
+    var threshold: DashboardThresholdRule? = nil
 
     init(
         id: UUID = UUID(),
@@ -154,7 +289,8 @@ struct DashboardWidget: Identifiable, Equatable, Codable {
         subtitle: String = "",
         accent: DashboardAccent = .cyan,
         colSpan: Int? = nil,
-        source: DashboardDataSource
+        source: DashboardDataSource,
+        threshold: DashboardThresholdRule? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -163,6 +299,7 @@ struct DashboardWidget: Identifiable, Equatable, Codable {
         self.accent = accent
         self.colSpan = min(max(colSpan ?? kind.defaultColSpan, 1), 2)
         self.source = source
+        self.threshold = threshold
     }
 }
 
@@ -226,6 +363,15 @@ struct CustomDashboardSpec: Identifiable, Equatable, Codable {
     }
 }
 
+struct ChainStageReading: Identifiable {
+    let id: UUID
+    let label: String
+    let valueText: String
+    let fillRatio: Double?
+    let color: Color
+    let primaryCoord: (x: Int, y: Int, z: Int)?
+}
+
 /// Live evaluated reading rendered by a `DashboardWidget` card at 1–4 Hz.
 struct DashboardWidgetReading {
     let primaryText: String
@@ -234,4 +380,9 @@ struct DashboardWidgetReading {
     let accentColor: Color
     let history: [Double]
     let boundCoords: (x: Int, y: Int, z: Int)?
+    var rateText: String? = nil
+    var runwayText: String? = nil
+    var alarmSeverity: ThresholdSeverity? = nil
+    var chainStages: [ChainStageReading]? = nil
+    var wailaImageBase64: String? = nil
 }

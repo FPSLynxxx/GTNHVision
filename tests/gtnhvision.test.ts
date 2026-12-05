@@ -369,9 +369,10 @@ describe("Live Loopback WebSocket Protocol Integration", () => {
 // 4. Interactive Browser Preview JS Syntax & Headless Edge E2E Smoke Test
 // ============================================================================
 describe("Interactive Preview Pages (Syntax & Headless Browser E2E)", () => {
-  test("scripts/window-manager-preview.html and scripts/preview.html have valid JS/JSON syntax", () => {
+  test("scripts/window-manager-preview.html, scripts/spatial-wm-v2-preview.html, and scripts/preview.html have valid JS/JSON syntax", () => {
     const transpiler = new Bun.Transpiler({ loader: "js" });
-    for (const htmlPath of [WM_PREVIEW_HTML, PREVIEW_HTML]) {
+    const v2Preview = join(REPO_ROOT, "scripts", "spatial-wm-v2-preview.html");
+    for (const htmlPath of [WM_PREVIEW_HTML, v2Preview, PREVIEW_HTML]) {
       const html = readFileSync(htmlPath, "utf8");
       const scripts = [...html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)];
       expect(scripts.length).toBeGreaterThanOrEqual(1);
@@ -411,6 +412,48 @@ describe("Interactive Preview Pages (Syntax & Headless Browser E2E)", () => {
     expect(dom).toContain('id="sb-demo-power"');
     expect(dom).toContain('class="win-grab-bar"');
     expect(dom).toContain('class="win-resize-br"');
+  }, 15000);
+
+  test("spatial-wm-v2-preview.html renders cleanly in headless Edge with XROS Hub ornaments, cached WAILA PNG & spatial controls", async () => {
+    const edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    if (!existsSync(edgePath)) return;
+
+    const v2Path = join(REPO_ROOT, "scripts", "spatial-wm-v2-preview.html");
+    const fileUrl = "file:///" + v2Path.replace(/\\/g, "/");
+    const proc = Bun.spawn(
+      [edgePath, "--headless=new", "--disable-gpu", "--virtual-time-budget=1500", "--dump-dom", fileUrl],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    const dom = await new Response(proc.stdout).text();
+    const exitCode = await proc.exited;
+    expect(exitCode).toBe(0);
+
+    // Native XROS Hub + Apple visionOS Leading & Bottom Ornaments
+    expect(dom).toContain('id="xros-hub"');
+    expect(dom).toContain('data-hub-tab="windows"');
+    expect(dom).toContain('data-hub-tab="guimaker"');
+    expect(dom).toContain('data-hub-tab="presets"');
+    expect(dom).toContain('data-hub-tab="settings"');
+    expect(dom).toContain('id="btn-undo"');
+    expect(dom).toContain('id="btn-redo"');
+    expect(dom).toContain('id="btn-hide-all"');
+    expect(dom).toContain('data-tidy="arc"');
+    // Spawned spatial windows + cached pixel-art WAILA PNG + 3D grab/resize/orbit handles + confirm modal + proportional scale
+    expect(dom).toContain('data-win-id="waila"');
+    expect(dom).toContain('data-win-id="alerts"');
+    expect(dom).toContain("data:image/png;base64,");
+    expect(dom).toContain('data-grab-id="waila"');
+    expect(dom).toContain('data-resize-id="waila"');
+    expect(dom).toContain('id="orbit-handle"');
+    expect(dom).toContain('id="confirm-overlay"');
+    expect(dom).toContain('class="wm-scale-box"');
+    expect(dom).toContain("overflow-x: hidden");
+    // Features #2–#7 + crisp HiDPI CSS zoom (no blurry transform:scale on scale-box)
+    expect(dom).toContain('id="undo-toast"');
+    expect(dom).toContain('id="escape-hatch"');
+    expect(dom).toContain('id="fov-banner"');
+    expect(dom).toContain('id="chk-sync-resize"');
+    expect(dom).toContain("zoom:1.0000");
   }, 15000);
 });
 
@@ -587,21 +630,23 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(immSwift).toContain("lastAppliedSunPos");
   });
 
-  test("WindowManager implements true 150-deg cylindrical orbit, full snap ghost outline, Auto-Tidy & Live pinned refresh", () => {
-    const entSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowEntities.swift"), "utf8");
-    const mgrSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowManager.swift"), "utf8");
-    const chromeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowChrome.swift"), "utf8");
+  test("SpatialWM v2 replaces legacy WindowManager cleanly with cylindrical orbit, snap ghost, Auto-Tidy & Live WAILA refresh", () => {
+    expect(existsSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager"))).toBe(false);
+    expect(existsSync(join(REPO_ROOT, "visionos-app", "Sources", "CompanionWindowView.swift"))).toBe(false);
 
-    expect(entSwift).toContain("static func projectToCockpit");
-    expect(entSwift).toContain("static func unprojectFromCockpit");
-    expect(entSwift).toContain("SpatialSnapGhostOutline");
-    expect(mgrSwift).toContain("func autoTidyVisibleWindows()");
-    expect(mgrSwift).toContain("func toggleLiveRefresh(id: String)");
-    expect(mgrSwift).toContain("func pollNextLivePinnedWaila(using bridge: BridgeClient)");
-    expect(mgrSwift).toContain("horizontalArcSpacing");
-    expect(mgrSwift).toContain("WailaPinned");
-    expect(chromeSwift).toContain("autoTidyButton");
-    expect(chromeSwift).toContain("onToggleLiveRefresh");
+    const layoutSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMLayoutEngine.swift"), "utf8");
+    const rigSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMRig.swift"), "utf8");
+    const storeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMStore.swift"), "utf8");
+    const chromeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMWindowChromeView.swift"), "utf8");
+
+    expect(layoutSwift).toContain("static func projectToOrbit");
+    expect(layoutSwift).toContain("static func unprojectFromOrbit");
+    expect(layoutSwift).toContain("horizontalArcSpacing");
+    expect(rigSwift).toContain("WMSnapGhost");
+    expect(storeSwift).toContain("func autoTidy(");
+    expect(storeSwift).toContain("func toggleLiveAutoUpdate(");
+    expect(storeSwift).toContain("func pollNextLiveWaila(using bridge: BridgeClient)");
+    expect(chromeSwift).toContain("let onToggleLive: (() -> Void)?");
   });
 
   test("BridgeClient implements exponential-backoff auto-reconnect & WailaCaptureEngine supports NBT-warmed pinned dedup", () => {
@@ -625,36 +670,37 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(ciYml).not.toContain("inputs.runner || 'macos-15'");
 
     const dioramaSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
-    const sideHudSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "CompanionWindowView.swift"), "utf8");
+    const appSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "GTNHVisionApp.swift"), "utf8");
     expect(dioramaSwift).toContain("highestSeverityAlert");
     expect(dioramaSwift).toContain("Focus Fault");
-    expect(sideHudSwift).toContain("highestSeverityAlert");
-    expect(sideHudSwift).toContain("Focus Fault");
+    expect(dioramaSwift).toContain('openWindow(id: "ControlHub")');
+    expect(appSwift).toContain('WindowGroup(id: "ControlHub")');
+    expect(appSwift).toContain('WindowGroup(id: "CompanionWindow")'); // Legacy upgrade shim
 
-    const chromeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowChrome.swift"), "utf8");
-    const viewsSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowViews.swift"), "utf8");
-    expect(chromeSwift).toContain("var onFocus: (() -> Void)? = nil");
-    expect(viewsSwift).toContain("onFocus: { windowManager.focus(id: window.id) }");
+    const chromeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMWindowChromeView.swift"), "utf8");
+    const viewsSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMSpawnedWindowView.swift"), "utf8");
+    expect(chromeSwift).toContain("let onFocus: () -> Void");
+    expect(viewsSwift).toContain("onFocus: { wm.focus(id: window.id) }");
     expect(viewsSwift).not.toContain("nearRadius: 8");
 
-    const previewHtml = readFileSync(join(REPO_ROOT, "scripts", "window-manager-preview.html"), "utf8");
+    const previewHtml = readFileSync(join(REPO_ROOT, "scripts", "spatial-wm-v2-preview.html"), "utf8");
     expect(previewHtml).toContain('id="snap-ghost"');
-    expect(previewHtml).toContain('id="dock-auto-tidy"');
-    expect(previewHtml).toContain("data-toggle-live");
-    expect(previewHtml).toContain("function autoTidyVisibleWindows()");
+    expect(previewHtml).toContain('data-tidy="arc"');
+    expect(previewHtml).toContain("toggle-live");
+    expect(previewHtml).toContain("function autoTidy(");
   });
 
-  test("Inspector/Companion use matching Liquid Glass backing and Tabletop spawns close-low with UI/Dock behind & above", () => {
-    const sideHudSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "CompanionWindowView.swift"), "utf8");
+  test("XROS ControlHub uses native visionOS glass and Tabletop spawns close-low with SpatialWM workspace behind & above", () => {
+    const hubSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMControlHubView.swift"), "utf8");
     const inspectorSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "InspectorCardView.swift"), "utf8");
     const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
-    const wmSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowManager.swift"), "utf8");
+    const layoutSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMLayoutEngine.swift"), "utf8");
 
-    expect(sideHudSwift).toContain(".glassBackgroundEffect(in: corner)");
+    expect(hubSwift).toContain(".ornament(attachmentAnchor: .scene(.leading)");
     expect(inspectorSwift).toContain("Color.black.opacity(0.32)");
 
     const worldMatch = smSwift.match(/defaultTabletopWorldOffset\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
-    const uiMatch = wmSwift.match(/defaultTabletopWorkspaceAnchor\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
+    const uiMatch = layoutSwift.match(/defaultTabletopAnchor\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
     expect(worldMatch).not.toBeNull();
     expect(uiMatch).not.toBeNull();
 
@@ -806,7 +852,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(smSwift).toContain(".init(semantic: .uv1, format: .half2, offset: 20)");
 
     // Placement-only orbit (no continuous head-follow jitter), DH Horizon Fog toggle, full-tier High Res & 1Hz stall fixes
-    const winEntSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "WindowManager", "SpatialWindowEntities.swift"), "utf8");
+    const winEntSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMRig.swift"), "utf8");
     const cpSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ControlPanelView.swift"), "utf8");
     const immSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ImmersiveWorldView.swift"), "utf8");
     const dioSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
@@ -826,8 +872,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(wireSwift).toContain("guard tier >= 1 && tier <= 6");
     const skySwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SkyDomeBuilder.swift"), "utf8");
     expect(skySwift).toContain("generateSphere(radius: 10500.0)");
-    expect(immSwift).toContain("let hasOpenDash = windowManager.visibleWindows.contains");
-    expect(dioSwift).toContain("let hasOpenDash = windowManager.visibleWindows.contains");
+    expect(immSwift).toContain("let hasOpenDash = wm.visibleWindows.contains");
+    expect(dioSwift).toContain("let hasOpenDash = wm.visibleWindows.contains");
 
     // Batches A+B+C DH Audit Upgrades (Stability, Quality, Performance)
     expect(dhJava).toContain("emittedTileCutSig");
@@ -908,5 +954,130 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
         expect(inputNames.has(m[2])).toBe(true);
       }
     }
+  });
+
+  test("Ground-up SpatialWM scaffold covers all 30 features cleanly with zero legacy WindowManager imports", () => {
+    const wmDir = join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM");
+    const files = [
+      "WMModels.swift",
+      "WMHistoryStack.swift",
+      "WMLayoutEngine.swift",
+      "WMImageCache.swift",
+      "WMPersistence.swift",
+      "WMStore.swift",
+      "WMRig.swift",
+      "WMWindowChromeView.swift",
+      "WMSpawnedWindowView.swift",
+      "WMGuiMakerView.swift",
+      "WMControlHubView.swift",
+    ];
+    const combined = files.map((f) => readFileSync(join(wmDir, f), "utf8")).join("\n");
+
+    // Zero coupling to legacy SpatialWindowManager / SpatialWindowModel
+    expect(combined).not.toContain("SpatialWindowManager");
+    expect(combined).not.toContain("SpatialWindowRig");
+    expect(combined).not.toContain("SpatialWindowModel");
+
+    // Core required features present
+    expect(combined).toContain("func popOut(");
+    expect(combined).toContain("func renameWindow(");
+    expect(combined).toContain("func duplicateAndLockWaila(");
+    expect(combined).toContain("func applyLiveWailaUpdate(");
+    expect(combined).toContain("final class WMImageCache");
+    expect(combined).toContain("struct WMCachedImageView");
+    expect(combined).toContain("func open(");
+    expect(combined).toContain("func close(");
+    expect(combined).toContain("func toggle(");
+    expect(combined).toContain("func minimize(");
+    expect(combined).toContain("func restore(");
+    expect(combined).toContain("func undo(");
+    expect(combined).toContain("func redo(");
+    expect(combined).toContain("func focus(");
+    expect(combined).toContain("func hideAll(");
+    expect(combined).toContain("func showAll(");
+    expect(combined).toContain("case floating");
+    expect(combined).toContain("case statusBar");
+    expect(combined).toContain("func findSnapCandidate(");
+    expect(combined).toContain("func adjustDockedSlide(");
+    expect(combined).toContain("func overlapFreeSlideOffset(");
+    expect(combined).toContain("func collectMoveCluster(");
+    expect(combined).toContain("func lockWindowsTogether(");
+    expect(combined).toContain("func duplicateWindow(");
+    expect(combined).toContain("func orbitWorkspacePose(");
+    expect(combined).toContain("func setGlobalUIScale(");
+    expect(combined).toContain("func beginResize(");
+    expect(combined).toContain("func resolveNonDockedOverlaps(");
+    expect(combined).toContain("func applyAutoTidy(");
+    expect(combined).toContain("func savePreset(");
+    expect(combined).toContain("func loadPreset(");
+    expect(combined).toContain("func renamePreset(");
+    expect(combined).toContain("final class WMPersistence");
+    expect(combined).toContain("struct WMControlHubView");
+
+    // Apple visionOS HIG & XR Docs compliance guardrails
+    const hub = readFileSync(join(wmDir, "WMControlHubView.swift"), "utf8");
+    const chrome = readFileSync(join(wmDir, "WMWindowChromeView.swift"), "utf8");
+    const rig = readFileSync(join(wmDir, "WMRig.swift"), "utf8");
+    const layout = readFileSync(join(wmDir, "WMLayoutEngine.swift"), "utf8");
+
+    // 1. Native glass (no dark opaque scrims blocking surroundings)
+    expect(hub).not.toContain("Color.black.opacity(");
+    expect(chrome).not.toContain("Color.black.opacity(");
+    // 2. Native visionOS leading tab & bottom toolbar ornaments + defaultWindowPlacement helper
+    expect(hub).toContain(".ornament(attachmentAnchor: .scene(.leading)");
+    expect(hub).toContain(".ornament(attachmentAnchor: .scene(.bottom)");
+    expect(hub).toContain("WindowPlacement(.trailing(");
+    // 3. Explicit hoverEffect content shapes, tooltips, and accessibility labels
+    expect(chrome).toContain(".contentShape(.hoverEffect, Circle())");
+    expect(chrome).toContain(".accessibilityLabel(");
+    expect(chrome).toContain("frame(width: 44, height: 44)");
+    expect(hub).toContain(".contentShape(.hoverEffect,");
+    // 4. Accessibility Reduce Motion & RealityKit AccessibilityComponent
+    expect(hub).toContain("accessibilityReduceMotion");
+    expect(chrome).toContain("accessibilityReduceMotion");
+    expect(rig).toContain("reduceMotion: Bool");
+    expect(rig).toContain("AccessibilityComponent()");
+    // 5. Primary Field-of-View Auto-Tidy comfort bounds & chrome-handle clearance
+    expect(layout).toContain("comfortableFovHalfAngleRad");
+    expect(layout).toContain("chromeOutsetXMeters");
+    expect(layout).toContain("chromeOutsetBottomMeters");
+    expect(layout).toContain("separationGapXMeters");
+    // 6. Delete confirmations & zero-sidescroll vertical scrolling
+    expect(chrome).toContain(".confirmationDialog(");
+    expect(hub).toContain(".confirmationDialog(");
+    expect(hub).toContain("ScrollView(.vertical)");
+    // 7. Suggestions #2–#7 wired in Swift SpatialWM
+    expect(combined).toContain("func matchDockedNeighborHeight(");
+    expect(combined).toContain("var syncDockedResize");
+    expect(combined).toContain("struct WMToastNotice");
+    expect(combined).toContain("struct WMLockGroup");
+    expect(combined).toContain("struct WMImmersiveEscapePillView");
+    expect(combined).toContain("func exceedsComfortableFov(");
+    expect(combined).toContain("var isPositionLocked");
+    expect(combined).toContain("func syncUIsAcrossModes(");
+    expect(hub).toContain("Sync UI's");
+    expect(hub).toContain("WMGuiMakerView()");
+    const guiMaker = readFileSync(join(wmDir, "WMGuiMakerView.swift"), "utf8");
+    expect(guiMaker).toContain("dashboardStore.addWidget(");
+    expect(guiMaker).toContain("wm.popOutDashboard(");
+    expect(guiMaker).toContain(".confirmationDialog(");
+    expect(guiMaker).toContain("ScrollView(.vertical)");
+
+    // 8. Wave 1 & Wave 2 Mix-and-Match Custom GUI telemetry (Drawers, Super Chests, Battery Buffers, Totals, Chains, Alarms)
+    const javaCap = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "ClientCaptureEngine.java"), "utf8");
+    expect(javaCap).toContain("getStoredEnergy");
+    expect(javaCap).toContain("getStoredItemData");
+    expect(javaCap).toContain("getDrawerCount");
+    expect(javaCap).toContain("drawerSlots");
+    expect(javaCap).toContain("euStoredNum");
+    const dashModel = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DashboardBuilder", "CustomDashboardModel.swift"), "utf8");
+    const dashStore = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DashboardBuilder", "CustomDashboardStore.swift"), "utf8");
+    expect(dashModel).toContain("case multiBlockAggregate(");
+    expect(dashModel).toContain("case productionChain(");
+    expect(dashModel).toContain("case wailaSnapshot(");
+    expect(dashModel).toContain("struct DashboardThresholdRule");
+    expect(dashStore).toContain("recentInspectedBlocks");
+    expect(dashStore).toContain("triggeredWidgetBeacons");
+    expect(dashStore).toContain("computeRateAndRunway");
   });
 });
