@@ -47,11 +47,11 @@ struct DioramaView: View {
             // Mount SpatialWM v2 workspace (owns Option A Floating Holographic Tabletop stage + all docked/floating HUDs!)
             windowRig.workspaceRoot.removeFromParent()
             windowRig.workspaceRoot.position = wm.workspaceAnchor(for: .tabletop)
-            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.80)
+            windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 1.0)
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.56, -0.26)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.36, 0.14)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
@@ -59,7 +59,7 @@ struct DioramaView: View {
                 attachments: attachments,
                 sceneManager: sceneManager,
                 isImmersive: false,
-                orbitHandlePosition: SIMD3<Float>(0, -0.24, 0.06),
+                orbitHandlePosition: SIMD3<Float>(0, -0.26, 0.10),
                 force: true
             )
 
@@ -77,7 +77,7 @@ struct DioramaView: View {
             content.add(fill)
             rs.tabletopFillLight = fill
             rs.tabletopWeatherRoot.name = "TabletopWeatherFX"
-            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.14, 0.44)
+            rs.tabletopWeatherRoot.position = SIMD3<Float>(0, 0.24, 0.14)
             rs.tabletopWeatherRoot.removeFromParent()
             content.add(rs.tabletopWeatherRoot)
             updateTabletopSun(sun)
@@ -126,7 +126,7 @@ struct DioramaView: View {
                 attachments: attachments,
                 sceneManager: sceneManager,
                 isImmersive: false,
-                orbitHandlePosition: SIMD3<Float>(0, -0.24, 0.06)
+                orbitHandlePosition: SIMD3<Float>(0, -0.26, 0.10)
             )
         } attachments: {
             ForEach(wm.visibleWindows) { win in
@@ -164,12 +164,16 @@ struct DioramaView: View {
                 }
             }
             wm.onSummonControlHub = {
-                openWindow(id: "ControlHub")
+                if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
+                    sceneManager.isControlHubOpenRequested = true
+                    openWindow(id: "ControlHub")
+                }
             }
             wm.onEnterImmersiveFromTabletop = {
                 enterFullScaleSpace()
             }
-            if !sceneManager.isCompanionWindowOpen {
+            if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
+                sceneManager.isControlHubOpenRequested = true
                 openWindow(id: "ControlHub")
             }
             bridge.onInspectResult = { result in
@@ -377,9 +381,9 @@ struct DioramaView: View {
                     rs.lastMagnification = nil
                 }
         )
-        // Native Apple visionOS HIG Top-Back Virtual-Monitor Companion Bar: mounted BEHIND and ABOVE the
-        // desk-radar sphere (right beneath your Virtual Monitor bezel) so it stays unobstructed & clickable!
-        .ornament(attachmentAnchor: .scene(.topBack), contentAlignment: .center) {
+        // Native Apple visionOS HIG Bottom-Front Quick-Action Bar: mounted cleanly at the front-bottom lip
+        // of the compact Tabletop volume (~1.0 m reach) with zero collision against spawned HUD windows above.
+        .ornament(attachmentAnchor: .scene(.bottomFront), contentAlignment: .center) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(bridge.isConnected ? Color.green : Color.orange)
@@ -548,7 +552,12 @@ struct DioramaView: View {
                 .help("Lock Tabletop gestures while typing & mousing on your Virtual Monitor")
 
                 Button {
-                    openWindow(id: "ControlHub")
+                    if sceneManager.isCompanionWindowOpen {
+                        dismissWindow(id: "ControlHub")
+                    } else if !sceneManager.isControlHubOpenRequested {
+                        sceneManager.isControlHubOpenRequested = true
+                        openWindow(id: "ControlHub")
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "slider.horizontal.3")

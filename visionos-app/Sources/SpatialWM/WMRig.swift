@@ -41,12 +41,23 @@ final class WMRig {
         }
     }
 
-    // Auto-sleeping spring targets
+    // Auto-sleeping spring targets (nominal un-pulled positions/scales)
     private var targetPositions: [String: SIMD3<Float>] = [:]
     private var targetOrientations: [String: simd_quatf] = [:]
     private var targetScales: [String: SIMD3<Float>] = [:]
+    private var baseNodePositions: [String: SIMD3<Float>] = [:]
+    private var baseNodeScales: [String: SIMD3<Float>] = [:]
     private var initializedNodes: Set<String> = []
     private var hasActiveAnimations: Bool = false
+
+    // Real-time anti-occlusion depth-clearance state (1:1 Space: pulls windows smoothly in front of walls/machines
+    // while preserving exact apparent angular size — ZERO Early-Z penalty on the 3D Minecraft world!)
+    private var occlusionCheckAccum: Float = 0.05
+    private var targetOcclusionFactor: [String: Float] = [:]
+    private var currentOcclusionFactor: [String: Float] = [:]
+
+    // Post-pass sort group ONLY for 3D UI chrome handles/tethers/snap previews (never touches world Early-Z)
+    private let uiChromeSortGroup = ModelSortGroup(depthPass: .postPass)
 
     private var workspaceTargetPos: SIMD3<Float>? = nil
     private var workspaceTargetRot: simd_quatf? = nil
@@ -114,6 +125,7 @@ final class WMRig {
         let unitBox = MeshResource.generateBox(size: SIMD3<Float>(1, 1, 1), cornerRadius: 0.08)
         snapSeamEntity = ModelEntity(mesh: unitBox, materials: [activeMat])
         snapSeamEntity.name = "WMSnapSeam"
+        snapSeamEntity.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 250))
         snapSeamEntity.isEnabled = false
         workspaceRoot.addChild(snapSeamEntity)
 
@@ -124,6 +136,10 @@ final class WMRig {
         snapGhostBottom = ModelEntity(mesh: unitBox, materials: [activeMat])
         snapGhostLeft = ModelEntity(mesh: unitBox, materials: [activeMat])
         snapGhostRight = ModelEntity(mesh: unitBox, materials: [activeMat])
+        snapGhostFill.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 240))
+        for edge in [snapGhostTop, snapGhostBottom, snapGhostLeft, snapGhostRight] {
+            edge.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 245))
+        }
         snapGhostRoot.name = "WMSnapGhost"
         snapGhostRoot.addChild(snapGhostFill)
         snapGhostRoot.addChild(snapGhostTop)
@@ -312,10 +328,10 @@ final class WMRig {
             if let att = attachments.entity(for: win.id) {
                 if att.parent !== node { node.addChild(att) }
                 if win.kind == .tabletop && !isStatusBar {
-                    // Option A Floating Holographic Stage: sleek bottom control bar sits cleanly at the lower edge
-                    // while the open space above holds the unobstructed 3D miniature world!
+                    // Option A Floating Holographic Stage: sleek bottom control bar sits cleanly IN FRONT of the
+                    // miniature world so terrain never occludes the grab/action bar!
                     let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
-                    att.position = SIMD3<Float>(0, -hh + barH * 0.5, 0.025)
+                    att.position = SIMD3<Float>(0, -hh + barH * 0.5, 0.16)
                 } else {
                     att.position = .zero
                 }
@@ -342,7 +358,8 @@ final class WMRig {
                 }
                 let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
                 let stageScale = Float(effScale)
-                tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, 0.08)
+                // Keep 3D miniature world cleanly behind the floating UI arc plane so it never clips nearby windows
+                tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, -0.14)
                 tabletopStageHost.scale = SIMD3<Float>(repeating: stageScale)
                 tabletopStageHost.isEnabled = showHologram
                 sceneManager.dioramaContainer.isEnabled = showHologram
@@ -427,11 +444,19 @@ final class WMRig {
                     node.orientation = desiredRot
                 }
                 node.scale = desiredScale
+                baseNodePositions[win.id] = desiredPos
+                baseNodeScales[win.id] = desiredScale
+                currentOcclusionFactor[win.id] = 1.0
+                targetOcclusionFactor[win.id] = 1.0
                 initializedNodes.insert(win.id)
-            } else if simd_distance(node.position, desiredPos) > 0.0005
-                        || simd_distance(node.scale, desiredScale) > 0.0005
-                        || abs(simd_dot(node.orientation, desiredRot)) < 0.9999 {
-                hasActiveAnimations = true
+            } else {
+                let curBasePos = baseNodePositions[win.id] ?? node.position
+                let curBaseScale = baseNodeScales[win.id] ?? node.scale
+                if simd_distance(curBasePos, desiredPos) > 0.0005
+                    || simd_distance(curBaseScale, desiredScale) > 0.0005
+                    || abs(simd_dot(node.orientation, desiredRot)) < 0.9999 {
+                    hasActiveAnimations = true
+                }
             }
 
             syncHandles(for: win, node: node, curW: curW, hw: hw, hh: hh, isStatusBar: isStatusBar, store: store)
@@ -453,6 +478,10 @@ final class WMRig {
             node.orientation = pose.orientation
             targetPositions[win.id] = finalPos
             targetOrientations[win.id] = pose.orientation
+            baseNodePositions[win.id] = finalPos
+            baseNodeScales[win.id] = targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
+            currentOcclusionFactor[win.id] = 1.0
+            targetOcclusionFactor[win.id] = 1.0
 
             if store.liveScales[win.id] != nil {
                 let effScale = store.effectiveScale(for: win)
@@ -462,8 +491,8 @@ final class WMRig {
                 windowAttachments[win.id]?.scale = SIMD3<Float>(s, s, 1.0)
                 if win.kind == .tabletop {
                     let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
-                    windowAttachments[win.id]?.position = SIMD3<Float>(0, -curH * 0.5 + barH * 0.5, 0.025)
-                    tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, 0.08)
+                    windowAttachments[win.id]?.position = SIMD3<Float>(0, -curH * 0.5 + barH * 0.5, 0.16)
+                    tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, -0.14)
                     tabletopStageHost.scale = SIMD3<Float>(repeating: s)
                 }
                 positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, enabled: true)
@@ -530,37 +559,138 @@ final class WMRig {
                 if case .worldPinned = win.presentation { isPinned = true } else { isPinned = false }
                 let adaptiveScale = isPinned && isImmersive
 
-                let posDist = simd_distance(node.position, tPos)
-                let scaleDist: Float = adaptiveScale ? 0 : simd_distance(node.scale, tScale)
+                var curBasePos = baseNodePositions[win.id] ?? node.position
+                var curBaseScale = baseNodeScales[win.id] ?? node.scale
+
+                let posDist = simd_distance(curBasePos, tPos)
+                let scaleDist: Float = adaptiveScale ? 0 : simd_distance(curBaseScale, tScale)
                 let rotDone = isPinned || abs(simd_dot(node.orientation, tRot)) > 0.9998
 
                 if posDist < 0.0005 && scaleDist < 0.0005 && rotDone {
-                    node.position = tPos
+                    curBasePos = tPos
                     if !isPinned { node.orientation = tRot }
-                    if !adaptiveScale { node.scale = tScale }
+                    if !adaptiveScale { curBaseScale = tScale }
                 } else {
-                    node.position = simd_mix(node.position, tPos, SIMD3<Float>(repeating: alpha))
+                    curBasePos = simd_mix(curBasePos, tPos, SIMD3<Float>(repeating: alpha))
                     if !isPinned {
                         let aligned = simd_dot(node.orientation, tRot) < 0 ? -tRot : tRot
                         node.orientation = simd_slerp(node.orientation, aligned, alpha)
                     }
                     if !adaptiveScale {
-                        node.scale = simd_mix(node.scale, tScale, SIMD3<Float>(repeating: alpha))
+                        curBaseScale = simd_mix(curBaseScale, tScale, SIMD3<Float>(repeating: alpha))
                     }
                     stillMoving = true
+                }
+                baseNodePositions[win.id] = curBasePos
+                baseNodeScales[win.id] = curBaseScale
+                if !isImmersive || headWorldPos == nil {
+                    node.position = curBasePos
+                    if !adaptiveScale { node.scale = curBaseScale }
                 }
             }
             hasActiveAnimations = stillMoving
         }
 
-        if isImmersive, let headPos = headWorldPos, store.hasWorldPinnedWindows {
-            for win in store.windows where win.isVisibleInSpace {
-                guard case .worldPinned = win.presentation, let node = windowNodes[win.id] else { continue }
-                let dist = simd_distance(headPos, node.position(relativeTo: nil))
-                let adaptive = min(max(dist * 0.42, 0.80), 2.25)
-                node.scale = simd_mix(node.scale, SIMD3<Float>(repeating: adaptive), SIMD3<Float>(repeating: min(1.0, clampedDt * 8.0)))
+        if isImmersive, let headPos = headWorldPos {
+            if store.hasWorldPinnedWindows {
+                for win in store.windows where win.isVisibleInSpace {
+                    guard case .worldPinned = win.presentation, let node = windowNodes[win.id] else { continue }
+                    let basePos = baseNodePositions[win.id] ?? node.position
+                    let nominalWorld = node.parent?.convert(position: basePos, to: nil) ?? node.position(relativeTo: nil)
+                    let dist = simd_distance(headPos, nominalWorld)
+                    let adaptive = min(max(dist * 0.42, 0.80), 2.25)
+                    let curS = baseNodeScales[win.id] ?? node.scale
+                    baseNodeScales[win.id] = simd_mix(curS, SIMD3<Float>(repeating: adaptive), SIMD3<Float>(repeating: min(1.0, clampedDt * 8.0)))
+                }
+            }
+
+            // Anti-Occlusion Always-On-Top Depth Clearance (~20 Hz raycast, 90 Hz damped pull):
+            // Detects any Minecraft wall/block/machine between your eyes and a spatial window and glides the window
+            // forward along the eye ray with matching perspective scale so it is NEVER occluded and NEVER changes apparent size!
+            occlusionCheckAccum += clampedDt
+            if occlusionCheckAccum >= 0.05, let scene = workspaceRoot.scene {
+                occlusionCheckAccum = 0
+                for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
+                    if store.draggingWindowId == win.id || store.resizingWindowId == win.id {
+                        targetOcclusionFactor[win.id] = 1.0
+                        continue
+                    }
+                    guard let node = windowNodes[win.id], let parent = node.parent else { continue }
+                    let basePos = baseNodePositions[win.id] ?? targetPositions[win.id] ?? node.position
+                    let nominalWorld = parent.convert(position: basePos, to: nil)
+                    let toWin = nominalWorld - headPos
+                    let fullDist = simd_length(toWin)
+                    guard fullDist > 0.36 else {
+                        targetOcclusionFactor[win.id] = 1.0
+                        continue
+                    }
+
+                    // Probe center + left/right flank rays so wall corners beside the window center never clip edges
+                    let rawRight = node.convert(direction: SIMD3<Float>(1, 0, 0), to: nil)
+                    let rightWorld = simd_length(rawRight) > 0.001 ? simd_normalize(rawRight) : SIMD3<Float>(1, 0, 0)
+                    let effW = Float(win.displayBaseWidthPt * store.effectiveScale(for: win)) / WMWindow.pointsPerMeter
+                    let probeOffset = min(0.18, effW * 0.34)
+                    let targets: [SIMD3<Float>] = [
+                        nominalWorld,
+                        nominalWorld + rightWorld * probeOffset,
+                        nominalWorld - rightWorld * probeOffset
+                    ]
+
+                    var minBlockingDist = fullDist
+                    for pt in targets {
+                        let hits = scene.raycast(from: headPos, to: pt, query: .all, mask: .all, relativeTo: nil)
+                        for hit in hits {
+                            if isOwnUiOrHelperEntity(hit.entity) { continue }
+                            if hit.distance > 0.04 && hit.distance < minBlockingDist {
+                                minBlockingDist = hit.distance
+                            }
+                        }
+                    }
+
+                    if minBlockingDist < fullDist - 0.04 {
+                        let safeDist = max(0.34, minBlockingDist - 0.08)
+                        targetOcclusionFactor[win.id] = min(max(safeDist / fullDist, 0.20), 1.0)
+                    } else {
+                        targetOcclusionFactor[win.id] = 1.0
+                    }
+                }
+            }
+
+            let occAlpha: Float = reduceMotion ? 1.0 : (1.0 - exp(-16.0 * clampedDt))
+            for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
+                if store.draggingWindowId == win.id || store.resizingWindowId == win.id { continue }
+                guard let node = windowNodes[win.id], let parent = node.parent else { continue }
+                let basePos = baseNodePositions[win.id] ?? targetPositions[win.id] ?? node.position
+                let baseScale = baseNodeScales[win.id] ?? targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
+                let tgtF = targetOcclusionFactor[win.id] ?? 1.0
+                let prevF = currentOcclusionFactor[win.id] ?? 1.0
+                let curF = abs(tgtF - prevF) < 0.002 ? tgtF : (prevF + (tgtF - prevF) * occAlpha)
+                currentOcclusionFactor[win.id] = curF
+
+                if curF < 0.999 {
+                    let nominalWorld = parent.convert(position: basePos, to: nil)
+                    let pulledWorld = headPos + (nominalWorld - headPos) * curF
+                    node.position = parent.convert(position: pulledWorld, from: nil)
+                    node.scale = baseScale * curF
+                } else {
+                    node.position = basePos
+                    node.scale = baseScale
+                }
             }
         }
+    }
+
+    private func isOwnUiOrHelperEntity(_ entity: Entity) -> Bool {
+        var cur: Entity? = entity
+        while let e = cur {
+            if e === workspaceRoot || e === statusBarRoot { return true }
+            let n = e.name
+            if n.hasPrefix("WM") || n == "ImmersiveGestureTarget" || n.hasPrefix("TabletopFrontPill") {
+                return true
+            }
+            cur = e.parent
+        }
+        return false
     }
 
     func teardown() {
@@ -568,6 +698,10 @@ final class WMRig {
         targetPositions.removeAll()
         targetOrientations.removeAll()
         targetScales.removeAll()
+        baseNodePositions.removeAll()
+        baseNodeScales.removeAll()
+        targetOcclusionFactor.removeAll()
+        currentOcclusionFactor.removeAll()
         initializedNodes.removeAll()
         orbitHandle?.removeFromParent()
         orbitHandle = nil
@@ -595,6 +729,7 @@ final class WMRig {
             a11y.label = "Orbit Workspace"
             a11y.traits = .button
             handle.components.set(a11y)
+            handle.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 210))
             handle.collision = Self.grabCollision
             workspaceRoot.addChild(handle)
             orbitHandle = handle
@@ -618,6 +753,7 @@ final class WMRig {
             a11y.label = "Move \(win.displayTitle)"
             a11y.traits = .button
             grab.components.set(a11y)
+            grab.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 220))
             grab.collision = Self.grabCollision
             node.addChild(grab)
             grabHandles[win.id] = grab
@@ -640,6 +776,7 @@ final class WMRig {
             a11yBR.label = "Resize \(win.displayTitle) Bottom Right"
             a11yBR.traits = .button
             rBR.components.set(a11yBR)
+            rBR.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 225))
             rBR.collision = Self.resizeCollision
             node.addChild(rBR)
             resizeBRHandles[win.id] = rBR
@@ -659,6 +796,7 @@ final class WMRig {
             a11yBL.label = "Resize \(win.displayTitle) Bottom Left"
             a11yBL.traits = .button
             rBL.components.set(a11yBL)
+            rBL.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 225))
             rBL.collision = Self.resizeCollision
             node.addChild(rBL)
             resizeBLHandles[win.id] = rBL

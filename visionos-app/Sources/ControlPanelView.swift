@@ -614,10 +614,10 @@ struct ControlPanelView: View {
                                 .font(.caption2.bold())
                                 .foregroundStyle(Color.secondary)
                             Spacer()
-                            ForEach([(false, "32×32 Fast"), (true, "64×64 Native DH")], id: \.0) { q in
-                                let active = sceneManager.dhHighQuality == q.0
+                            ForEach(DhQualityPreset.allCases) { q in
+                                let active = sceneManager.dhQualityPreset == q
                                 Button {
-                                    sceneManager.dhHighQuality = q.0
+                                    sceneManager.dhQualityPreset = q
                                     bridge.sendCameraFocus(
                                         dim: sceneManager.currentDimension,
                                         x: 0, y: 8, z: 0,
@@ -626,10 +626,10 @@ struct ControlPanelView: View {
                                         dhFlags: sceneManager.activeDhWireFlags(immersive: true)
                                     )
                                 } label: {
-                                    Text(q.1)
+                                    Text(q.shortLabel)
                                         .font(.caption2.bold())
                                         .foregroundStyle(active ? Color.black : Color.white)
-                                        .padding(.horizontal, 12)
+                                        .padding(.horizontal, 10)
                                         .frame(minHeight: 34)
                                 }
                                 .buttonStyle(.borderedProminent)

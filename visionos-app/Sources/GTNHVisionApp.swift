@@ -21,7 +21,7 @@ struct GTNHVisionApp: App {
                 .environmentObject(dashboardStore)
         }
         .windowStyle(.volumetric)
-        .defaultSize(width: 2.00, height: 1.45, depth: 2.00, in: .meters)
+        .defaultSize(width: 1.35, height: 0.95, depth: 0.90, in: .meters)
 
         // 2. Native visionOS (XROS) 2D Main Settings & Control Hub (`WindowGroup(id: "ControlHub")`):
         //    Uses authentic visionOS system glass, leading + bottom ornaments, and room-scale placement.
@@ -34,8 +34,14 @@ struct GTNHVisionApp: App {
                 .environmentObject(bridge.profiler)
                 .environmentObject(wm)
                 .environmentObject(dashboardStore)
-                .onAppear { bridge.sceneManager.isCompanionWindowOpen = true }
-                .onDisappear { bridge.sceneManager.isCompanionWindowOpen = false }
+                .onAppear {
+                    bridge.sceneManager.isCompanionWindowOpen = true
+                    bridge.sceneManager.isControlHubOpenRequested = false
+                }
+                .onDisappear {
+                    bridge.sceneManager.isCompanionWindowOpen = false
+                    bridge.sceneManager.isControlHubOpenRequested = false
+                }
         }
         .defaultWindowPlacement { _, context in
             WMControlHubPlacement.placement(in: context)
@@ -109,7 +115,8 @@ private struct LegacySceneRedirectView: View {
                     LegacyRedirectCoordinator.hasRequestedTabletopOpen = true
                     openWindow(id: "TabletopVolume")
                 }
-                if openControlHub && !sceneManager.isCompanionWindowOpen {
+                if openControlHub && !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
+                    sceneManager.isControlHubOpenRequested = true
                     openWindow(id: "ControlHub")
                 }
                 dismissWindow(id: sceneId)

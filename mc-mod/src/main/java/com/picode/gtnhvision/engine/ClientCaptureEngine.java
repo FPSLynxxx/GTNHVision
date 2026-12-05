@@ -3543,9 +3543,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                 }
             }
             int dhFlags = data[23] & 0xFF;
-            int requestedDhRange = dhFlags & 0x0F; // 0=Off, 1=Near(T1-2), 2=Med(T1-3), 3=Far(T1-4), 4=Ultra(T1-4 Wide)
-            boolean requestedDhHighQuality = (dhFlags & 0x10) != 0; // bit 4: 0=16x16 Fast, 1=32x32 High
-            dhLodEngine.setDhConfig(requestedDhRange, requestedDhHighQuality, wsServer);
+            int requestedDhRange = dhFlags & 0x0F; // 0=Off, 1=Near, 2=Med, 3=Far, 4=Ultra, 5=512ch, 6=8km
+            int requestedDhQuality = (dhFlags >>> 4) & 0x03; // bits 4..5: 0=Fast, 1=Ultra, 2=Max <=8x8
+            dhLodEngine.setDhConfig(requestedDhRange, requestedDhQuality, wsServer);
         } else if (msgType == 0x08) { // INSPECT_REQUEST or persisted locked-element VALIDATE request
             int len = (data[1] & 0xFF)
                     | ((data[2] & 0xFF) << 8)

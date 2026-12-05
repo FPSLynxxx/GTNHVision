@@ -47,8 +47,10 @@ public final class DistantHorizonsLodEngine {
     /// Reserved `tier = 0xFF` on `0x03` streams the 256x256 ratio-encoded DH Block Texture Atlas PNG (zero new opcodes!)
     public static final int DH_ATLAS_TIER_MARKER = 0xFF;
 
-    private static final int GRID_RES_FAST = 32; // 32x32 T1-3 / 16x16 T4-6 (4x sharper fast mode)
-    private static final int GRID_RES_HIGH = 64; // 64x64 native DH block resolution on T1-4 (1/2/4/8 blk/cell) & 32x32 T5-6!
+    private static final int GRID_RES_FAST = 32;  // Fast mode: 64x64 T1-2 / 32x32 T3-6
+    private static final int GRID_RES_HIGH = 64;  // Native 64x64 DH section resolution
+    private static final int GRID_RES_ULTRA = 128; // 2x2 stitched child DH sections (1/1/2/4/8 blk/cell)
+    private static final int GRID_RES_MAX = 256;   // 4x4 stitched child DH sections on T6 (caps at 8x8 blocks even at 9.2 km!)
     private static final int TIER1_RADIUS = 2; // 5x5 tiles of 64x64 = 320x320 blocks (~10 chunks radius)
     private static final int TIER2_RADIUS = 3; // 7x7 tiles of 128x128 = 896x896 blocks (~28 chunks radius)
     private static final int TIER3_RADIUS = 3; // 7x7 tiles of 256x256 = 1792x1792 blocks (~56 chunks radius)
@@ -84,8 +86,8 @@ public final class DistantHorizonsLodEngine {
     /// 0 = Off, 1 = Near (T1-2 ~448m), 2 = Med (T1-3 ~896m), 3 = Far (T1-4 ~1.8km), 4 = Ultra (T1-4 ~2.3km),
     /// 5 = 512ch (T1-5 ~4.6km / 576ch across), 6 = 8km (T1-6 ~9.2km / 512ch+ radius / 1152ch across)
     private volatile int dhRangeLevel = 2;
-    /// false = 16x16 Fast, true = 32x32 High Detail (4x denser surface grid)
-    private volatile boolean dhHighQuality = false;
+    /// 0 = Fast (64x64 T1-2 / 32x32 T3-6), 1 = Ultra (128x128 T2-3 / 64x64 T1,T4-6), 2 = Max <=8x8 (caps at 8x8 blocks at 9.2km!)
+    private volatile int dhQualityLevel = 1;
     private volatile int currentDim = Integer.MIN_VALUE;
     private volatile int centerBlockX = 0;
     private volatile int centerBlockZ = 0;
@@ -179,6 +181,7 @@ public final class DistantHorizonsLodEngine {
     // Coordinator-owned tile state + persistent encoded frame cache for instant warm/reconnect replay
     private final Map<Long, byte[]> cachedTileFrames = new ConcurrentHashMap<>();
     private final Map<Long, Integer> emittedTileHashes = new HashMap<>();
+    private final Map<Long, Integer> emittedTileGridRes = new HashMap<>();
     private final Map<Long, Long> emittedTileCutSig = new HashMap<>();
     private final Set<Long> partialRetriedTiles = new HashSet<>();
     private final Map<Long, Long> emptyRetryAfterMs = new HashMap<>();
@@ -207,30 +210,39 @@ public final class DistantHorizonsLodEngine {
     }
 
     public boolean isDhHighQuality() {
-        return dhHighQuality;
+        return dhQualityLevel >= 1;
+    }
+
+    public int getDhQualityLevel() {
+        return dhQualityLevel;
     }
 
     public void setDhEnabled(boolean enabled, LanWebSocketServer wsServer) {
-        setDhConfig(enabled ? Math.max(1, this.dhRangeLevel) : 0, this.dhHighQuality, wsServer);
+        setDhConfig(enabled ? Math.max(1, this.dhRangeLevel) : 0, this.dhQualityLevel, wsServer);
+    }
+
+    public synchronized void setDhConfig(int rangeLevel, boolean highQuality, LanWebSocketServer wsServer) {
+        setDhConfig(rangeLevel, highQuality ? 1 : 0, wsServer);
     }
 
     /**
      * Live configuration from `0x07 CAMERA_FOCUS` byte 23:
-     * - `rangeLevel`: 0=Off, 1=Near (T1-2), 2=Med (T1-3), 3=Far (T1-4), 4=Ultra (T1-4 Wide)
-     * - `highQuality`: false=16x16 Fast, true=32x32 High Detail
+     * - `rangeLevel` (bits 0..3): 0=Off, 1=Near, 2=Med, 3=Far, 4=Ultra, 5=512ch, 6=8km
+     * - `qualityLevel` (bits 4..5): 0=Fast, 1=Ultra (128x128 T2-3), 2=Max <=8x8 (256x256 T6, caps at 8x8 blocks at max range!)
      */
-    public synchronized void setDhConfig(int rangeLevel, boolean highQuality, LanWebSocketServer wsServer) {
+    public synchronized void setDhConfig(int rangeLevel, int qualityLevel, LanWebSocketServer wsServer) {
         int clampedRange = Math.max(0, Math.min(6, rangeLevel));
+        int clampedQuality = Math.max(0, Math.min(2, qualityLevel));
         boolean enabled = clampedRange > 0;
         boolean wasEnabled = this.dhEnabled;
-        // H2 fix: NEVER clobber dhHighQuality when DH is disabled (preserves warm High cache across Immersive exit!)
-        boolean qualityChanged = enabled && (this.dhHighQuality != highQuality);
+        // H2 fix: NEVER clobber dhQualityLevel when DH is disabled (preserves warm cache across Immersive exit!)
+        boolean qualityChanged = enabled && (this.dhQualityLevel != clampedQuality);
         boolean rangeChanged = enabled && (this.dhRangeLevel != clampedRange);
 
         this.dhEnabled = enabled;
         if (enabled) {
             this.dhRangeLevel = clampedRange;
-            this.dhHighQuality = highQuality;
+            this.dhQualityLevel = clampedQuality;
         }
 
         if (!enabled) {
@@ -248,6 +260,7 @@ public final class DistantHorizonsLodEngine {
                 cachedTileFrames.clear();
                 tileBorderCache.clear();
                 emittedTileHashes.clear();
+                emittedTileGridRes.clear();
                 emittedTileCutSig.clear();
                 partialRetriedTiles.clear();
                 emptyRetryAfterMs.clear();
@@ -670,7 +683,7 @@ public final class DistantHorizonsLodEngine {
         final int px = centerBlockX;
         final int pz = centerBlockZ;
         final int rangeLevel = prewarmOnly ? Math.max(2, dhRangeLevel) : dhRangeLevel;
-        final int gridRes = dhHighQuality ? GRID_RES_HIGH : GRID_RES_FAST;
+        final int qualityLevel = dhQualityLevel;
         final Set<Long> nearOcc = nearChunkOccupancy;
         final long nowMs = System.currentTimeMillis();
 
@@ -714,26 +727,26 @@ public final class DistantHorizonsLodEngine {
         int t5MaxZ = (t5Cz + TIER5_RADIUS_FLUSH + 1) * 1024;
 
         Set<Long> desiredKeys = new HashSet<>(384);
-        List<long[]> pendingWork = new ArrayList<>(384); // {tier, rx, rz, d2, cutSig}
+        List<long[]> pendingWork = new ArrayList<>(512); // {tier, rx, rz, d2, cutSig, pass, gridRes}
 
         // Keep every INTERIOR ring strictly rectangular (flush seams, zero corner holes); round only the OUTERMOST ring!
-        // S1 + P5 fix: pass exact inner box / nearOcc into collectRingTiles so interior-covered tiles skip early & moved cutouts rebuild!
-        collectRingTiles(dim, 1, t1Cx, t1Cz, TIER1_RADIUS, false, nearOcc, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, desiredKeys, pendingWork, nowMs, wsServer);
-        collectRingTiles(dim, 2, t2Cx, t2Cz, TIER2_RADIUS, rangeLevel == 1, nearOcc, t1MinX, t1MaxX, t1MinZ, t1MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
+        // S1 + P5 + #8 2-Pass Progressive Streaming: T1-2 full-res + T3-6 fast 32x32 preview stream first, then refine T3-6!
+        collectRingTiles(dim, 1, t1Cx, t1Cz, TIER1_RADIUS, false, nearOcc, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, qualityLevel, prewarmOnly, desiredKeys, pendingWork, nowMs, wsServer);
+        collectRingTiles(dim, 2, t2Cx, t2Cz, TIER2_RADIUS, rangeLevel == 1, nearOcc, t1MinX, t1MaxX, t1MinZ, t1MaxZ, qualityLevel, prewarmOnly, desiredKeys, pendingWork, nowMs, wsServer);
         if (rangeLevel >= 2) {
-            collectRingTiles(dim, 3, t3Cx, t3Cz, TIER3_RADIUS, rangeLevel == 2, nearOcc, t2MinX, t2MaxX, t2MinZ, t2MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
+            collectRingTiles(dim, 3, t3Cx, t3Cz, TIER3_RADIUS, rangeLevel == 2, nearOcc, t2MinX, t2MaxX, t2MinZ, t2MaxZ, qualityLevel, prewarmOnly, desiredKeys, pendingWork, nowMs, wsServer);
         }
         if (rangeLevel >= 3) {
             int t4Rad = (rangeLevel == 4) ? TIER4_RADIUS_ULTRA : TIER4_RADIUS_FAR;
             boolean t4Outer = (rangeLevel == 3 || rangeLevel == 4);
-            collectRingTiles(dim, 4, t4Cx, t4Cz, t4Rad, t4Outer, nearOcc, t3MinX, t3MaxX, t3MinZ, t3MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
+            collectRingTiles(dim, 4, t4Cx, t4Cz, t4Rad, t4Outer, nearOcc, t3MinX, t3MaxX, t3MinZ, t3MaxZ, qualityLevel, prewarmOnly, desiredKeys, pendingWork, nowMs, wsServer);
         }
         if (rangeLevel >= 5) {
             int t5Rad = (rangeLevel == 5) ? TIER5_RADIUS_512CH : TIER5_RADIUS_FLUSH;
-            collectRingTiles(dim, 5, t5Cx, t5Cz, t5Rad, rangeLevel == 5, nearOcc, t4MinX, t4MaxX, t4MinZ, t4MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
+            collectRingTiles(dim, 5, t5Cx, t5Cz, t5Rad, rangeLevel == 5, nearOcc, t4MinX, t4MaxX, t4MinZ, t4MaxZ, qualityLevel, prewarmOnly, desiredKeys, pendingWork, nowMs, wsServer);
         }
         if (rangeLevel >= 6) {
-            collectRingTiles(dim, 6, t6Cx, t6Cz, TIER6_RADIUS_8KM, true, nearOcc, t5MinX, t5MaxX, t5MinZ, t5MaxZ, desiredKeys, pendingWork, nowMs, wsServer);
+            collectRingTiles(dim, 6, t6Cx, t6Cz, TIER6_RADIUS_8KM, true, nearOcc, t5MinX, t5MaxX, t5MinZ, t5MaxZ, qualityLevel, prewarmOnly, desiredKeys, pendingWork, nowMs, wsServer);
         }
 
         // Evict out-of-range or old-dimension tiles immediately (`0x04` kind=1) + clean tileBorderCache (M1 fix!)
@@ -748,6 +761,7 @@ public final class DistantHorizonsLodEngine {
                 cachedTileFrames.remove(e.getKey());
                 tileBorderCache.remove(e.getKey());
                 emittedTileHashes.remove(e.getKey());
+                emittedTileGridRes.remove(e.getKey());
                 emittedTileCutSig.remove(e.getKey());
                 partialRetriedTiles.remove(e.getKey());
                 emptyRetryAfterMs.remove(e.getKey());
@@ -758,9 +772,10 @@ public final class DistantHorizonsLodEngine {
 
         if (pendingWork.isEmpty()) return;
 
-        // Sort strictly concentric outward: Tier 1 nearest first, then Tier 2..6
+        // 2-Pass Progressive order: Pass 0 (T1-2 full + T3-6 instant 32x32 horizon) FIRST, then Pass 1 (Ultra/Max refinement) outward!
         pendingWork.sort(Comparator
-                .comparingLong((long[] a) -> a[0])
+                .comparingLong((long[] a) -> a[5])
+                .thenComparingLong(a -> a[0])
                 .thenComparingLong(a -> a[3]));
 
         // Stream tiles as each finishes via CompletionService (zero head-of-line wave blocking!)
@@ -783,7 +798,7 @@ public final class DistantHorizonsLodEngine {
                         && wsServer != null
                         && wsServer.hasClients()
                         && dhRangeLevel == rangeLevel
-                        && (dhHighQuality ? GRID_RES_HIGH : GRID_RES_FAST) == gridRes;
+                        && dhQualityLevel == qualityLevel;
                 boolean prewarmActive = prewarmOnly && !dhEnabled;
                 if (!liveActive && !prewarmActive) {
                     break;
@@ -795,6 +810,7 @@ public final class DistantHorizonsLodEngine {
                     final int rx = (int) job[1];
                     final int rz = (int) job[2];
                     final long cutSig = job[4];
+                    final int tileGridRes = (int) job[6];
                     final long key = packTileKey(dim, tier, rx, rz);
                     final int innerMinX = (tier == 2) ? t1MinX : (tier == 3 ? t2MinX : (tier == 4 ? t3MinX : (tier == 5 ? t4MinX : (tier == 6 ? t5MinX : Integer.MAX_VALUE))));
                     final int innerMaxX = (tier == 2) ? t1MaxX : (tier == 3 ? t2MaxX : (tier == 4 ? t3MaxX : (tier == 5 ? t4MaxX : (tier == 6 ? t5MaxX : Integer.MIN_VALUE))));
@@ -808,10 +824,11 @@ public final class DistantHorizonsLodEngine {
                             return TileBuildResult.cancelled(key, dim, tier, rx, rz);
                         }
                         Object cache = getOrRefreshWorkerSoftCache(terrainRepo, waveDimEpoch);
-                        int tileGridRes = resolveGridRes(tier, gridRes == GRID_RES_HIGH);
-                        return buildRegionalTileMesh(
+                        TileBuildResult built = buildRegionalTileMesh(
                                 terrainRepo, fullDataProvider, level, cache, minHeight, dim, tier, rx, rz, tileGridRes,
                                 nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ, cutSig);
+                        built.gridRes = tileGridRes;
+                        return built;
                     });
                     activeFutures.add(fut);
                     inFlight++;
@@ -832,7 +849,14 @@ public final class DistantHorizonsLodEngine {
                 if (res == null || res.cancelled) continue;
 
                 if (res.frame != null) {
+                    // Progressive guard: never let a late fast Pass-0 preview overwrite an already-built higher-res tile!
+                    Integer curRes = emittedTileGridRes.get(res.key);
+                    Long curSig = emittedTileCutSig.get(res.key);
+                    if (curRes != null && curSig != null && curSig.longValue() == res.cutSig && curRes.intValue() > res.gridRes) {
+                        continue;
+                    }
                     emittedTileCutSig.put(res.key, res.cutSig);
+                    emittedTileGridRes.put(res.key, res.gridRes);
                     // H6 fix: if freshly fetched tile had <85% coverage (DH still generating), allow one 12s re-check!
                     if (res.partialCoverage && partialRetriedTiles.add(res.key)) {
                         emptyRetryAfterMs.put(res.key, System.currentTimeMillis() + 12000L);
@@ -870,6 +894,7 @@ public final class DistantHorizonsLodEngine {
                     }
                     cachedTileFrames.remove(res.key);
                     emittedTileHashes.remove(res.key);
+                    emittedTileGridRes.remove(res.key);
                     if (clientVisibleTiles.remove(res.key) && wsServer != null) {
                         wsServer.broadcast(encodeMeshUnload(1, res.dim, res.rx, res.tier, res.rz));
                     }
@@ -926,12 +951,15 @@ public final class DistantHorizonsLodEngine {
             int innerMaxX,
             int innerMinZ,
             int innerMaxZ,
+            int qualityLevel,
+            boolean prewarmOnly,
             Set<Long> desiredKeys,
             List<long[]> pendingWork,
             long nowMs,
             LanWebSocketServer wsServer) {
         int maxDistSq = radius * radius + 2;
         int tileBlocks = 64 << (tier - 1);
+        int targetRes = resolveGridRes(tier, qualityLevel);
         for (int drx = -radius; drx <= radius; drx++) {
             for (int drz = -radius; drz <= radius; drz++) {
                 int d2 = drx * drx + drz * drz;
@@ -948,6 +976,7 @@ public final class DistantHorizonsLodEngine {
                         && baseZ >= innerMinZ && (baseZ + tileBlocks) <= innerMaxZ) {
                     long fullCutSig = computeTileCutSignature(tier, rx, rz, tileBlocks, nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ);
                     emittedTileCutSig.put(key, fullCutSig);
+                    emittedTileGridRes.remove(key);
                     emptyRetryAfterMs.remove(key);
                     cachedTileFrames.remove(key);
                     emittedTileHashes.remove(key);
@@ -961,16 +990,30 @@ public final class DistantHorizonsLodEngine {
                 long cutSig = computeTileCutSignature(tier, rx, rz, tileBlocks, nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ);
 
                 Long prevSig = emittedTileCutSig.get(key);
+                Integer prevRes = emittedTileGridRes.get(key);
                 boolean cutChanged = (prevSig == null || prevSig.longValue() != cutSig);
                 if (cutChanged) {
                     emptyRetryAfterMs.remove(key);
-                    pendingWork.add(new long[] {tier, rx, rz, d2, cutSig});
+                    // #8 2-Pass Progressive LOD: T3-6 cold tiles in Ultra/Max emit an instant 32x32 Pass-0 preview first,
+                    // then seamlessly upgrade to full 64x64 / 128x128 / 256x256 in Pass 1!
+                    if (!prewarmOnly && qualityLevel >= 1 && tier >= 3 && prevRes == null && targetRes > GRID_RES_FAST) {
+                        pendingWork.add(new long[] {tier, rx, rz, d2, cutSig, 0, GRID_RES_FAST});
+                        pendingWork.add(new long[] {tier, rx, rz, d2, cutSig, 1, targetRes});
+                    } else {
+                        pendingWork.add(new long[] {tier, rx, rz, d2, cutSig, (tier <= 2 ? 0 : 1), targetRes});
+                    }
+                    continue;
+                }
+
+                // Finish Pass-1 refinement if an earlier wave only completed Pass-0 preview
+                if (prevRes != null && prevRes.intValue() < targetRes) {
+                    pendingWork.add(new long[] {tier, rx, rz, d2, cutSig, 1, targetRes});
                     continue;
                 }
 
                 Long retryAt = emptyRetryAfterMs.get(key);
                 if (retryAt != null && nowMs >= retryAt.longValue()) {
-                    pendingWork.add(new long[] {tier, rx, rz, d2, cutSig});
+                    pendingWork.add(new long[] {tier, rx, rz, d2, cutSig, 1, targetRes});
                 }
             }
         }
@@ -1106,6 +1149,7 @@ public final class DistantHorizonsLodEngine {
         tileBorderCache.clear();
         emittedTileCoords.clear();
         emittedTileHashes.clear();
+        emittedTileGridRes.clear();
         emittedTileCutSig.clear();
         partialRetriedTiles.clear();
         emptyRetryAfterMs.clear();
@@ -1126,6 +1170,7 @@ public final class DistantHorizonsLodEngine {
         final boolean cancelled;
         final boolean partialCoverage;
         final long cutSig;
+        int gridRes = 0;
 
         TileBuildResult(long key, int dim, int tier, int rx, int rz, byte[] frame, boolean fullyCulled, boolean cancelled, boolean partialCoverage, long cutSig) {
             this.key = key;
@@ -1870,10 +1915,117 @@ public final class DistantHorizonsLodEngine {
             byte[] subBlk,
             byte[] subTopTex,
             boolean[] subValid) {
+        // Ultra (128x128 = 2x2 child sections) & Max <=8x8 (256x256 = 4x4 child sections on T6):
+        // Stitch `subDiv x subDiv` child DH sections, seamlessly falling back per-subtile to parent `5 + tier`!
+        if (gridRes > GRID_RES_HIGH && tier >= 2) {
+            final int subDiv = gridRes / 64; // 2 for 128x128, 4 for 256x256
+            final int detailDelta = (subDiv == 4) ? 2 : 1;
+            if (5 + tier - detailDelta >= 6) {
+                int totalValid = 0;
+                int totalQueried = 0;
+                boolean anyRead = false;
+                int missingSubMask = 0;
+                final byte childDetail = (byte) (5 + tier - detailDelta);
+                final int parentSubSpan = 64 / subDiv; // 32 for 2x2, 16 for 4x4
+                for (int subZ = 0; subZ < subDiv; subZ++) {
+                    for (int subX = 0; subX < subDiv; subX++) {
+                        int gxOff = subX * 64;
+                        int gzOff = subZ * 64;
+                        int qMinX = baseX + gxOff * cell;
+                        int qMaxX = qMinX + 64 * cell;
+                        int qMinZ = baseZ + gzOff * cell;
+                        int qMaxZ = qMinZ + 64 * cell;
+                        if (qMinX >= innerMinX && qMaxX <= innerMaxX && qMinZ >= innerMinZ && qMaxZ <= innerMaxZ) {
+                            continue;
+                        }
+                        int[] qRes = sampleSingleCrsSection(
+                                fullDataProvider, level, tier, childDetail, rx * subDiv + subX, rz * subDiv + subZ,
+                                gridRes, cell, baseX, baseZ, gxOff, gzOff, 64, 64, 0, 0, 64,
+                                nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
+                                topY, bottomY, rgbGrid, skyGrid, blkGrid, topTexGrid, sideTexGrid, waterGrid, valid,
+                                subTopY, subRgb, subSky, subBlk, subTopTex, subValid);
+                        if (qRes == null) {
+                            missingSubMask |= (1 << (subZ * subDiv + subX));
+                        } else {
+                            totalValid += qRes[0];
+                            totalQueried += qRes[1];
+                            if (qRes[2] != 0) anyRead = true;
+                        }
+                    }
+                }
+                if (missingSubMask != 0) {
+                    for (int subZ = 0; subZ < subDiv; subZ++) {
+                        for (int subX = 0; subX < subDiv; subX++) {
+                            if ((missingSubMask & (1 << (subZ * subDiv + subX))) == 0) continue;
+                            int[] fRes = sampleSingleCrsSection(
+                                    fullDataProvider, level, tier, (byte) (5 + tier), rx, rz,
+                                    gridRes, cell, baseX, baseZ, subX * 64, subZ * 64, 64, 64,
+                                    subX * parentSubSpan, subZ * parentSubSpan, parentSubSpan,
+                                    nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
+                                    topY, bottomY, rgbGrid, skyGrid, blkGrid, topTexGrid, sideTexGrid, waterGrid, valid,
+                                    subTopY, subRgb, subSky, subBlk, subTopTex, subValid);
+                            if (fRes != null) {
+                                totalValid += fRes[0];
+                                totalQueried += fRes[1];
+                                if (fRes[2] != 0) anyRead = true;
+                            }
+                        }
+                    }
+                }
+                return anyRead ? new int[] {totalValid, totalQueried, 1} : null;
+            }
+        }
+
+        return sampleSingleCrsSection(
+                fullDataProvider, level, tier, (byte) (5 + tier), rx, rz,
+                gridRes, cell, baseX, baseZ, 0, 0, gridRes, gridRes, 0, 0, 64,
+                nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
+                topY, bottomY, rgbGrid, skyGrid, blkGrid, topTexGrid, sideTexGrid, waterGrid, valid,
+                subTopY, subRgb, subSky, subBlk, subTopTex, subValid);
+    }
+
+    private int[] sampleSingleCrsSection(
+            Object fullDataProvider,
+            Object level,
+            int tier,
+            byte detailLevel,
+            int secRx,
+            int secRz,
+            int gridRes,
+            int cell,
+            int baseX,
+            int baseZ,
+            int gxOffset,
+            int gzOffset,
+            int spanX,
+            int spanZ,
+            int srcOffsetX,
+            int srcOffsetZ,
+            int srcSpan,
+            Set<Long> nearOcc,
+            int innerMinX,
+            int innerMaxX,
+            int innerMinZ,
+            int innerMaxZ,
+            int[] topY,
+            int[] bottomY,
+            int[] rgbGrid,
+            byte[] skyGrid,
+            byte[] blkGrid,
+            byte[] topTexGrid,
+            byte[] sideTexGrid,
+            boolean[] waterGrid,
+            boolean[] valid,
+            int[] subTopY,
+            int[] subRgb,
+            byte[] subSky,
+            byte[] subBlk,
+            byte[] subTopTex,
+            boolean[] subValid) {
         Object ds = null;
         Object crs = null;
         try {
-            long secPos = ((Long) mDhSectionPosEncode.invoke(null, (byte) (5 + tier), rx, rz)).longValue();
+            long secPos = ((Long) mDhSectionPosEncode.invoke(null, detailLevel, secRx, secRz)).longValue();
             ds = mFullDataProviderGet.invoke(fullDataProvider, secPos);
             if (ds == null) return null;
 
@@ -1888,7 +2040,7 @@ public final class DistantHorizonsLodEngine {
             long[] arr = (long[]) mLongListElements.invoke(renderList);
             if (arr == null || listSize < 4096 * maxSlices) return new int[] {0, 0, 1};
 
-            // P3: Skip textures completely on T4-T6 (far beyond 175m texDropoff!) & pre-map palette with ZERO per-cell reflection!
+            // P3: Skip textures completely on T4-T6 (far beyond texDropoff!) & pre-map palette with ZERO per-cell reflection!
             byte[] texIdxArr = null;
             byte[] palTopSlots = null;
             byte[] palSideSlots = null;
@@ -1919,9 +2071,9 @@ public final class DistantHorizonsLodEngine {
                 }
             }
 
-            final int dsStep = 64 / gridRes;
+            final int dsStep = srcSpan / spanX; // 0 when upsampling parent fallback (srcSpan=32, spanX=64), 1 for 1:1, 2/4 for downsampling
             final int q0 = dsStep >> 2;
-            final int q1 = Math.min(dsStep - 1, Math.max(q0, dsStep - 1 - q0));
+            final int q1 = (dsStep >= 2) ? Math.min(dsStep - 1, Math.max(q0, dsStep - 1 - q0)) : 0;
             final boolean use2x2 = (dsStep >= 2 && q1 > q0);
             int validCount = 0;
             int queriedCells = 0;
@@ -1935,11 +2087,13 @@ public final class DistantHorizonsLodEngine {
             int[] tapSlice = new int[4];
             boolean[] tapWater = new boolean[4];
 
-            for (int gz = 0; gz < gridRes; gz++) {
+            for (int lz = 0; lz < spanZ; lz++) {
+                int gz = gzOffset + lz;
                 int wz = baseZ + gz * cell + (cell >> 1);
                 int cz = wz >> 4;
-                int baseRelZ = gz * dsStep;
-                for (int gx = 0; gx < gridRes; gx++) {
+                int baseRelZ = srcOffsetZ + ((dsStep > 0) ? (lz * dsStep) : ((lz * srcSpan) / spanZ));
+                for (int lx = 0; lx < spanX; lx++) {
+                    int gx = gxOffset + lx;
                     int wx = baseX + gx * cell + (cell >> 1);
                     if (wx >= innerMinX && wx < innerMaxX && wz >= innerMinZ && wz < innerMaxZ) {
                         continue;
@@ -1950,14 +2104,14 @@ public final class DistantHorizonsLodEngine {
                     }
                     queriedCells++;
 
-                    int baseRelX = gx * dsStep;
+                    int baseRelX = srcOffsetX + ((dsStep > 0) ? (lx * dsStep) : ((lx * srcSpan) / spanX));
                     int tapCount = 0;
                     int maxFootprintBlk = 0;
                     int taps = use2x2 ? 4 : 1;
 
                     for (int t = 0; t < taps; t++) {
-                        int relX = baseRelX + (use2x2 ? ((t & 1) == 0 ? q0 : q1) : (dsStep >> 1));
-                        int relZ = baseRelZ + (use2x2 ? ((t & 2) == 0 ? q0 : q1) : (dsStep >> 1));
+                        int relX = Math.min(63, baseRelX + (use2x2 ? ((t & 1) == 0 ? q0 : q1) : (dsStep >> 1)));
+                        int relZ = Math.min(63, baseRelZ + (use2x2 ? ((t & 2) == 0 ? q0 : q1) : (dsStep >> 1)));
                         int colBase = ((relX * 64) + relZ) * maxSlices;
 
                         int bestMaxY = Integer.MIN_VALUE;
@@ -2188,16 +2342,23 @@ public final class DistantHorizonsLodEngine {
     }
 
     /**
-     * Per-tier grid resolution matching desktop Distant Horizons (`maxHorizontalResolution = "BLOCK"`):
-     * - High (`64x64 Native DH`): Tiers 1-2 sample full native 64x64 DH sections (true 1-block & 2-block!),
-     *   Tiers 3-6 sample crisp 32x32 (8/16/32/64 blocks/cell) for zero-stutter 90 fps at 8km!
-     * - Fast (`32x32 Fast`): Tiers 1-3 sample 32x32, Tiers 4-6 sample 16x16.
+     * Per-tier grid resolution across all 3 DH LOD quality modes:
+     * - `0` Fast:       T1-2 = 64x64 (1/2 blk), T3-6 = 32x32 (8/16/32/64 blk)
+     * - `1` Ultra:      T1 = 64x64 (1 blk), T2-3 = 128x128 (1/2 blk), T4-6 = 64x64 (8/16/32 blk)
+     * - `2` Max <=8x8:  T1 = 64x64 (1 blk), T2 = 128x128 (1 blk), T3 = 128x128 (2 blk),
+     *                   T4 = 128x128 (4 blk), T5 = 128x128 (8 blk), T6 = 256x256 (8 blk — caps at 8x8 at 9.2 km!)
      */
-    private static int resolveGridRes(int tier, boolean highQuality) {
-        if (highQuality) {
-            return (tier <= 2) ? GRID_RES_HIGH : 32;
+    private static int resolveGridRes(int tier, int qualityLevel) {
+        if (qualityLevel >= 2) {
+            if (tier >= 6) return GRID_RES_MAX;
+            if (tier >= 2) return GRID_RES_ULTRA;
+            return GRID_RES_HIGH;
         }
-        return (tier >= 4) ? 16 : GRID_RES_FAST;
+        if (qualityLevel == 1) {
+            if (tier == 2 || tier == 3) return GRID_RES_ULTRA;
+            return GRID_RES_HIGH;
+        }
+        return (tier <= 2) ? GRID_RES_HIGH : GRID_RES_FAST;
     }
 
     /**
@@ -2247,15 +2408,13 @@ public final class DistantHorizonsLodEngine {
             byte[] idKind = new byte[mapSize];
             int[] idRgb = new int[mapSize];
 
-            final int dsStep = 64 / gridRes; // 4 for 16x16, 2 for 32x32
-            final int dsHalf = dsStep >> 1;
             int validCount = 0;
             int queriedCells = 0;
 
             for (int gz = 0; gz < gridRes; gz++) {
                 int wz = baseZ + gz * cell + (cell >> 1);
                 int cz = wz >> 4;
-                int relZ = gz * dsStep + dsHalf;
+                int relZ = Math.min(63, (gz * 64 + 32) / gridRes);
                 for (int gx = 0; gx < gridRes; gx++) {
                     int wx = baseX + gx * cell + (cell >> 1);
                     if (wx >= innerMinX && wx < innerMaxX && wz >= innerMinZ && wz < innerMaxZ) {
@@ -2267,7 +2426,7 @@ public final class DistantHorizonsLodEngine {
                     }
                     queriedCells++;
 
-                    int relX = gx * dsStep + dsHalf;
+                    int relX = Math.min(63, (gx * 64 + 32) / gridRes);
                     Object col = dataPoints[(relX << 6) | relZ];
                     if (col == null) continue;
                     int n = ((Integer) mLongListSize.invoke(col)).intValue();

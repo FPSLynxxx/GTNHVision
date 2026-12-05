@@ -1250,8 +1250,25 @@ final class WMStore: ObservableObject {
         presets = state.presets
         for (rawMode, snap) in state.modeSnapshots {
             if let mode = WMViewMode(rawValue: rawMode) {
-                modeSnapshots[mode] = snap
-                workspaceAnchors[mode] = snap.workspaceAnchor.simd
+                var migratedSnap = snap
+                if mode == .tabletop && snap.workspaceAnchor.simd.z < 0.0 {
+                    // Auto-migrate legacy far-back (z = -0.26) anchor from the old 2.0m volume to front-center close reach
+                    migratedSnap.workspaceAnchor = WMVEC3(WMLayoutEngine.defaultTabletopAnchor)
+                    for i in migratedSnap.windows.indices where migratedSnap.windows[i].presentation == .floating {
+                        let half = migratedSnap.windows[i].halfSizeMeters(globalScale: CGFloat(migratedSnap.globalUIScale))
+                        if migratedSnap.windows[i].kind == .tabletop && migratedSnap.windows[i].dock == nil {
+                            migratedSnap.windows[i].position = WMWindowKind.tabletop.defaultSpawnPosition(for: .tabletop)
+                        } else {
+                            migratedSnap.windows[i].position = WMLayoutEngine.clampPosition(
+                                migratedSnap.windows[i].position,
+                                halfSize: half,
+                                mode: .tabletop
+                            )
+                        }
+                    }
+                }
+                modeSnapshots[mode] = migratedSnap
+                workspaceAnchors[mode] = migratedSnap.workspaceAnchor.simd
             }
         }
         if let activeSnap = modeSnapshots[activeMode] {

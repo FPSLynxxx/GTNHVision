@@ -29,9 +29,8 @@ struct WMGuiMakerView: View {
     @State private var thresholdPercent: Double = 20.0
     @State private var thresholdSpawnBeacon: Bool = true
 
-    // Confirmation targets
-    @State private var pendingDeleteDashboard: CustomDashboardSpec? = nil
-    @State private var pendingDeleteWidget: (dashId: String, widget: DashboardWidget)? = nil
+    // Inline delete confirmation state (avoids broken stacked `.confirmationDialog` on visionOS)
+    @State private var confirmDeleteDashboardId: String? = nil
 
     private static let cardRadius: CGFloat = 16
 
@@ -47,35 +46,6 @@ struct WMGuiMakerView: View {
                 }
             }
             .padding(20)
-        }
-        .confirmationDialog(
-            "Delete Custom GUI \"\(pendingDeleteDashboard?.title ?? "")\"?",
-            isPresented: Binding(get: { pendingDeleteDashboard != nil }, set: { if !$0 { pendingDeleteDashboard = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete GUI", role: .destructive) {
-                if let target = pendingDeleteDashboard {
-                    dashboardStore.deleteDashboard(id: target.id)
-                    wm.showToast("Deleted GUI \"\(target.title)\"", canUndo: false)
-                }
-                pendingDeleteDashboard = nil
-            }
-            Button("Cancel", role: .cancel) { pendingDeleteDashboard = nil }
-        } message: {
-            Text("This permanently deletes this custom GUI and its widget configuration.")
-        }
-        .confirmationDialog(
-            "Delete Widget \"\(pendingDeleteWidget?.widget.label ?? "")\"?",
-            isPresented: Binding(get: { pendingDeleteWidget != nil }, set: { if !$0 { pendingDeleteWidget = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Widget", role: .destructive) {
-                if let target = pendingDeleteWidget {
-                    dashboardStore.removeWidget(from: target.dashId, widgetId: target.widget.id)
-                }
-                pendingDeleteWidget = nil
-            }
-            Button("Cancel", role: .cancel) { pendingDeleteWidget = nil }
         }
     }
 
@@ -167,14 +137,35 @@ struct WMGuiMakerView: View {
                         .hoverEffect(.highlight)
                         .help("Spawn \"\(dash.title)\" as a floating spatial window")
 
-                        WMHigIconButton(systemImage: "pencil", label: "Rename \(dash.title)", tint: Color.secondary.opacity(0.14)) {
-                            dashboardStore.activeDashboardId = dash.id
-                            renameGuiDraft = dash.title
-                            isRenamingGui = true
-                        }
+                        if confirmDeleteDashboardId == dash.id {
+                            Button("Delete", role: .destructive) {
+                                let title = dash.title
+                                let boundWindowIds = wm.windows.filter { $0.payload.dashboardId == dash.id }.map(\.id)
+                                for wid in boundWindowIds {
+                                    wm.close(id: wid)
+                                }
+                                dashboardStore.deleteDashboard(id: dash.id)
+                                confirmDeleteDashboardId = nil
+                                wm.showToast("Deleted GUI \"\(title)\"", canUndo: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .tint(Color.red)
+                            .frame(minHeight: 44)
 
-                        WMHigIconButton(systemImage: "trash", label: "Delete \(dash.title)", tint: Color.red.opacity(0.16), role: .destructive) {
-                            pendingDeleteDashboard = dash
+                            WMHigIconButton(systemImage: "xmark", label: "Cancel Delete", tint: Color.secondary.opacity(0.16)) {
+                                confirmDeleteDashboardId = nil
+                            }
+                        } else {
+                            WMHigIconButton(systemImage: "pencil", label: "Rename \(dash.title)", tint: Color.secondary.opacity(0.14)) {
+                                dashboardStore.activeDashboardId = dash.id
+                                renameGuiDraft = dash.title
+                                isRenamingGui = true
+                            }
+
+                            WMHigIconButton(systemImage: "trash", label: "Delete \(dash.title)", tint: Color.red.opacity(0.16), role: .destructive) {
+                                confirmDeleteDashboardId = dash.id
+                            }
                         }
                     }
                 }
@@ -487,7 +478,8 @@ struct WMGuiMakerView: View {
                         }
 
                         WMHigIconButton(systemImage: "trash", label: "Delete \(w.label)", tint: Color.red.opacity(0.16), role: .destructive) {
-                            pendingDeleteWidget = (dash.id, w)
+                            dashboardStore.removeWidget(from: dash.id, widgetId: w.id)
+                            wm.showToast("Removed \"\(w.label)\"", canUndo: false)
                         }
                     }
                     .padding(12)

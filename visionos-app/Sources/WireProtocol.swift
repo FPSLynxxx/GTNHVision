@@ -64,6 +64,23 @@ enum XRayFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Phase 3 Distant Horizons LOD mesh detail quality (packed into bits 4..5 of `0x07` byte 23).
+enum DhQualityPreset: UInt8, CaseIterable, Identifiable {
+    case fast = 0      // 64x64 T1-2 (1/2 blk), 32x32 T3-6 (8/16/32/64 blk)
+    case ultra = 1     // 128x128 T2-3 (1/2 blk), 64x64 T1,T4-6 (1/8/16/32 blk)
+    case max8x8 = 2    // 128x128 T2-5 + 256x256 T6 (1/1/2/4/8/8 blk — caps at 8x8 blocks even at 9.2 km!)
+
+    var id: UInt8 { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .fast: return "Fast"
+        case .ultra: return "Ultra"
+        case .max8x8: return "Max ≤8×8"
+        }
+    }
+}
+
 /// Phase 3 Distant Horizons multi-ring far-field range presets (packed into low nibble of `0x07` byte 23).
 enum DhDistancePreset: UInt8, CaseIterable, Identifiable {
     case off = 0
@@ -184,10 +201,16 @@ struct DhLodKey: Hashable {
 /// - `position` (offset 0: Float3), `color` (offset 12: IEC 2.2 linear RGBA8 -> `.uchar4Normalized`)
 /// - `uv0` (offset 16: Half2 `u = blockLight (0..1)`, `v = texTileId (0..255)` or `-1.0` water sentinel)
 /// - `uv1` (offset 20: Half2 tile-local block `(u, v)` repeating 1.0/block across greedy quads; exact for integers <= 2048)
+/// Tightly packed 36-byte vertex layout for `StockDhLod` / `StockDhLodFar`:
+/// - `position` (offset 0: Float3), `normal` (offset 12: Float3 cardinal unit face normal for live sun lighting!)
+/// - `color` (offset 24: RGBA8 linear sRGB), `uv0` (offset 28: Half2 `blockLight`, `texTileId` / `-1` water), `uv1` (offset 32: Half2 local UV)
 struct StockDhLodVertex {
     var px: Float
     var py: Float
     var pz: Float
+    var nx: Float
+    var ny: Float
+    var nz: Float
     var colorRGBA: UInt32
     var u0: Float16
     var v0: Float16
@@ -558,6 +581,9 @@ enum WireDecoder {
 
                 // Exact vanilla Minecraft directional face shading (UP=1.0, DOWN=0.5, NS=0.8, EW=0.6)
                 let dirShades: [Float] = [1.0, 0.5, 0.8, 0.8, 0.6, 0.6]
+                let dirNormals: [(Float, Float, Float)] = [
+                    (0, 1, 0), (0, -1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)
+                ]
                 let lut = dhSrgbToLinearByte
 
                 var off = 21
@@ -610,8 +636,10 @@ enum WireDecoder {
                         v1Val = Float16(-Int(iy))
                     }
 
+                    let nVec = dirNormals[normalIdx]
                     vertices.append(StockDhLodVertex(
                         px: fx, py: fy, pz: fz,
+                        nx: nVec.0, ny: nVec.1, nz: nVec.2,
                         colorRGBA: packedColor,
                         u0: Float16(blkNorm),
                         v0: isWater ? Float16(-1.0) : Float16(texTileId),
@@ -655,8 +683,12 @@ enum WireDecoder {
                 let bLin = UInt32(lut[Int((rgba >> 16) & 0xFF)])
                 let aByte = (rgba >> 24) & 0xFF
                 let packedColor = rLin | (gLin << 8) | (bLin << 16) | (aByte << 24)
+                let nx = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self).littleEndian)
+                let ny = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 16, as: UInt32.self).littleEndian)
+                let nz = Float(bitPattern: raw.loadUnaligned(fromByteOffset: offset + 20, as: UInt32.self).littleEndian)
                 vertices.append(StockDhLodVertex(
                     px: px, py: py, pz: pz,
+                    nx: nx, ny: ny, nz: nz,
                     colorRGBA: packedColor,
                     u0: 0, v0: 0, u1: 0, v1: 0
                 ))

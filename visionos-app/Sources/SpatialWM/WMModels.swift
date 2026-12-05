@@ -87,12 +87,12 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
         switch mode {
         case .tabletop:
             switch self {
-            case .tabletop: return SIMD3<Float>(0.0, -0.22, 0.14)
-            case .waila: return SIMD3<Float>(0.58, 0.10, 0.0)
-            case .alerts: return SIMD3<Float>(0.58, -0.22, 0.0)
-            case .dashboards: return SIMD3<Float>(0.0, 0.22, 0.02)
-            case .environment: return SIMD3<Float>(-0.56, 0.10, 0.0)
-            case .custom: return SIMD3<Float>(-0.56, -0.20, 0.04)
+            case .tabletop: return SIMD3<Float>(0.0, -0.06, 0.08)
+            case .waila: return SIMD3<Float>(0.44, 0.08, 0.02)
+            case .alerts: return SIMD3<Float>(0.44, -0.18, 0.02)
+            case .dashboards: return SIMD3<Float>(0.0, 0.24, -0.02)
+            case .environment: return SIMD3<Float>(-0.44, 0.08, 0.02)
+            case .custom: return SIMD3<Float>(-0.44, -0.18, 0.02)
             }
         case .immersive:
             switch self {

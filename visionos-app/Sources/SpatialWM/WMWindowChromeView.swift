@@ -78,7 +78,6 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isEditingName: Bool = false
     @State private var draftName: String = ""
-    @State private var showDeleteConfirm: Bool = false
 
     var body: some View {
         if window.presentation == .statusBar {
@@ -135,17 +134,6 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
         }
         .glassBackgroundEffect(in: shape)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isEditingName)
-        .simultaneousGesture(TapGesture().onEnded { onFocus() })
-        .confirmationDialog(
-            "Delete \"\(window.displayTitle)\"?",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Window", role: .destructive) { onClose() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This removes the popped-out window from the workspace (you can still undo it from the Control Hub).")
-        }
     }
 
     /// Calm, spacious `64 pt` title bar maintaining `≥60 pt` center-to-center spacing (`44 pt` targets + `16 pt` gaps).
@@ -237,6 +225,8 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                     }
                 }
             }
+            .contentShape(Rectangle())
+            .onTapGesture { onFocus() }
 
             Spacer(minLength: 8)
 
@@ -255,14 +245,9 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                     systemImage: "xmark",
                     label: window.isPopOutInstance ? "Delete \(window.displayTitle)" : "Close \(window.displayTitle)",
                     tint: Color.red.opacity(0.18),
-                    role: .destructive
-                ) {
-                    if window.isPopOutInstance || window.payload.isLockedWaila {
-                        showDeleteConfirm = true
-                    } else {
-                        onClose()
-                    }
-                }
+                    role: .destructive,
+                    action: onClose
+                )
             }
         }
         .padding(.horizontal, 18)

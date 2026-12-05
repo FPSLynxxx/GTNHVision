@@ -33,13 +33,14 @@ private struct StockMinecraftVertex {
     ]
 }
 
-/// 24-byte `LowLevelMesh` layout bindings for `StockDhLodVertex` (defined in `WireProtocol.swift`).
+/// 36-byte `LowLevelMesh` layout bindings for `StockDhLodVertex` (defined in `WireProtocol.swift`).
 extension StockDhLodVertex {
     static let vertexAttributes: [LowLevelMesh.Attribute] = [
         .init(semantic: .position, format: .float3, offset: 0),
-        .init(semantic: .color, format: .uchar4Normalized, offset: 12),
-        .init(semantic: .uv0, format: .half2, offset: 16),
-        .init(semantic: .uv1, format: .half2, offset: 20)
+        .init(semantic: .normal, format: .float3, offset: 12),
+        .init(semantic: .color, format: .uchar4Normalized, offset: 24),
+        .init(semantic: .uv0, format: .half2, offset: 28),
+        .init(semantic: .uv1, format: .half2, offset: 32)
     ]
 
     static let vertexLayouts: [LowLevelMesh.Layout] = [
@@ -132,8 +133,10 @@ final class SceneManager: ObservableObject {
             UserDefaults.standard.set(companionCrosshairWailaSync, forKey: "gtnh.companion.crosshairWaila")
         }
     }
-    /// Tracks whether the detachable native 2D Companion Side-Window (`CompanionWindow`) is currently open in Shared Space.
+    /// Tracks whether the detachable native 2D Control Hub (`ControlHub`) is currently open in Shared Space.
     @Published var isCompanionWindowOpen: Bool = false
+    /// Prevents async `openWindow(id: "ControlHub")` races from spawning duplicate Control Hubs on launch.
+    var isControlHubOpenRequested: Bool = false
     @Published var isTabletopOpen: Bool = false
     @Published var isControlPanelOpen: Bool = false
     @Published var isInspectorWindowOpen: Bool = false
@@ -163,11 +166,16 @@ final class SceneManager: ObservableObject {
             updateDhFogRange()
         }
     }
-    /// Distant Horizons LOD mesh detail quality (`false` = 32x32 Fast, `true` = 64x64 Native DH).
-    @Published var dhHighQuality: Bool = true {
+    /// Distant Horizons LOD mesh detail quality (`fast`, `ultra`, or `max8x8` capping at 8×8 blocks even at 9.2 km).
+    @Published var dhQualityPreset: DhQualityPreset = .ultra {
         didSet {
-            UserDefaults.standard.set(dhHighQuality, forKey: "gtnh.dh.highQuality")
+            UserDefaults.standard.set(Int(dhQualityPreset.rawValue), forKey: "gtnh.dh.qualityPreset")
+            UserDefaults.standard.set(dhQualityPreset != .fast, forKey: "gtnh.dh.highQuality")
         }
+    }
+    var dhHighQuality: Bool {
+        get { dhQualityPreset != .fast }
+        set { dhQualityPreset = newValue ? .ultra : .fast }
     }
     /// Live toggle for Distant Horizons horizon & valley fog (`StockDhLod.fogEnabled`, zero re-meshing!).
     @Published var dhFogEnabled: Bool = true {
@@ -247,7 +255,7 @@ final class SceneManager: ObservableObject {
 
     func activeDhWireFlags(immersive: Bool) -> UInt8 {
         guard immersive, dhLodEnabled, dhDistancePreset != .off else { return 0 }
-        return (dhDistancePreset.rawValue & 0x0F) | (dhHighQuality ? 0x10 : 0x00)
+        return (dhDistancePreset.rawValue & 0x0F) | ((dhQualityPreset.rawValue & 0x03) << 4)
     }
     /// Active Phase 3 Distant Horizons regional LOD tile count (for HUD / Perf Overlay).
     private(set) var activeDhTileCount: Int = 0
@@ -523,6 +531,7 @@ final class SceneManager: ObservableObject {
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
     private var hasFinishedShaderLoad: Bool = false
     private var lastDhFogCenter: SIMD3<Float> = .zero
+    private var lastAppliedNearFogEnabled: Bool = false
     private var lastAppliedHeightFogY: Int = -9999
     private var lastAtlasBlitSubmitTime: CFTimeInterval = 0
     private var pendingAtlasBlitWorkItem: DispatchWorkItem? = nil
@@ -671,8 +680,11 @@ final class SceneManager: ObservableObject {
             dhDistancePreset = savedPreset
             dhLodEnabled = (savedPreset != .off)
         }
-        if ud.object(forKey: "gtnh.dh.highQuality") != nil {
-            dhHighQuality = ud.bool(forKey: "gtnh.dh.highQuality")
+        if ud.object(forKey: "gtnh.dh.qualityPreset") != nil,
+           let savedQ = DhQualityPreset(rawValue: UInt8(clamping: ud.integer(forKey: "gtnh.dh.qualityPreset"))) {
+            dhQualityPreset = savedQ
+        } else if ud.object(forKey: "gtnh.dh.highQuality") != nil {
+            dhQualityPreset = ud.bool(forKey: "gtnh.dh.highQuality") ? .ultra : .fast
         }
         if ud.object(forKey: "gtnh.dh.fogEnabled") != nil {
             dhFogEnabled = ud.bool(forKey: "gtnh.dh.fogEnabled")
@@ -1189,6 +1201,9 @@ final class SceneManager: ObservableObject {
         }
         // Tabletop Diorama mode NEVER shows far-field DH rings (keeps physical room clean!)
         dhLodRoot.isEnabled = false
+        if lastAppliedNearFogEnabled {
+            updateDhFogRange()
+        }
     }
 
     func attachToImmersive() {
@@ -1196,6 +1211,9 @@ final class SceneManager: ObservableObject {
             immersiveContainer.addChild(worldRoot)
         }
         dhLodRoot.isEnabled = dhLodEnabled && xrayFilter == .off
+        if lastAppliedNearFogEnabled != dhFogEnabled {
+            updateDhFogRange()
+        }
     }
 
     func resetWorldOriginLock() {
@@ -1828,12 +1846,30 @@ final class SceneManager: ObservableObject {
             stockDhLodFarShader = dhlFar
         }
         rebindAllDhRingMaterials()
+        if isImmersiveOpen && dhFogEnabled {
+            if var opq = stockOpaqueShader {
+                try? opq.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
+                stockOpaqueShader = opq
+            }
+            if var cut = stockCutoutShader {
+                try? cut.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
+                stockCutoutShader = cut
+            }
+            if var trn = stockTranslucentShader {
+                try? trn.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
+                stockTranslucentShader = trn
+            }
+            rebindMaterialsOnLoadedEntities()
+        }
     }
 
     func updateDhFogRange() {
         let start = dhDistancePreset.fogStartMeters
         let end = dhDistancePreset.fogEndMeters
         let enabledVal: Float = dhFogEnabled ? 1.0 : 0.0
+        let nearFogOn = isImmersiveOpen && dhFogEnabled
+        let nearFogVal: Float = nearFogOn ? 1.0 : 0.0
+        lastAppliedNearFogEnabled = nearFogOn
         if var dhl = stockDhLodShader {
             try? dhl.setParameter(name: "fogStart", value: .float(start))
             try? dhl.setParameter(name: "fogEnd", value: .float(end))
@@ -1847,6 +1883,27 @@ final class SceneManager: ObservableObject {
             stockDhLodFarShader = dhlFar
         }
         rebindAllDhRingMaterials()
+        if isStockShaderReady {
+            if var opq = stockOpaqueShader {
+                try? opq.setParameter(name: "fogStart", value: .float(start))
+                try? opq.setParameter(name: "fogEnd", value: .float(end))
+                try? opq.setParameter(name: "fogEnabled", value: .float(nearFogVal))
+                stockOpaqueShader = opq
+            }
+            if var cut = stockCutoutShader {
+                try? cut.setParameter(name: "fogStart", value: .float(start))
+                try? cut.setParameter(name: "fogEnd", value: .float(end))
+                try? cut.setParameter(name: "fogEnabled", value: .float(nearFogVal))
+                stockCutoutShader = cut
+            }
+            if var trn = stockTranslucentShader {
+                try? trn.setParameter(name: "fogStart", value: .float(start))
+                try? trn.setParameter(name: "fogEnd", value: .float(end))
+                try? trn.setParameter(name: "fogEnabled", value: .float(nearFogVal))
+                stockTranslucentShader = trn
+            }
+            rebindMaterialsOnLoadedEntities()
+        }
     }
 
     private func updateDhHeightFogBaseY() {
@@ -1957,22 +2014,82 @@ final class SceneManager: ObservableObject {
         let atlasSizeVec = SIMD2<Float>(Float(max(1, atlasWidthPx > 0 ? atlasWidthPx : 2048)),
                                         Float(max(1, atlasHeightPx > 0 ? atlasHeightPx : 2048)))
         if isStockShaderReady {
+            // Compute shared sky/fog/sun parameters once so Tier 0 near chunks & Tier 1-6 DH rings share one seamless atmosphere!
+            let skyBucket = Int(round(ticks / 1500.0)) % 16
+            let skyBucketTicks = Float(skyBucket) * 1500.0
+            let fogColor = SkyDomeBuilder.horizonColor(forTicks: skyBucketTicks, weather: weather, dimension: currentDimension)
+            let solarAngle = (skyBucketTicks / 24000.0) * Float.pi * 2.0
+            let sunElev = sin(solarAngle)
+            let dayF = Float(min(max((sunElev + 0.12) / 0.42, 0.0), 1.0))
+            let duskF = Float(max(0.0, 1.0 - abs(sunElev) / 0.34))
+            let weatherDim: Float = weather == .storm ? 0.25 : (weather == .rain || weather == .snow ? 0.50 : 1.0)
+            let sunDir: SIMD3<Float> = {
+                if currentDimension != 0 { return simd_normalize(SIMD3<Float>(0.25, 0.92, 0.28)) }
+                let activeElev = sunElev >= -0.05 ? max(sunElev, 0.12) : max(-sunElev, 0.22)
+                let activeCos = sunElev >= -0.05 ? cos(solarAngle) : -cos(solarAngle)
+                return simd_normalize(SIMD3<Float>(activeCos, activeElev, 0.18))
+            }()
+            let sunWarmTint: UIColor = {
+                if currentDimension == -1 { return UIColor(red: 1.06, green: 0.96, blue: 0.90, alpha: 1.0) }
+                if currentDimension != 0 { return UIColor(red: 1.02, green: 1.02, blue: 1.06, alpha: 1.0) }
+                let wR = CGFloat(1.00 + dayF * 0.08 + duskF * 0.10 * weatherDim)
+                let wG = CGFloat(1.00 + dayF * 0.04 - duskF * 0.04 * weatherDim)
+                let wB = CGFloat(1.04 - dayF * 0.08 - duskF * 0.14 * weatherDim)
+                return UIColor(red: wR, green: wG, blue: wB, alpha: 1.0)
+            }()
+            let skyBounceTint: UIColor = {
+                if currentDimension == -1 { return UIColor(red: 0.90, green: 0.80, blue: 0.78, alpha: 1.0) }
+                if currentDimension != 0 { return UIColor(red: 0.90, green: 0.90, blue: 0.96, alpha: 1.0) }
+                let sR = CGFloat(0.86 - duskF * 0.04 * weatherDim)
+                let sG = CGFloat(0.91 - duskF * 0.02 * weatherDim)
+                let sB = CGFloat(1.04 + dayF * 0.03)
+                return UIColor(red: sR, green: sG, blue: sB, alpha: 1.0)
+            }()
+            let waterSpecColor: UIColor = {
+                if currentDimension == -1 { return UIColor(red: 1.0, green: 0.60, blue: 0.30, alpha: 1.0) }
+                let spR = CGFloat(0.82 + dayF * 0.18 + duskF * 0.18)
+                let spG = CGFloat(0.88 + dayF * 0.08 - duskF * 0.12)
+                let spB = CGFloat(1.00 - dayF * 0.14 - duskF * 0.34)
+                return UIColor(red: min(1.0, spR), green: min(1.0, max(0.55, spG)), blue: min(1.0, max(0.35, spB)), alpha: 1.0)
+            }()
+            let waterSpecStrength: Float = currentDimension == 0
+                ? ((0.18 + dayF * 0.42 + duskF * 0.35) * weatherDim)
+                : 0.15
+            let nearFogOn = isImmersiveOpen && dhFogEnabled
+            let nearFogVal: Float = nearFogOn ? 1.0 : 0.0
+            lastAppliedNearFogEnabled = nearFogOn
+
             if var opq = stockOpaqueShader {
                 if let tex = atlasTexture { try? opq.setParameter(name: "atlasTex", value: .textureResource(tex)) }
                 try? opq.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? opq.setParameter(name: "dayTint", value: .color(dayTint))
+                try? opq.setParameter(name: "fogColor", value: .color(fogColor))
+                try? opq.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
+                try? opq.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
+                try? opq.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
+                try? opq.setParameter(name: "fogEnabled", value: .float(nearFogVal))
                 stockOpaqueShader = opq
             }
             if var cut = stockCutoutShader {
                 if let tex = atlasTexture { try? cut.setParameter(name: "atlasTex", value: .textureResource(tex)) }
                 try? cut.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? cut.setParameter(name: "dayTint", value: .color(dayTint))
+                try? cut.setParameter(name: "fogColor", value: .color(fogColor))
+                try? cut.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
+                try? cut.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
+                try? cut.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
+                try? cut.setParameter(name: "fogEnabled", value: .float(nearFogVal))
                 stockCutoutShader = cut
             }
             if var trn = stockTranslucentShader {
                 if let tex = atlasTexture { try? trn.setParameter(name: "atlasTex", value: .textureResource(tex)) }
                 try? trn.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? trn.setParameter(name: "dayTint", value: .color(dayTint))
+                try? trn.setParameter(name: "fogColor", value: .color(fogColor))
+                try? trn.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
+                try? trn.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
+                try? trn.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
+                try? trn.setParameter(name: "fogEnabled", value: .float(nearFogVal))
                 stockTranslucentShader = trn
             }
             if var emi = stockEmissiveShader {
@@ -1986,11 +2103,7 @@ final class SceneManager: ObservableObject {
                 try? gho.setParameter(name: "dayTint", value: .color(dayTint))
                 stockGhostShader = gho
             }
-            // Dedicated DH day/night tint (true dark moonlit night 0.18..0.36 so distant lava/factory lights glow!)
-            // + exact SkyDomeBuilder horizon color match for the same 1500-tick solar bucket (zero horizon seam!).
-            let skyBucket = Int(round(ticks / 1500.0)) % 16
-            let skyBucketTicks = Float(skyBucket) * 1500.0
-            let fogColor = SkyDomeBuilder.horizonColor(forTicks: skyBucketTicks, weather: weather, dimension: currentDimension)
+            // Dedicated DH day/night tint (calibrated cleanly to near chunks while keeping dark moonlit night so lava/factories glow!)
             let dhDayTint: UIColor = {
                 if currentDimension == -1 {
                     return UIColor(red: 0.96, green: 0.86, blue: 0.82, alpha: 1.0)
@@ -1998,17 +2111,15 @@ final class SceneManager: ObservableObject {
                 if currentDimension == 1 || currentDimension < -1 {
                     return UIColor(red: 0.85, green: 0.88, blue: 0.96, alpha: 1.0)
                 }
-                let angle = (skyBucketTicks / 24000.0) * Float.pi * 2.0
-                let sunElev = sin(angle)
-                let dayF = CGFloat(min(max((sunElev + 0.12) / 0.42, 0.0), 1.0))
-                let duskF = CGFloat(max(0.0, 1.0 - abs(sunElev) / 0.34))
+                let dayCg = CGFloat(dayF)
+                let duskCg = CGFloat(duskF)
                 let overcast: CGFloat = weather == .storm ? 0.28 : (weather == .rain || weather == .snow ? 0.16 : 0.0)
-                var r = 0.18 + dayF * 0.82
-                var g = 0.22 + dayF * 0.78
-                var b = 0.36 + dayF * 0.64
-                r = r + (0.95 - r) * duskF * 0.60
-                g = g + (0.68 - g) * duskF * 0.60
-                b = b + (0.48 - b) * duskF * 0.60
+                var r = 0.20 + dayCg * 0.80
+                var g = 0.24 + dayCg * 0.76
+                var b = 0.38 + dayCg * 0.62
+                r = r + (0.95 - r) * duskCg * 0.60
+                g = g + (0.68 - g) * duskCg * 0.60
+                b = b + (0.48 - b) * duskCg * 0.60
                 r *= (1.0 - overcast * 0.85)
                 g *= (1.0 - overcast * 0.80)
                 b *= (1.0 - overcast * 0.65)
@@ -2037,6 +2148,11 @@ final class SceneManager: ObservableObject {
                 try? dhl.setParameter(name: "heightFogBaseY", value: .float(heightFogBaseY))
                 try? dhl.setParameter(name: "heightFogStrength", value: .float(heightFogStrength))
                 try? dhl.setParameter(name: "fogEnabled", value: .float(fogEnabledVal))
+                try? dhl.setParameter(name: "sunDir", value: .simd3Float(sunDir))
+                try? dhl.setParameter(name: "sunWarmTint", value: .color(sunWarmTint))
+                try? dhl.setParameter(name: "skyBounceTint", value: .color(skyBounceTint))
+                try? dhl.setParameter(name: "waterSpecColor", value: .color(waterSpecColor))
+                try? dhl.setParameter(name: "waterSpecStrength", value: .float(waterSpecStrength))
                 stockDhLodShader = dhl
             }
             if var dhlFar = stockDhLodFarShader {
@@ -2049,6 +2165,9 @@ final class SceneManager: ObservableObject {
                 try? dhlFar.setParameter(name: "heightFogBaseY", value: .float(heightFogBaseY))
                 try? dhlFar.setParameter(name: "heightFogStrength", value: .float(heightFogStrength))
                 try? dhlFar.setParameter(name: "fogEnabled", value: .float(fogEnabledVal))
+                try? dhlFar.setParameter(name: "sunDir", value: .simd3Float(sunDir))
+                try? dhlFar.setParameter(name: "sunWarmTint", value: .color(sunWarmTint))
+                try? dhlFar.setParameter(name: "skyBounceTint", value: .color(skyBounceTint))
                 stockDhLodFarShader = dhlFar
             }
             rebindAllDhRingMaterials()

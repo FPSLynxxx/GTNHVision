@@ -33,7 +33,8 @@ enum WMLayoutEngine {
     static let separationGapXMeters: Float = 0.068
     static let separationGapYMeters: Float = 0.074
 
-    static let defaultTabletopAnchor = SIMD3<Float>(0, 0.24, -0.26)
+    /// Front-center anchor inside the compact `1.35 × 0.95 × 0.90 m` TabletopVolume (~1.15–1.25 m comfortable arm's reach).
+    static let defaultTabletopAnchor = SIMD3<Float>(0, 0.02, 0.16)
     static let defaultImmersiveAnchor = SIMD3<Float>(0, -0.05, 1.48)
 
     // MARK: - Cylindrical Orbital Workspace Projection
@@ -92,14 +93,14 @@ enum WMLayoutEngine {
         return (finalPos, facingRotation(from: finalPos, toward: pivotPos))
     }
 
-    /// Computes a clamped Tabletop workspace pose facing the viewer seated at `(0, y, +1.40m)`.
+    /// Computes a clamped Tabletop workspace pose facing the viewer seated at `(0, y, +1.15m)`.
     static func tabletopWorkspacePose(proposedPos: SIMD3<Float>) -> (position: SIMD3<Float>, orientation: simd_quatf) {
         let finalPos = SIMD3<Float>(
-            min(max(proposedPos.x, -0.85), 0.85),
-            min(max(proposedPos.y, -0.28), 0.56),
-            min(max(proposedPos.z, -0.65), 0.45)
+            min(max(proposedPos.x, -0.55), 0.55),
+            min(max(proposedPos.y, -0.24), 0.32),
+            min(max(proposedPos.z, -0.28), 0.34)
         )
-        let viewerPos = SIMD3<Float>(0, finalPos.y, 1.40)
+        let viewerPos = SIMD3<Float>(0, finalPos.y, 1.15)
         return (finalPos, facingRotation(from: finalPos, toward: viewerPos))
     }
 
@@ -172,13 +173,13 @@ enum WMLayoutEngine {
     static func clampPosition(_ pos: SIMD3<Float>, halfSize: SIMD2<Float>, mode: WMViewMode) -> SIMD3<Float> {
         switch mode {
         case .tabletop:
-            let maxArc: Float = 1.65
-            let maxY: Float = max(0.32, 0.62 - halfSize.y)
-            let minY: Float = -0.34
+            let maxArc: Float = 0.95
+            let maxY: Float = max(0.24, 0.42 - halfSize.y)
+            let minY: Float = -0.28
             return SIMD3<Float>(
                 min(max(pos.x, -maxArc), maxArc),
                 min(max(pos.y, minY), maxY),
-                min(max(pos.z, -0.45), 0.45)
+                min(max(pos.z, -0.28), 0.28)
             )
         case .immersive:
             let maxArc: Float = orbitRadiusMeters * 2.35

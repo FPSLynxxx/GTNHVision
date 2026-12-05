@@ -304,7 +304,10 @@ struct ImmersiveWorldView: View {
                 }
             }
             wm.onSummonControlHub = {
-                openWindow(id: "ControlHub")
+                if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
+                    sceneManager.isControlHubOpenRequested = true
+                    openWindow(id: "ControlHub")
+                }
             }
             wm.onExitImmersiveToTabletop = {
                 Task { @MainActor in

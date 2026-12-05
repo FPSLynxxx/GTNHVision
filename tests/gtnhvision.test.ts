@@ -690,29 +690,32 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(previewHtml).toContain("function autoTidy(");
   });
 
-  test("XROS ControlHub uses native visionOS glass and Tabletop spawns close-low with SpatialWM workspace behind & above", () => {
+  test("XROS ControlHub uses native visionOS glass and Tabletop volume + SpatialWM workspace spawn close & reachable", () => {
+    const appSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "GTNHVisionApp.swift"), "utf8");
+    const dioramaSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
     const hubSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMControlHubView.swift"), "utf8");
     const inspectorSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "InspectorCardView.swift"), "utf8");
-    const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
     const layoutSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMLayoutEngine.swift"), "utf8");
+    const storeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMStore.swift"), "utf8");
 
     expect(hubSwift).toContain(".ornament(attachmentAnchor: .scene(.leading)");
     expect(inspectorSwift).toContain("Color.black.opacity(0.32)");
 
-    const worldMatch = smSwift.match(/defaultTabletopWorldOffset\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
-    const uiMatch = layoutSwift.match(/defaultTabletopAnchor\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
-    expect(worldMatch).not.toBeNull();
-    expect(uiMatch).not.toBeNull();
+    // Compact Tabletop volume keeps front-center workspace & trailing ControlHub within comfortable arm's reach (~1.1-1.4m)
+    const sizeMatch = appSwift.match(/\.defaultSize\(width:\s*([0-9.]+),\s*height:\s*([0-9.]+),\s*depth:\s*([0-9.]+)/);
+    expect(sizeMatch).not.toBeNull();
+    expect(parseFloat(sizeMatch![1])).toBeLessThanOrEqual(1.5);
+    expect(parseFloat(sizeMatch![3])).toBeLessThanOrEqual(1.0);
 
-    const worldY = parseFloat(worldMatch![2]);
-    const worldZ = parseFloat(worldMatch![3]);
-    const uiY = parseFloat(uiMatch![2]);
+    const uiMatch = layoutSwift.match(/defaultTabletopAnchor\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
+    expect(uiMatch).not.toBeNull();
     const uiZ = parseFloat(uiMatch![3]);
-    // Tabletop close & low (down 1-2ft from HMD), UI + Interaction Pill behind (-Z) and above (+Y)
-    expect(worldY).toBeLessThanOrEqual(-0.30);
-    expect(worldZ).toBeGreaterThanOrEqual(0.30);
-    expect(uiY).toBeGreaterThan(worldY + 0.40);
-    expect(uiZ).toBeLessThan(worldZ - 0.40);
+    expect(uiZ).toBeGreaterThanOrEqual(0.10);
+
+    expect(dioramaSwift).toContain("windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 1.0)");
+    expect(dioramaSwift).toContain(".ornament(attachmentAnchor: .scene(.bottomFront)");
+    expect(dioramaSwift).toContain("isControlHubOpenRequested");
+    expect(storeSwift).toContain("snap.workspaceAnchor.simd.z < 0.0");
   });
 
   test("Immersive defaults to Skybox with topmost Companion compositing & Phase 3 Distant Horizons multi-ring LOD pipeline", () => {
@@ -773,10 +776,14 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(wireSwift).toContain("case ultra = 4");
     expect(smSwift).toContain("func activeDhWireFlags");
     expect(smSwift).toContain("func updateDhFogRange");
+    expect(wireSwift).toContain("enum DhQualityPreset");
+    expect(wireSwift).toContain("case max8x8 = 2");
     expect(cpSwift).toContain("Distant Horizons Range");
     expect(cpSwift).toContain("LOD Detail Quality");
-    expect(cpSwift).toContain("64×64 Native DH");
+    expect(cpSwift).toContain("DhQualityPreset.allCases");
     expect(dhJava).toContain("GRID_RES_HIGH = 64");
+    expect(dhJava).toContain("GRID_RES_ULTRA = 128");
+    expect(dhJava).toContain("GRID_RES_MAX = 256");
     expect(dhJava).toContain("TIER4_RADIUS_ULTRA");
     expect(dhJava).toContain("public synchronized void setDhConfig");
     expect(dhJava).toContain("private static int resolveGridRes");
@@ -849,7 +856,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(bridgeSwift).toContain("installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("func installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("semantic: .raw");
-    expect(smSwift).toContain(".init(semantic: .uv1, format: .half2, offset: 20)");
+    expect(smSwift).toContain(".init(semantic: .normal, format: .float3, offset: 12)");
+    expect(smSwift).toContain(".init(semantic: .uv1, format: .half2, offset: 32)");
 
     // Placement-only orbit (no continuous head-follow jitter), DH Horizon Fog toggle, full-tier High Res & 1Hz stall fixes
     const winEntSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMRig.swift"), "utf8");
@@ -864,7 +872,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(cpSwift).toContain("DH Horizon Fog");
     expect(dhJava).toContain("configEpoch");
     expect(dhJava).toContain("lastDhAtlasFlushMs");
-    expect(dhJava).toMatch(/if \(highQuality\)\s*\{\s*return \(tier <= 2\) \? GRID_RES_HIGH : 32;/);
+    expect(dhJava).toMatch(/if \(tier >= 6\) return GRID_RES_MAX;/);
+    expect(dhJava).toContain("sampleSingleCrsSection");
     expect(dhJava).toContain("TIER5_RADIUS_512CH");
     expect(dhJava).toContain("TIER6_RADIUS_8KM");
     expect(wireSwift).toContain("case mega512 = 5");
@@ -893,6 +902,14 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(smSwift).toContain("nonisolated private static func packLowLevelStockBuffers");
     expect(smSwift).toContain("useUInt16 ? .uint16 : .uint32");
     expect(usda).toContain("WaterFresnel");
+    // Upgrades #2 (Directional Sun + Sky Bounce), #4 (Animated Shimmering Water + Sun Glint), #6 (Near-to-DH Fog), #8 (2-Pass Progressive)
+    expect(usda).toContain("SunDirTint");
+    expect(usda).toContain("WaterAnimatedColor");
+    expect(usda).toContain("ND_time_float");
+    expect(usda).toContain("ND_normal_vector3");
+    expect(dhJava).toContain("emittedTileGridRes");
+    expect(smSwift).toContain("waterSpecStrength");
+    expect(smSwift).toContain("sunWarmTint");
   });
 
   test("StockMinecraftMaterials.usda shader graph integrity (all connections stay intra-material & use proven MaterialX 1.38 nodes)", () => {
@@ -902,6 +919,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
       "ND_geomcolor_color3",
       "ND_texcoord_vector2",
       "ND_position_vector3",
+      "ND_normal_vector3",
+      "ND_time_float",
       "ND_image_color4",
       "ND_separate2_vector2",
       "ND_separate3_vector3",
@@ -1042,10 +1061,13 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(layout).toContain("chromeOutsetXMeters");
     expect(layout).toContain("chromeOutsetBottomMeters");
     expect(layout).toContain("separationGapXMeters");
-    // 6. Delete confirmations & zero-sidescroll vertical scrolling
-    expect(chrome).toContain(".confirmationDialog(");
-    expect(hub).toContain(".confirmationDialog(");
+    // 6. Reliable visionOS delete/close UX (zero broken stacked `.confirmationDialog`!) & anti-occlusion raycast
+    expect(chrome).not.toContain(".confirmationDialog(");
+    expect(hub).not.toContain(".confirmationDialog(");
+    expect(hub).toContain("confirmDeletePresetId");
     expect(hub).toContain("ScrollView(.vertical)");
+    expect(rig).toContain("targetOcclusionFactor");
+    expect(rig).toContain("ModelSortGroup(depthPass: .postPass)");
     // 7. Suggestions #2–#7 wired in Swift SpatialWM
     expect(combined).toContain("func matchDockedNeighborHeight(");
     expect(combined).toContain("var syncDockedResize");
@@ -1060,7 +1082,9 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     const guiMaker = readFileSync(join(wmDir, "WMGuiMakerView.swift"), "utf8");
     expect(guiMaker).toContain("dashboardStore.addWidget(");
     expect(guiMaker).toContain("wm.popOutDashboard(");
-    expect(guiMaker).toContain(".confirmationDialog(");
+    expect(guiMaker).not.toContain(".confirmationDialog(");
+    expect(guiMaker).toContain("confirmDeleteDashboardId");
+    expect(guiMaker).toContain("dashboardStore.removeWidget(");
     expect(guiMaker).toContain("ScrollView(.vertical)");
 
     // 8. Wave 1 & Wave 2 Mix-and-Match Custom GUI telemetry (Drawers, Super Chests, Battery Buffers, Totals, Chains, Alarms)

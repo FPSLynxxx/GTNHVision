@@ -56,8 +56,7 @@ struct WMControlHubView: View {
     @State private var presetRenameDraft: String = ""
     @State private var renamingWindowId: String? = nil
     @State private var windowRenameDraft: String = ""
-    @State private var pendingDeleteWindow: WMWindow? = nil
-    @State private var pendingDeletePreset: WMPreset? = nil
+    @State private var confirmDeletePresetId: String? = nil
     @State private var renamingGroupId: String? = nil
     @State private var groupRenameDraft: String = ""
 
@@ -123,32 +122,6 @@ struct WMControlHubView: View {
         // Apple HIG visionOS Pattern #2: Bottom Persistent Workspace Toolbar Ornament
         .ornament(attachmentAnchor: .scene(.bottom), contentAlignment: .top) {
             bottomToolbarOrnament
-        }
-        .confirmationDialog(
-            "Delete \"\(pendingDeleteWindow?.displayTitle ?? "Window")\"?",
-            isPresented: Binding(get: { pendingDeleteWindow != nil }, set: { if !$0 { pendingDeleteWindow = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Window", role: .destructive) {
-                if let target = pendingDeleteWindow { wm.close(id: target.id) }
-                pendingDeleteWindow = nil
-            }
-            Button("Cancel", role: .cancel) { pendingDeleteWindow = nil }
-        } message: {
-            Text("This removes the window from the current workspace. You can restore it via Undo.")
-        }
-        .confirmationDialog(
-            "Delete Preset \"\(pendingDeletePreset?.name ?? "")\"?",
-            isPresented: Binding(get: { pendingDeletePreset != nil }, set: { if !$0 { pendingDeletePreset = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Preset", role: .destructive) {
-                if let target = pendingDeletePreset { wm.deletePreset(id: target.id) }
-                pendingDeletePreset = nil
-            }
-            Button("Cancel", role: .cancel) { pendingDeletePreset = nil }
-        } message: {
-            Text("This permanently deletes the saved preset.")
         }
     }
 
@@ -714,11 +687,7 @@ struct WMControlHubView: View {
                     tint: Color.red.opacity(0.16),
                     role: .destructive
                 ) {
-                    if win.isPopOutInstance || win.payload.isLockedWaila {
-                        pendingDeleteWindow = win
-                    } else {
-                        wm.close(id: win.id)
-                    }
+                    wm.close(id: win.id)
                 }
             }
         }
@@ -795,22 +764,41 @@ struct WMControlHubView: View {
                                 .contentShape(.hoverEffect, Capsule())
                                 .hoverEffect(.highlight)
 
-                                WMHigIconButton(
-                                    systemImage: "pencil",
-                                    label: "Rename \(preset.name)",
-                                    tint: Color.secondary.opacity(0.14)
-                                ) {
-                                    presetRenameDraft = preset.name
-                                    renamingPresetId = preset.id
-                                }
+                                if confirmDeletePresetId == preset.id {
+                                    Button("Delete", role: .destructive) {
+                                        wm.deletePreset(id: preset.id)
+                                        confirmDeletePresetId = nil
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .buttonBorderShape(.capsule)
+                                    .tint(Color.red)
+                                    .frame(minHeight: 44)
 
-                                WMHigIconButton(
-                                    systemImage: "trash",
-                                    label: "Delete \(preset.name)",
-                                    tint: Color.red.opacity(0.16),
-                                    role: .destructive
-                                ) {
-                                    pendingDeletePreset = preset
+                                    WMHigIconButton(
+                                        systemImage: "xmark",
+                                        label: "Cancel Delete",
+                                        tint: Color.secondary.opacity(0.16)
+                                    ) {
+                                        confirmDeletePresetId = nil
+                                    }
+                                } else {
+                                    WMHigIconButton(
+                                        systemImage: "pencil",
+                                        label: "Rename \(preset.name)",
+                                        tint: Color.secondary.opacity(0.14)
+                                    ) {
+                                        presetRenameDraft = preset.name
+                                        renamingPresetId = preset.id
+                                    }
+
+                                    WMHigIconButton(
+                                        systemImage: "trash",
+                                        label: "Delete \(preset.name)",
+                                        tint: Color.red.opacity(0.16),
+                                        role: .destructive
+                                    ) {
+                                        confirmDeletePresetId = preset.id
+                                    }
                                 }
                             }
                         }
