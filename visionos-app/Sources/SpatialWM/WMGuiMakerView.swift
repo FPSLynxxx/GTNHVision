@@ -485,7 +485,7 @@ struct WMGuiMakerView: View {
                             id: editId,
                             kind: draftKind,
                             label: finalLabel.isEmpty ? fallbackLabel : finalLabel,
-                            subtitle: editingOriginalWidget?.subtitle,
+                            subtitle: editingOriginalWidget?.subtitle ?? "",
                             accent: draftAccent,
                             colSpan: draftColSpan,
                             source: source,
