@@ -63,7 +63,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
 
     var defaultSizePt: CGSize {
         switch self {
-        case .tabletop: return CGSize(width: 360, height: 56)
+        case .tabletop: return CGSize(width: 580, height: 320)
         case .waila: return CGSize(width: 492, height: 340)
         case .alerts: return CGSize(width: 424, height: 350)
         case .dashboards: return CGSize(width: 468, height: 460)
@@ -88,11 +88,11 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
         case .tabletop:
             switch self {
             case .tabletop: return SIMD3<Float>(0.0, 0.02, 0.0)
-            case .waila: return SIMD3<Float>(0.56, 0.22, 0.0)
-            case .alerts: return SIMD3<Float>(0.56, -0.22, 0.0)
-            case .environment: return SIMD3<Float>(-0.56, 0.22, 0.0)
-            case .dashboards: return SIMD3<Float>(-0.56, -0.25, 0.0)
-            case .custom: return SIMD3<Float>(-0.56, -0.25, 0.0)
+            case .waila: return SIMD3<Float>(0.47, 0.22, 0.0)
+            case .alerts: return SIMD3<Float>(0.47, -0.22, 0.0)
+            case .environment: return SIMD3<Float>(-0.47, 0.22, 0.0)
+            case .dashboards: return SIMD3<Float>(-0.47, -0.24, 0.0)
+            case .custom: return SIMD3<Float>(-0.47, -0.24, 0.0)
             }
         case .immersive:
             switch self {
@@ -520,7 +520,7 @@ struct WMPreset: Identifiable, Equatable, Codable {
 
 /// Versioned root persistence document written atomically to disk.
 struct WMPersistedStateV2: Equatable, Codable {
-    static let currentSchemaVersion = 3
+    static let currentSchemaVersion = 4
 
     var schemaVersion: Int = currentSchemaVersion
     var activeMode: WMViewMode = .tabletop

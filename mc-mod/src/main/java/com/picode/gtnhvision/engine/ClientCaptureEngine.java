@@ -1243,7 +1243,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             continue; // Buried flush against a solid wall -> eliminates glass-on-solid Z-clipping!
                         }
                         Material nm = nb.getMaterial();
-                        if (block.getMaterial() == Material.leaves) {
+                        if (block != null && block.getMaterial() == Material.leaves) {
                             if (nm == Material.leaves) {
                                 continue; // Cull interior Fancy leaf-to-leaf faces (-60-80% forest tris & cutout overdraw!)
                             }

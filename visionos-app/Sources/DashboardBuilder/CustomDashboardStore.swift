@@ -208,6 +208,18 @@ final class CustomDashboardStore: ObservableObject {
         triggeredWidgetBeacons = nextBeacons
     }
 
+    /// Lightweight background WAILA thumbnail refresh (`onValidateResult`): updates the image cache and snapshot
+    /// WITHOUT mutating `@Published recentInspectedBlocks` (prevents 1 Hz tray self-shuffling & app-wide redraws!).
+    func recordWailaThumbnailRefresh(_ result: InspectResult) {
+        let key = "\(result.x),\(result.y),\(result.z)"
+        if let b64 = result.wailaImage, !b64.isEmpty {
+            WMImageCache.shared.store(base64: b64, forKey: "dash_waila_\(key)")
+        }
+        if blockSnapshots[key] != nil || blockSnapshots.count < maxBlockSnapshots {
+            blockSnapshots[key] = result.strippingWailaImage()
+        }
+    }
+
     func recordBlockInspect(_ result: InspectResult) {
         let key = "\(result.x),\(result.y),\(result.z)"
         if blockSnapshots.count >= maxBlockSnapshots && blockSnapshots[key] == nil,
@@ -675,8 +687,8 @@ final class CustomDashboardStore: ObservableObject {
         case .fluidLevel:
             primary = pct.map { String(format: "%.1f%%", $0) } ?? "—"
             let fn = labelHint.isEmpty ? "Fluid" : labelHint
-            let safeStored = storedTotal.isFinite ? Int64(clamping: Int64(min(max(storedTotal, 0), Double(Int64.max - 1024)))) : 0
-            let safeCap = capTotal.isFinite ? Int64(clamping: Int64(min(max(capTotal, 0), Double(Int64.max - 1024)))) : 0
+            let safeStored = storedTotal.isFinite ? Int64(min(max(storedTotal, 0), 9.0e18)) : 0
+            let safeCap = capTotal.isFinite ? Int64(min(max(capTotal, 0), 9.0e18)) : 0
             secondary = capTotal > 0
                 ? "\(Self.formatCompactLiters(safeStored)) / \(Self.formatCompactLiters(safeCap)) \(fn)"
                 : "\(blocks.count) tanks"

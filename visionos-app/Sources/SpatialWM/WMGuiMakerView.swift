@@ -208,6 +208,8 @@ struct WMGuiMakerView: View {
                 }
                 .pickerStyle(.menu)
                 .onChange(of: draftKind) { _, next in
+                    // Do not clobber an existing widget's custom width/source when loading it into the composer!
+                    if let orig = editingOriginalWidget, orig.kind == next { return }
                     draftColSpan = next.defaultColSpan
                     switch next {
                     case .wailaThumbnail, .productionChain:

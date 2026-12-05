@@ -1383,10 +1383,11 @@ final class WMStore: ObservableObject {
                             if case .worldPinned = migratedSnap.windows[i].presentation {
                                 migratedSnap.windows[i].presentation = .floating
                             }
-                        } else if migratedSnap.windows[i].kind == .dashboards {
+                        } else if migratedSnap.windows[i].dock == nil {
                             let p = migratedSnap.windows[i].position
-                            if abs(p.x) < 0.15 && abs(p.y - 0.24) < 0.08 {
-                                migratedSnap.windows[i].position = WMWindowKind.dashboards.defaultSpawnPosition(for: .tabletop)
+                            if (migratedSnap.windows[i].kind == .dashboards && abs(p.x) < 0.15 && abs(p.y - 0.24) < 0.08)
+                                || abs(p.x) > 0.50 {
+                                migratedSnap.windows[i].position = migratedSnap.windows[i].kind.defaultSpawnPosition(for: .tabletop)
                             }
                         }
                         if migratedSnap.windows[i].presentation == .floating {

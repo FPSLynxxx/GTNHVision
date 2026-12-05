@@ -116,7 +116,8 @@ struct DioramaView: View {
                 }
             }
         } update: { _, attachments in
-            if !sceneManager.isImmersiveOpen && !sceneManager.isTransitioningSpace {
+            if !sceneManager.isImmersiveOpen && !sceneManager.isTransitioningSpace
+                && sceneManager.worldRoot.parent !== sceneManager.dioramaContainer {
                 sceneManager.attachToDiorama()
             }
             if let sun = rs.tabletopSun {
@@ -190,7 +191,8 @@ struct DioramaView: View {
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
-                let hasOpenDash = wm.visibleWindows.contains { $0.kind == .dashboards }
+                let hasVisibleDash = wm.visibleWindows.contains { $0.kind == .dashboards }
+                let hasOpenDash = hasVisibleDash
                     || sceneManager.isCompanionWindowOpen
                     || dashboardStore.hasActiveAlertBeaconRules
                 if hasOpenDash {
@@ -199,7 +201,9 @@ struct DioramaView: View {
                     if !assigned.isEmpty {
                         bridge.sendWidgetPoll(coords: assigned)
                     }
-                    dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
+                    if hasVisibleDash {
+                        dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
+                    }
                 }
                 wm.pollNextLiveWaila(using: bridge)
             }
@@ -217,7 +221,7 @@ struct DioramaView: View {
             }
             bridge.onValidateResult = { result in
                 wm.applyLiveWailaUpdate(result)
-                dashboardStore.recordBlockInspect(result)
+                dashboardStore.recordWailaThumbnailRefresh(result)
             }
             bridge.onConnected = {
                 wm.validateLockedWindows(using: bridge)

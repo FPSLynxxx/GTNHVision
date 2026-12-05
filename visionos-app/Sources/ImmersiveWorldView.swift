@@ -321,10 +321,11 @@ struct ImmersiveWorldView: View {
                 Task { @MainActor in
                     defer { sceneManager.isTransitioningSpace = false }
                     sceneManager.isIntentionalImmersiveDismiss = true
-                    await dismissImmersiveSpace()
                     if !sceneManager.isTabletopOpen {
+                        sceneManager.isTabletopOpen = true
                         openWindow(id: "TabletopVolume")
                     }
+                    await dismissImmersiveSpace()
                 }
             }
             bridge.onInspectResult = { result in
@@ -332,7 +333,8 @@ struct ImmersiveWorldView: View {
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
-                let hasOpenDash = wm.visibleWindows.contains { $0.kind == .dashboards }
+                let hasVisibleDash = wm.visibleWindows.contains { $0.kind == .dashboards }
+                let hasOpenDash = hasVisibleDash
                     || sceneManager.isCompanionWindowOpen
                     || dashboardStore.hasActiveAlertBeaconRules
                 if hasOpenDash {
@@ -341,7 +343,9 @@ struct ImmersiveWorldView: View {
                     if !assigned.isEmpty {
                         bridge.sendWidgetPoll(coords: assigned)
                     }
-                    dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
+                    if hasVisibleDash {
+                        dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
+                    }
                 }
                 wm.pollNextLiveWaila(using: bridge)
             }
@@ -359,7 +363,7 @@ struct ImmersiveWorldView: View {
             }
             bridge.onValidateResult = { result in
                 wm.applyLiveWailaUpdate(result)
-                dashboardStore.recordBlockInspect(result)
+                dashboardStore.recordWailaThumbnailRefresh(result)
             }
             bridge.onConnected = {
                 wm.validateLockedWindows(using: bridge)
@@ -577,7 +581,8 @@ struct ImmersiveWorldView: View {
             rs.headAnchorTask = nil
             rs.skyLoadTask?.cancel()
             rs.skyLoadTask = nil
-            rs.arSession.stop()
+            let sessionToStop = rs.arSession
+            Task { sessionToStop.stop() }
             rs.frameSub?.cancel()
             rs.frameSub = nil
             windowRig.teardown()

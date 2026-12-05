@@ -156,7 +156,7 @@ public final class WailaNbtPoller {
                 unavailable = true;
                 return false;
             }
-            Class<?> iMsgCls = Class.forName("cpw.mods.fml.common.network.simpleimpl.IMessage");
+            Class<?> iMsgCls = Class.forName("mcp.mobius.waila.network.IWailaMessage");
             mSendToServer = wailaWrapper.getClass().getMethod("sendToServer", iMsgCls);
 
             Class<?> reqCls = Class.forName("mcp.mobius.waila.network.Message0x01TERequest");

@@ -113,66 +113,31 @@ final class DhRingMeshPool {
         let vCount = vertices.count
         guard vCount > 0, indexCount > 0 else { return nil }
         let wantUInt16 = (vCount <= 65_535)
+        let vertexBytes = vCount * MemoryLayout<StockDhLodVertex>.stride
+        let quadCount = UInt32(vCount / 4)
 
-        let entry: RingEntry
+        // FAST IN-PLACE POOL REUSE: only when an existing MeshResource already has valid parts & sufficient capacity!
         if let existing = pools[ringKey],
            existing.vertexCapacity >= vCount,
            existing.indexCapacity >= indexCount,
            existing.useUInt16 == wantUInt16 {
-            entry = existing
-        } else {
-            // Allocate with 1.4x geometric headroom so streaming tiles into a quadrant rarely reallocates!
-            let capV = wantUInt16
-                ? min(65_535, max(4096, Int(Double(vCount) * 1.4)))
-                : max(8192, Int(Double(vCount) * 1.4))
-            let capI = max(indexCount, Int(Double(indexCount) * 1.4))
-            let desc = LowLevelMesh.Descriptor(
-                vertexCapacity: capV,
-                vertexAttributes: StockDhLodVertex.vertexAttributes,
-                vertexLayouts: StockDhLodVertex.vertexLayouts,
-                indexCapacity: capI,
-                indexType: wantUInt16 ? .uint16 : .uint32
-            )
-            let gen = poolGeneration
-            guard let llm = try? LowLevelMesh(descriptor: desc),
-                  let res = try? await MeshResource(from: llm) else {
-                return nil
-            }
-            guard gen == poolGeneration else { return nil }
-            let created = RingEntry(
-                mesh: llm,
-                resource: res,
-                vertexCapacity: capV,
-                indexCapacity: capI,
-                useUInt16: wantUInt16
-            )
-            pools[ringKey] = created
-            entry = created
-        }
-
-        let vertexBytes = vCount * MemoryLayout<StockDhLodVertex>.stride
-        let quadCount = UInt32(vCount / 4)
-
-        // FAST GPU PATH: Zero-realloc Metal blit + GPU compute quad-index generation!
-        // Allocates a per-upload shared staging buffer so concurrent ring builds never overwrite an in-flight blit!
-        if isPureCompactQuads,
-           quadCount > 0,
-           Int(quadCount) * 6 == indexCount,
-           let dev = device,
-           let queue = commandQueue,
-           let pipe = wantUInt16 ? quadIdx16Pipeline : quadIdx32Pipeline,
-           let cmdBuf = queue.makeCommandBuffer() {
-            let stageOpt: MTLBuffer? = vertices.withUnsafeBytes { src in
-                guard let base = src.baseAddress else { return nil }
-                return dev.makeBuffer(bytes: base, length: vertexBytes, options: .storageModeShared)
-            }
-            if let stage = stageOpt {
-                let dstVertBuf = entry.mesh.replace(bufferIndex: 0, using: cmdBuf)
-                if let blit = cmdBuf.makeBlitCommandEncoder() {
+            if isPureCompactQuads,
+               quadCount > 0,
+               Int(quadCount) * 6 == indexCount,
+               let dev = device,
+               let queue = commandQueue,
+               let pipe = wantUInt16 ? quadIdx16Pipeline : quadIdx32Pipeline,
+               let cmdBuf = queue.makeCommandBuffer() {
+                let stageOpt: MTLBuffer? = vertices.withUnsafeBytes { src in
+                    guard let base = src.baseAddress else { return nil }
+                    return dev.makeBuffer(bytes: base, length: vertexBytes, options: .storageModeShared)
+                }
+                if let stage = stageOpt, let blit = cmdBuf.makeBlitCommandEncoder() {
+                    let dstVertBuf = existing.mesh.replace(bufferIndex: 0, using: cmdBuf)
                     blit.copy(from: stage, sourceOffset: 0, to: dstVertBuf, destinationOffset: 0, size: vertexBytes)
                     blit.endEncoding()
-                    let dstIdxBuf = entry.mesh.replaceIndices(using: cmdBuf)
                     if let enc = cmdBuf.makeComputeCommandEncoder() {
+                        let dstIdxBuf = existing.mesh.replaceIndices(using: cmdBuf)
                         enc.setComputePipelineState(pipe)
                         enc.setBuffer(dstIdxBuf, offset: 0, index: 0)
                         var qCount = quadCount
@@ -184,7 +149,7 @@ final class DhRingMeshPool {
                             threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1)
                         )
                         enc.endEncoding()
-                        entry.mesh.parts.replaceAll([
+                        existing.mesh.parts.replaceAll([
                             LowLevelMesh.Part(
                                 indexCount: indexCount,
                                 topology: .triangle,
@@ -192,14 +157,80 @@ final class DhRingMeshPool {
                             )
                         ])
                         cmdBuf.commit()
-                        return entry.resource
+                        return existing.resource
+                    } else {
+                        cmdBuf.commit()
                     }
                 }
             }
+
+            fillCpuBuffers(
+                mesh: existing.mesh,
+                vertices: vertices,
+                vertexBytes: vertexBytes,
+                indices16: indices16,
+                indices32: indices32,
+                indexCount: indexCount,
+                wantUInt16: wantUInt16,
+                isPureCompactQuads: isPureCompactQuads,
+                quadCount: quadCount,
+                bounds: bounds
+            )
+            return existing.resource
         }
 
-        // Fallback (legacy v1 indexed tiles or Simulator without Metal): still reuses the pooled LowLevelMesh in-place!
-        entry.mesh.withUnsafeMutableBytes(bufferIndex: 0) { raw in
+        // INITIAL / GROWTH ALLOCATION: ALWAYS populate vertex buffers, index buffers, AND `llm.parts` BEFORE `MeshResource(from: llm)`!
+        let capV = wantUInt16
+            ? min(65_535, max(4096, Int(Double(vCount) * 1.4)))
+            : max(8192, Int(Double(vCount) * 1.4))
+        let capI = max(indexCount, Int(Double(indexCount) * 1.4))
+        let desc = LowLevelMesh.Descriptor(
+            vertexCapacity: capV,
+            vertexAttributes: StockDhLodVertex.vertexAttributes,
+            vertexLayouts: StockDhLodVertex.vertexLayouts,
+            indexCapacity: capI,
+            indexType: wantUInt16 ? .uint16 : .uint32
+        )
+        guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
+        fillCpuBuffers(
+            mesh: llm,
+            vertices: vertices,
+            vertexBytes: vertexBytes,
+            indices16: indices16,
+            indices32: indices32,
+            indexCount: indexCount,
+            wantUInt16: wantUInt16,
+            isPureCompactQuads: isPureCompactQuads,
+            quadCount: quadCount,
+            bounds: bounds
+        )
+        let gen = poolGeneration
+        guard let res = try? await MeshResource(from: llm) else { return nil }
+        guard gen == poolGeneration else { return nil }
+        let created = RingEntry(
+            mesh: llm,
+            resource: res,
+            vertexCapacity: capV,
+            indexCapacity: capI,
+            useUInt16: wantUInt16
+        )
+        pools[ringKey] = created
+        return created.resource
+    }
+
+    private func fillCpuBuffers(
+        mesh: LowLevelMesh,
+        vertices: [StockDhLodVertex],
+        vertexBytes: Int,
+        indices16: [UInt16]?,
+        indices32: [UInt32]?,
+        indexCount: Int,
+        wantUInt16: Bool,
+        isPureCompactQuads: Bool,
+        quadCount: UInt32,
+        bounds: BoundingBox
+    ) {
+        mesh.withUnsafeMutableBytes(bufferIndex: 0) { raw in
             vertices.withUnsafeBytes { src in
                 if let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
                     memcpy(dstBase, srcBase, vertexBytes)
@@ -208,7 +239,7 @@ final class DhRingMeshPool {
         }
         if wantUInt16, let idx16 = indices16 {
             let idxBytes = indexCount * MemoryLayout<UInt16>.stride
-            entry.mesh.withUnsafeMutableIndices { raw in
+            mesh.withUnsafeMutableIndices { raw in
                 idx16.withUnsafeBytes { src in
                     if let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
                         memcpy(dstBase, srcBase, idxBytes)
@@ -217,7 +248,7 @@ final class DhRingMeshPool {
             }
         } else if let idx32 = indices32 {
             let idxBytes = indexCount * MemoryLayout<UInt32>.stride
-            entry.mesh.withUnsafeMutableIndices { raw in
+            mesh.withUnsafeMutableIndices { raw in
                 idx32.withUnsafeBytes { src in
                     if let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
                         memcpy(dstBase, srcBase, idxBytes)
@@ -225,8 +256,7 @@ final class DhRingMeshPool {
                 }
             }
         } else if isPureCompactQuads {
-            // Generate indices directly into mapped LowLevelMesh index buffer on CPU fallback
-            entry.mesh.withUnsafeMutableIndices { raw in
+            mesh.withUnsafeMutableIndices { raw in
                 if wantUInt16 {
                     let ptr = raw.bindMemory(to: UInt16.self)
                     for q in 0..<Int(quadCount) {
@@ -246,13 +276,12 @@ final class DhRingMeshPool {
                 }
             }
         }
-        entry.mesh.parts.replaceAll([
+        mesh.parts.replaceAll([
             LowLevelMesh.Part(
                 indexCount: indexCount,
                 topology: .triangle,
                 bounds: bounds
             )
         ])
-        return entry.resource
     }
 }

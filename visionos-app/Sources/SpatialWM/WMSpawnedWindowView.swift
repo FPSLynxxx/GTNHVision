@@ -166,7 +166,8 @@ struct WMSpawnedWindowView: View {
                     return wm.imageCache.image(forKey: key) != nil || (snap.wailaImage != nil && !(snap.wailaImage?.isEmpty ?? true))
                 }()
                 VStack(spacing: 10) {
-                    if hasCachedImg, let key = window.payload.cachedImageKey {
+                    if hasCachedImg && window.payload.validationError == nil && snap.wailaError == nil,
+                       let key = window.payload.cachedImageKey {
                         WMCachedImageView(cacheKey: key, fallbackBase64: snap.wailaImage, cache: wm.imageCache)
                             .frame(maxHeight: 150)
                             .padding(.horizontal, 12)
@@ -402,7 +403,7 @@ struct WMTabletopStageBarView: View {
             }
         }
         .padding(.horizontal, 14)
-        .frame(width: window.baseSize.width, height: window.baseSize.height)
+        .frame(width: 360, height: 56)
         .overlay {
             if let outlineColor {
                 shape.strokeBorder(outlineColor, lineWidth: 1.5)

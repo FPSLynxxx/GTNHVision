@@ -841,6 +841,10 @@ struct ControlPanelView: View {
             defer { sceneManager.isTransitioningSpace = false }
             if sceneManager.isImmersiveOpen {
                 sceneManager.isIntentionalImmersiveDismiss = true
+                if !sceneManager.isTabletopOpen {
+                    sceneManager.isTabletopOpen = true
+                    openWindow(id: "TabletopVolume")
+                }
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
                 sceneManager.attachToDiorama()
@@ -848,9 +852,6 @@ struct ControlPanelView: View {
                     dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
                     immersive: false, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: false
                 )
-                if !sceneManager.isTabletopOpen {
-                    openWindow(id: "TabletopVolume")
-                }
             } else {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {

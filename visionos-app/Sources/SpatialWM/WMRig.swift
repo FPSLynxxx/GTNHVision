@@ -89,11 +89,11 @@ final class WMRig {
     private static let tetherDotMesh = MeshResource.generateSphere(radius: 0.5)
     private static let grabCollision = CollisionComponent(
         shapes: [.generateBox(size: SIMD3<Float>(1.18, 3.2, 3.0))],
-        filter: CollisionFilter(group: SceneManager.uiCollisionGroup, mask: .all)
+        filter: CollisionFilter(group: [.default, SceneManager.uiCollisionGroup], mask: .all)
     )
     private static let resizeCollision = CollisionComponent(
         shapes: [.generateSphere(radius: 2.0)],
-        filter: CollisionFilter(group: SceneManager.uiCollisionGroup, mask: .all)
+        filter: CollisionFilter(group: [.default, SceneManager.uiCollisionGroup], mask: .all)
     )
 
     private let grabMat: UnlitMaterial = {
@@ -337,12 +337,12 @@ final class WMRig {
 
             if let att = attachments.entity(for: win.id) {
                 if att.parent !== node { node.addChild(att) }
+                let s = Float(effScale)
                 if win.kind == .tabletop && !isStatusBar {
-                    att.position = SIMD3<Float>(0, -0.265, 0.260)
+                    att.position = SIMD3<Float>(0, -hh, 0.22 * s)
                 } else {
                     att.position = .zero
                 }
-                let s = Float(effScale)
                 att.scale = SIMD3<Float>(s, s, 1.0)
                 att.isEnabled = true
                 windowAttachments[win.id] = att
@@ -364,7 +364,7 @@ final class WMRig {
                     tabletopOffsetCompensator.addChild(sceneManager.dioramaContainer)
                 }
                 let stageScale = Float(effScale)
-                tabletopStageHost.position = SIMD3<Float>(0, 0.06, -0.04)
+                tabletopStageHost.position = SIMD3<Float>(0, 0.04 * stageScale, -0.02 * stageScale)
                 tabletopStageHost.scale = SIMD3<Float>(repeating: stageScale)
                 tabletopStageHost.isEnabled = showHologram
                 sceneManager.dioramaContainer.isEnabled = showHologram
@@ -495,11 +495,12 @@ final class WMRig {
                 let curH = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter
                 windowAttachments[win.id]?.scale = SIMD3<Float>(s, s, 1.0)
                 if win.kind == .tabletop {
-                    windowAttachments[win.id]?.position = SIMD3<Float>(0, -0.265, 0.260)
-                    tabletopStageHost.position = SIMD3<Float>(0, 0.06, -0.04)
+                    let curHH = curH * 0.5
+                    windowAttachments[win.id]?.position = SIMD3<Float>(0, -curHH, 0.22 * s)
+                    tabletopStageHost.position = SIMD3<Float>(0, 0.04 * s, -0.02 * s)
                     tabletopStageHost.scale = SIMD3<Float>(repeating: s)
                 }
-                positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, isTabletop: win.kind == .tabletop, enabled: true)
+                positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, scale: s, isTabletop: win.kind == .tabletop, enabled: true)
             }
         }
         updateSnapPreview(store.liveSnapPreview)
@@ -674,9 +675,13 @@ final class WMRig {
                 guard let node = windowNodes[win.id], let parent = node.parent else { continue }
                 let tgtF = targetOcclusionFactor[win.id] ?? 1.0
                 let prevF = currentOcclusionFactor[win.id] ?? 1.0
-                if prevF >= 0.999 && tgtF >= 0.999 { continue }
                 let basePos = baseNodePositions[win.id] ?? targetPositions[win.id] ?? node.position
                 let baseScale = baseNodeScales[win.id] ?? targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
+                if prevF >= 0.999 && tgtF >= 0.999
+                    && simd_distance(node.position, basePos) < 0.0004
+                    && simd_distance(node.scale, baseScale) < 0.0004 {
+                    continue
+                }
                 let curF = abs(tgtF - prevF) < 0.002 ? tgtF : (prevF + (tgtF - prevF) * occAlpha)
                 currentOcclusionFactor[win.id] = curF
 
@@ -823,15 +828,15 @@ final class WMRig {
 
         // Position-locked windows (#7) hide grab/resize handles so they can never be accidentally moved or resized.
         let allowHandles = !isStatusBar && win.presentation == .floating && !win.isPositionLocked
-        positionHandles(id: win.id, curW: curW, hw: hw, hh: hh, isTabletop: win.kind == .tabletop, enabled: allowHandles)
+        positionHandles(id: win.id, curW: curW, hw: hw, hh: hh, scale: Float(store.effectiveScale(for: win)), isTabletop: win.kind == .tabletop, enabled: allowHandles)
     }
 
-    private func positionHandles(id: String, curW: Float, hw: Float, hh: Float, isTabletop: Bool, enabled: Bool) {
+    private func positionHandles(id: String, curW: Float, hw: Float, hh: Float, scale s: Float, isTabletop: Bool, enabled: Bool) {
         if let grab = grabHandles[id] {
             let w = max(0.09, min(curW * 0.44, 0.19))
             grab.scale = SIMD3<Float>(w, 0.009, 0.009)
             if isTabletop {
-                grab.position = SIMD3<Float>(0, -0.308, 0.264)
+                grab.position = SIMD3<Float>(0, -hh - 0.036 * s, 0.224 * s)
             } else {
                 grab.position = SIMD3<Float>(0, -hh - 0.017, 0.004)
             }
@@ -841,7 +846,7 @@ final class WMRig {
         if let rBR = resizeBRHandles[id] {
             rBR.scale = SIMD3<Float>(repeating: len)
             if isTabletop {
-                rBR.position = SIMD3<Float>(max(hw + 0.009, 0.144), -0.296, 0.265)
+                rBR.position = SIMD3<Float>(max(hw + 0.009, 0.144 * s), -hh - 0.026 * s, 0.225 * s)
             } else {
                 rBR.position = SIMD3<Float>(hw + 0.009, -hh - 0.009, 0.005)
             }
@@ -850,7 +855,7 @@ final class WMRig {
         if let rBL = resizeBLHandles[id] {
             rBL.scale = SIMD3<Float>(repeating: len)
             if isTabletop {
-                rBL.position = SIMD3<Float>(-max(hw + 0.009, 0.144), -0.296, 0.265)
+                rBL.position = SIMD3<Float>(-max(hw + 0.009, 0.144 * s), -hh - 0.026 * s, 0.225 * s)
             } else {
                 rBL.position = SIMD3<Float>(-hw - 0.009, -hh - 0.009, 0.005)
             }

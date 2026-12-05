@@ -459,11 +459,8 @@ enum WMLayoutEngine {
                 )
                 dock.slideOffset = solved.slideOffset
                 windows[idx].dock = dock
-                if let clampMode {
-                    windows[idx].position = clampPosition(solved.position, halfSize: half, mode: clampMode)
-                } else {
-                    windows[idx].position = solved.position
-                }
+                // Keep docked children strictly flush to their parent's seam (never individually clamp onto parent!)
+                windows[idx].position = solved.position
             }
             placed.append(PanelBox(id: win.id, center: windows[idx].position, halfW: half.x, halfH: half.y))
         }

@@ -7,22 +7,24 @@ import Accelerate
 import QuartzCore
 import simd
 
-/// Ultra-compact 20-byte vertex layout for `LowLevelMesh` feeding our stock Minecraft 1.7.10
-/// MaterialX shaders (`StockMinecraftMaterials.usda`):
-/// - Drops 12B unused normals (`-44%` vertex memory & bandwidth vs 36B!)
-/// - Uses `.ushort2Normalized` UVs (`1/32`-texel precision on 2048x2048 atlas — avoids Float16 1-texel jitter!)
+/// Interleaved 36-byte (4-byte aligned) vertex layout for visionOS 2.0 `LowLevelMesh` + `StockMinecraftMaterials`:
+/// matches proven RealityKit `.position`/`.normal`/`.uv0 (.float2)`/`.color (.uchar4Normalized)` formats 1:1.
 private struct StockMinecraftVertex {
     var px: Float
     var py: Float
     var pz: Float
-    var u: UInt16
-    var v: UInt16
+    var nx: Float
+    var ny: Float
+    var nz: Float
+    var u: Float
+    var v: Float
     var colorRGBA: UInt32 // little-endian R,G,B,A -> .uchar4Normalized
 
     static let vertexAttributes: [LowLevelMesh.Attribute] = [
         .init(semantic: .position, format: .float3, offset: 0),
-        .init(semantic: .uv0, format: .ushort2Normalized, offset: 12),
-        .init(semantic: .color, format: .uchar4Normalized, offset: 16)
+        .init(semantic: .normal, format: .float3, offset: 12),
+        .init(semantic: .uv0, format: .float2, offset: 24),
+        .init(semantic: .color, format: .uchar4Normalized, offset: 32)
     ]
 
     static let vertexLayouts: [LowLevelMesh.Layout] = [
@@ -1287,25 +1289,36 @@ final class SceneManager: ObservableObject {
     }
 
     func attachToDiorama() {
-        if worldRoot.parent !== dioramaContainer {
+        let reparented = (worldRoot.parent !== dioramaContainer)
+        if reparented {
             dioramaContainer.addChild(worldRoot)
         }
         // Tabletop Diorama mode NEVER shows far-field DH rings — release DH buffers immediately to reclaim 450-850 MB RSS & cool M2!
-        dhLodRoot.isEnabled = false
+        if dhLodRoot.isEnabled {
+            dhLodRoot.isEnabled = false
+        }
         if !dhTileStore.isEmpty || !dhRingEntities.isEmpty {
             clearDhLodTiles()
         }
-        applyYCutaway()
-        rebindMaterialsOnLoadedEntities()
+        if reparented {
+            applyYCutaway()
+            rebindMaterialsOnLoadedEntities()
+        }
     }
 
     func attachToImmersive() {
-        if worldRoot.parent !== immersiveContainer {
+        let reparented = (worldRoot.parent !== immersiveContainer)
+        if reparented {
             immersiveContainer.addChild(worldRoot)
         }
-        dhLodRoot.isEnabled = dhLodEnabled && xrayFilter == .off
-        applyYCutaway()
-        rebindMaterialsOnLoadedEntities()
+        let wantDh = dhLodEnabled && xrayFilter == .off
+        if dhLodRoot.isEnabled != wantDh {
+            dhLodRoot.isEnabled = wantDh
+        }
+        if reparented {
+            applyYCutaway()
+            rebindMaterialsOnLoadedEntities()
+        }
     }
 
     func resetWorldOriginLock() {
@@ -1481,8 +1494,9 @@ final class SceneManager: ObservableObject {
             lltDesc.width = w
             lltDesc.height = h
             lltDesc.depth = 1
-            // 4 hardware mip levels (2048 -> 1024 -> 512 -> 256): zero cross-tile bleed with 4px gutter + 8px-aligned cells!
-            lltDesc.mipmapLevelCount = (w >= 256 && h >= 256) ? 4 : 1
+            // Single-level atlas (mipmapLevelCount = 1, [.shaderRead]): avoids Metal .renderTarget requirement on generateMipmaps
+            // and preserves crisp straight-alpha cutout edges on leaves, pipes, glass, and cables!
+            lltDesc.mipmapLevelCount = 1
             lltDesc.textureUsage = [.shaderRead]
             if let mirrorTex = dev.makeTexture(descriptor: mirrorDesc),
                let llt = try? LowLevelTexture(descriptor: lltDesc),
@@ -1507,9 +1521,6 @@ final class SceneManager: ObservableObject {
                     destinationLevel: 0,
                     destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
                 )
-                if lltDesc.mipmapLevelCount > 1 {
-                    blit.generateMipmaps(for: dstTex)
-                }
                 blit.endEncoding()
                 atlasBlitGeneration &+= 1
                 let blitGen = atlasBlitGeneration
@@ -1591,9 +1602,6 @@ final class SceneManager: ObservableObject {
             destinationLevel: 0,
             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
         )
-        if dstTex.mipmapLevelCount > 1 {
-            blit.generateMipmaps(for: dstTex)
-        }
         blit.endEncoding()
         atlasBlitGeneration &+= 1
         let blitGen = atlasBlitGeneration
@@ -2430,7 +2438,7 @@ final class SceneManager: ObservableObject {
                 targetEntity?.collision = CollisionComponent(
                     shapes: [shape],
                     isStatic: true,
-                    filter: CollisionFilter(group: Self.worldCollisionGroup, mask: .all)
+                    filter: CollisionFilter(group: [.default, Self.worldCollisionGroup], mask: .all)
                 )
             }
             started += 1
@@ -2624,14 +2632,16 @@ final class SceneManager: ObservableObject {
                 }
             }
         }
-        // Build fast 1-part static-mesh collision BVHs ONLY for core interactive chunks (dcx² + dcz² <= 2 -> 9 columns vs 21, -57% BVHs!)
+        // Build 1-part static-mesh collision BVHs for all Tabletop chunks (so 100% of the base is clickable/pinnable)
+        // and core 21 columns (dcx² + dcz² <= 5) in 1:1 Immersive Space!
         let refX = hasReceivedPlayerBeacon ? lastPlayerWorldPos.x : worldOrigin.x
         let refZ = hasReceivedPlayerBeacon ? lastPlayerWorldPos.z : worldOrigin.z
         let refCx = Int32(floor(refX / 16.0))
         let refCz = Int32(floor(refZ / 16.0))
         let dcx = key.cx - refCx
         let dcz = key.cz - refCz
-        let isNearInteractive = (dcx * dcx + dcz * dcz) <= 2
+        let maxDistSq: Int32 = isImmersiveOpen ? 5 : 32
+        let isNearInteractive = (dcx * dcx + dcz * dcz) <= maxDistSq
         let nowCol = CACurrentMediaTime()
         let prevColTime = lastCollisionBuildTime[key] ?? 0
         if !isNearInteractive {
@@ -2702,6 +2712,7 @@ final class SceneManager: ObservableObject {
         verts.reserveCapacity(vCount)
         for i in 0..<vCount {
             let p = packet.positions[i]
+            let n = packet.normals[i]
             let uv = packet.uvs[i]
             minP = simd_min(minP, p)
             maxP = simd_max(maxP, p)
@@ -2712,15 +2723,10 @@ final class SceneManager: ObservableObject {
             let bLin = UInt32(lut[Int(rgb & 0xFF)])
             let packed = rLin | (gLin << 8) | (bLin << 16) | 0xFF000000
 
-            // Clamp to [0, 1] and pack into .ushort2Normalized (1/32-texel precision on 2048x2048 atlas!)
-            let cu = min(1.0, max(0.0, uv.x))
-            let cv = min(1.0, max(0.0, uv.y))
-            let u16 = UInt16((cu * 65535.0).rounded())
-            let v16 = UInt16((cv * 65535.0).rounded())
-
             verts.append(StockMinecraftVertex(
                 px: p.x, py: p.y, pz: p.z,
-                u: u16, v: v16,
+                nx: n.x, ny: n.y, nz: n.z,
+                u: uv.x, v: uv.y,
                 colorRGBA: packed
             ))
         }
@@ -2790,10 +2796,6 @@ final class SceneManager: ObservableObject {
         case .emissive:
             return stockEmissiveShader
         default:
-            let inImmersive = isImmersiveOpen || (worldRoot.parent === immersiveContainer)
-            if !inImmersive, let tabletopMat = stockOpaqueTabletopShader {
-                return tabletopMat
-            }
             return stockOpaqueShader
         }
     }

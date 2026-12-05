@@ -862,6 +862,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(capJava2).toContain("getTankManager");
     expect(capJava2).toContain("getRealCapacity");
     expect(wailaPollerJava).toContain("GTNHVisionWailaCache");
+    expect(wailaPollerJava).toContain("IWailaMessage");
     expect(wailaPollerJava).toContain("blockExists");
     expect(dhJava).toContain("BlockTextureRegistry");
     expect(dhJava).toContain("DH_ATLAS_TIER_MARKER = 0xFF");
@@ -872,10 +873,11 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(bridgeSwift).toContain("installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("func installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("semantic: .raw");
-    expect(smSwift).toContain(".init(semantic: .uv0, format: .ushort2Normalized, offset: 12)");
-    expect(smSwift).toContain(".init(semantic: .color, format: .uchar4Normalized, offset: 16)");
-    expect(smSwift).toContain("lltDesc.mipmapLevelCount = (w >= 256 && h >= 256) ? 4 : 1");
-    expect(smSwift).toContain("generateMipmaps(for:");
+    expect(smSwift).toContain(".init(semantic: .normal, format: .float3, offset: 12)");
+    expect(smSwift).toContain(".init(semantic: .uv0, format: .float2, offset: 24)");
+    expect(smSwift).toContain(".init(semantic: .color, format: .uchar4Normalized, offset: 32)");
+    expect(smSwift).toContain("lltDesc.mipmapLevelCount = 1");
+    expect(smSwift).toContain("group: [.default, Self.worldCollisionGroup]");
 
     // Placement-only orbit (no continuous head-follow jitter), DH Horizon Fog toggle, 4-tier DH quality & thermal telemetry
     const winEntSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMRig.swift"), "utf8");
@@ -902,8 +904,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(wireSwift).toContain("guard tier >= 1 && tier <= 6");
     const skySwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SkyDomeBuilder.swift"), "utf8");
     expect(skySwift).toContain("generateSphere(radius: 10500.0)");
-    expect(immSwift).toContain("let hasOpenDash = wm.visibleWindows.contains");
-    expect(dioSwift).toContain("let hasOpenDash = wm.visibleWindows.contains");
+    expect(immSwift).toContain("let hasVisibleDash = wm.visibleWindows.contains");
+    expect(dioSwift).toContain("let hasVisibleDash = wm.visibleWindows.contains");
     expect(dioSwift).toContain("ensureTabletopStageActive()");
 
     // Batches A+B+C DH Audit Upgrades (Stability, Quality, Performance)
