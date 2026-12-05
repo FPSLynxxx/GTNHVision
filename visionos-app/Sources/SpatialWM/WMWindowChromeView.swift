@@ -37,6 +37,7 @@ struct WMHigIconButton: View {
         .contentShape(Circle())
         .contentShape(.hoverEffect, Circle())
         .hoverEffect(.highlight)
+        .opacity(isDisabled ? 0.35 : 1.0)
         .disabled(isDisabled)
         .help(label)
         .accessibilityLabel(label)
@@ -70,6 +71,8 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
     let onAdjustDockSlide: (Float) -> Void
     let onUndock: () -> Void
     let onCyclePresentation: () -> Void
+    var onCollapseToStatusBar: (() -> Void)? = nil
+    var onPinIn3DWorld: (() -> Void)? = nil
     var onRestoreFromStatusBar: (() -> Void)? = nil
     let onMinimize: () -> Void
     let onClose: () -> Void
@@ -79,6 +82,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isEditingName: Bool = false
     @State private var draftName: String = ""
+    @FocusState private var nameFieldFocused: Bool
 
     var body: some View {
         if window.presentation == .statusBar {
@@ -151,6 +155,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.body.weight(.medium))
                         .frame(minWidth: 120, maxWidth: 200)
+                        .focused($nameFieldFocused)
                         .onSubmit {
                             onRename(draftName)
                             isEditingName = false
@@ -174,60 +179,62 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                         isEditingName = false
                     }
                 } else {
-                    Text(window.displayTitle)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.84)
+                    HStack(spacing: 10) {
+                        Text(window.displayTitle)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
 
-                    if isDockMaster {
-                        Label(
-                            dockedChildCount > 0 ? "Master · +\(dockedChildCount)" : "Master",
-                            systemImage: "crown.fill"
-                        )
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.yellow)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.yellow.opacity(0.18), in: Capsule())
-                        .help("Master window — dragging moves \(dockedChildCount) docked window\(dockedChildCount == 1 ? "" : "s") together")
-                        .accessibilityLabel("Master window with \(dockedChildCount) docked \(dockedChildCount == 1 ? "window" : "windows")")
-                    }
+                        if isDockMaster {
+                            Label(
+                                dockedChildCount > 0 ? "Master · +\(dockedChildCount)" : "Master",
+                                systemImage: "crown.fill"
+                            )
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.yellow)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.yellow.opacity(0.18), in: Capsule())
+                            .help("Master window — dragging moves \(dockedChildCount) docked window\(dockedChildCount == 1 ? "" : "s") together")
+                            .accessibilityLabel("Master window with \(dockedChildCount) docked \(dockedChildCount == 1 ? "window" : "windows")")
+                        }
 
-                    if window.isPositionLocked {
-                        Label("Pinned", systemImage: "pin.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.orange)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
-                    } else if let grp = lockGroup {
-                        Text(grp.name)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(grp.color.swiftUIColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
-                    } else if isResizing {
-                        Text("\(Int(round(window.userScale * 100)))%")
-                            .font(.callout.monospacedDigit().weight(.bold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
-                    } else if window.payload.isLockedWaila {
-                        let isLive = window.payload.isLiveAutoUpdateEnabled
-                        Text(isLive ? "Live" : "Frozen")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isLive ? Color.green : Color.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
+                        if window.isPositionLocked {
+                            Label("Pinned", systemImage: "pin.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.orange)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        } else if let grp = lockGroup {
+                            Text(grp.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(grp.color.swiftUIColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        } else if isResizing {
+                            Text("\(Int(round(window.userScale * 100)))%")
+                                .font(.callout.monospacedDigit().weight(.bold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        } else if window.payload.isLockedWaila {
+                            let isLive = window.payload.isLiveAutoUpdateEnabled
+                            Text(isLive ? "Live" : "Frozen")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isLive ? Color.green : Color.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        }
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture { onFocus() }
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture { onFocus() }
 
             Spacer(minLength: 8)
 
@@ -262,6 +269,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
             Button {
                 draftName = window.customName ?? window.title
                 isEditingName = true
+                nameFieldFocused = true
             } label: {
                 Label("Rename Window", systemImage: "pencil")
             }
@@ -272,8 +280,19 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                 }
             }
 
-            Button(action: onCyclePresentation) {
-                Label("Switch Mode (\(window.presentation.label))", systemImage: window.presentation.systemImage)
+            if window.presentation == .floating {
+                Button(action: { (onCollapseToStatusBar ?? onCyclePresentation)() }) {
+                    Label("Collapse to Status Bar", systemImage: "rectangle.compress.vertical")
+                }
+                if let onPinIn3DWorld, window.kind != .tabletop {
+                    Button(action: onPinIn3DWorld) {
+                        Label("Pin in 3D World", systemImage: "mappin.and.ellipse")
+                    }
+                }
+            } else {
+                Button(action: { (onRestoreFromStatusBar ?? onCyclePresentation)() }) {
+                    Label("Float in Workspace", systemImage: "macwindow")
+                }
             }
 
             Button(action: onTogglePositionLocked) {
@@ -304,6 +323,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                     Button(action: onMatchNeighborHeight) {
                         Label("Match Neighbor Height", systemImage: "arrow.up.and.down.text.horizontal")
                     }
+                    .disabled(window.isPositionLocked)
                 }
                 Button {
                     onAdjustDockSlide(-0.04)
@@ -313,6 +333,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                         systemImage: dock.edge.isHorizontalNeighbor ? "arrow.down" : "arrow.left"
                     )
                 }
+                .disabled(window.isPositionLocked)
                 Button {
                     onAdjustDockSlide(0.04)
                 } label: {
@@ -321,6 +342,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                         systemImage: dock.edge.isHorizontalNeighbor ? "arrow.up" : "arrow.right"
                     )
                 }
+                .disabled(window.isPositionLocked)
                 Button(role: .destructive, action: onUndock) {
                     Label("Undock from Neighbor", systemImage: "link.badge.minus")
                 }

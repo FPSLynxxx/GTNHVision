@@ -118,6 +118,10 @@ final class SceneManager: ObservableObject {
     @Published var companionHeadingUp: Bool = false {
         didSet {
             UserDefaults.standard.set(companionHeadingUp, forKey: "gtnh.companion.headingUp")
+            if !companionHeadingUp && oldValue {
+                // Turning off Heading-Up cleanly re-aligns Tabletop back to North (0 rad)!
+                yawRadians = 0.0
+            }
         }
     }
     /// Auto-peels roofs & surface terrain above the player's Y level when indoors or mining underground.
@@ -138,7 +142,9 @@ final class SceneManager: ObservableObject {
         }
     }
     /// Hands-free Glance Lock: ignores accidental pan/rotate/magnify/tap gestures on Tabletop while typing & mousing on your Virtual Monitor.
-    @Published var companionViewLocked: Bool = false
+    @Published var companionViewLocked: Bool = false {
+        didSet { UserDefaults.standard.set(companionViewLocked, forKey: "gtnh.companion.viewLocked") }
+    }
     /// Highlights the exact block under your Minecraft crosshair (`mc.objectMouseOver`) in 3D on the Tabletop radar.
     @Published var companionCrosshairHighlight: Bool = true {
         didSet {
@@ -162,7 +168,7 @@ final class SceneManager: ObservableObject {
     @Published var isImmersiveOpen: Bool = false {
         didSet {
             if oldValue != isImmersiveOpen {
-                dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off
+                dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off && !isMixedTabletopMode
                 applyYCutaway()
                 rebindMaterialsOnLoadedEntities()
             }
@@ -173,7 +179,13 @@ final class SceneManager: ObservableObject {
     /// Marks intentional Immersive -> Tabletop dismissal vs unexpected Digital Crown exit.
     var isIntentionalImmersiveDismiss: Bool = false
     /// Unbounded Mixed-Reality Tabletop state (runs inside `.mixed` ImmersiveSpace with ZERO volume culling!).
-    @Published var isMixedTabletopMode: Bool = true
+    @Published var isMixedTabletopMode: Bool = true {
+        didSet {
+            if oldValue != isMixedTabletopMode {
+                dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off && !isMixedTabletopMode
+            }
+        }
+    }
     /// `true` = real room Passthrough (`.mixed`); `false` = full Minecraft Sky Dome (`.progressive`, default so Companion stays topmost!).
     @Published var usePassthrough: Bool = false {
         didSet { UserDefaults.standard.set(usePassthrough, forKey: "gtnh.usePassthrough") }
@@ -181,7 +193,7 @@ final class SceneManager: ObservableObject {
     /// Phase 3 Distant Horizons far-field LOD rings in 1:1 `ImmersiveSpace` (automatically disabled in Tabletop!).
     @Published var dhLodEnabled: Bool = true {
         didSet {
-            dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled
+            dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off && !isMixedTabletopMode
         }
     }
     /// Distant Horizons multi-ring render distance preset (`Off`, `Near`, `Med`, `Far`, `Ultra`).
@@ -715,6 +727,9 @@ final class SceneManager: ObservableObject {
         if ud.object(forKey: "gtnh.companion.crosshairWaila") != nil {
             companionCrosshairWailaSync = ud.bool(forKey: "gtnh.companion.crosshairWaila")
         }
+        if ud.object(forKey: "gtnh.companion.viewLocked") != nil {
+            companionViewLocked = ud.bool(forKey: "gtnh.companion.viewLocked")
+        }
         if ud.object(forKey: "gtnh.dh.distancePreset") != nil,
            let savedPreset = DhDistancePreset(rawValue: UInt8(clamping: ud.integer(forKey: "gtnh.dh.distancePreset"))) {
             dhDistancePreset = savedPreset
@@ -1065,7 +1080,8 @@ final class SceneManager: ObservableObject {
             let s = mixedSpaceTargetScale
             immersiveTargetFlyOffset = SIMD3<Float>(-local.x * s, 1.05 - local.y * s, -1.15 - local.z * s)
         } else {
-            immersiveTargetFlyOffset = SIMD3<Float>(-local.x, -local.y - 1.6, -local.z - 2.5)
+            // VisionOS standing eye height is ~1.5m above real floor: place ground at -0.1m so player stands at true 1.6m Minecraft eye height!
+            immersiveTargetFlyOffset = SIMD3<Float>(-local.x, -local.y - 0.1, -local.z - 2.5)
         }
     }
 
@@ -1079,7 +1095,7 @@ final class SceneManager: ObservableObject {
             let s = mixedSpaceTargetScale
             immersiveTargetFlyOffset = SIMD3<Float>(-(local.x + 0.5) * s, 1.08 - (local.y + 0.5) * s, -1.05 - (local.z + 0.5) * s)
         } else {
-            immersiveTargetFlyOffset = SIMD3<Float>(-local.x - 0.5, -local.y - 1.6, -local.z - 3.0)
+            immersiveTargetFlyOffset = SIMD3<Float>(-local.x - 0.5, -local.y - 0.1, -local.z - 3.0)
         }
     }
 
@@ -2633,14 +2649,21 @@ final class SceneManager: ObservableObject {
             }
         }
         // Build 1-part static-mesh collision BVHs for all Tabletop chunks (so 100% of the base is clickable/pinnable)
-        // and core 21 columns (dcx² + dcz² <= 5) in 1:1 Immersive Space!
-        let refX = hasReceivedPlayerBeacon ? lastPlayerWorldPos.x : worldOrigin.x
-        let refZ = hasReceivedPlayerBeacon ? lastPlayerWorldPos.z : worldOrigin.z
+        // and ~3.2-chunk radius (dcx² + dcz² <= 10) in 1:1 Immersive Space, anchored to Pin Base when active!
+        let refX: Float
+        let refZ: Float
+        if isBaseAnchorActiveForCurrentDim, let anchor = baseAnchorCoord {
+            refX = Float(anchor.x)
+            refZ = Float(anchor.z)
+        } else {
+            refX = hasReceivedPlayerBeacon ? lastPlayerWorldPos.x : worldOrigin.x
+            refZ = hasReceivedPlayerBeacon ? lastPlayerWorldPos.z : worldOrigin.z
+        }
         let refCx = Int32(floor(refX / 16.0))
         let refCz = Int32(floor(refZ / 16.0))
         let dcx = key.cx - refCx
         let dcz = key.cz - refCz
-        let maxDistSq: Int32 = isImmersiveOpen ? 5 : 32
+        let maxDistSq: Int32 = isImmersiveOpen ? 10 : 32
         let isNearInteractive = (dcx * dcx + dcz * dcz) <= maxDistSq
         let nowCol = CACurrentMediaTime()
         let prevColTime = lastCollisionBuildTime[key] ?? 0
@@ -2678,7 +2701,7 @@ final class SceneManager: ObservableObject {
                     targetEntity?.collision = CollisionComponent(
                         shapes: [shape],
                         isStatic: true,
-                        filter: CollisionFilter(group: Self.worldCollisionGroup, mask: .all)
+                        filter: CollisionFilter(group: [.default, Self.worldCollisionGroup], mask: .all)
                     )
                 }
             }

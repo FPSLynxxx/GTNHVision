@@ -406,4 +406,81 @@ final class SpatialWMTests: XCTestCase {
         XCTAssertEqual(overworldPolls.count, 1)
         XCTAssertEqual(overworldPolls.first?.x, -244)
     }
+
+    func testButtonAndInteractionHardeningRegressions() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wm_audit_\(UUID().uuidString)", isDirectory: true)
+        let cache = WMImageCache(directory: tmpDir)
+        let store = WMStore(ephemeral: true, imageCache: cache)
+
+        // 1. Focus un-minimizes and clears areAllHidden
+        let a = store.open(.alerts)
+        store.minimize(id: a.id)
+        store.hideAll()
+        XCTAssertTrue(store.areAllHidden)
+        store.focus(id: a.id)
+        XCTAssertFalse(store.areAllHidden)
+        XCTAssertFalse(store.window(id: a.id)?.isMinimized ?? true)
+
+        // 2. Closing a locked WAILA window + Undo preserves cached PNG in WMImageCache
+        let tinyPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        let inspectWithPng = InspectResult(
+            x: 5, y: 64, z: 5, meta: 0,
+            name: "Steam Tank", mod: "Railcraft", category: "Tank",
+            status: "Active", statusColor: "#22C55E",
+            progress: 0.5, progressText: "50%", euText: "",
+            lines: ["1,000,000 / 2,000,000 L"], items: [],
+            wailaImage: tinyPngB64, wailaImageWidth: 1, wailaImageHeight: 1,
+            wailaError: nil, validateId: nil, isValid: true
+        )
+        let locked = store.duplicateAndLockWaila(result: inspectWithPng)
+        if let cacheKey = locked.payload.wailaImageCacheKey {
+            _ = cache.storeBase64Sync(tinyPngB64, forKey: cacheKey)
+            store.close(id: locked.id)
+            XCTAssertNotNil(cache.image(forKey: cacheKey), "PNG cache should survive close so Undo restores cleanly")
+            XCTAssertTrue(store.undo())
+            XCTAssertNotNil(store.window(id: locked.id))
+        }
+
+        // 3. Position-locked window resists Auto-Tidy & Global Scale moves
+        let p = store.popOut(kind: .environment, title: "Pinned Panel", near: SIMD3<Float>(-0.33, 0.14, 0))
+        store.togglePositionLocked(id: p.id)
+        let posBefore = store.window(id: p.id)?.position
+        store.autoTidy(style: .verticalStack)
+        XCTAssertEqual(store.window(id: p.id)?.position, posBefore)
+
+        // 4. Cross-mode dashboard rename & close propagation
+        let dashStore = CustomDashboardStore(ephemeral: true)
+        let dash = dashStore.createBlankDashboard(title: "Steam Wall")
+        let popped = store.popOutDashboard(dash)
+        store.syncUIsAcrossModes()
+        store.syncDashboardTitleAcrossModes(dashboardId: dash.id, title: "Turbine Hall")
+        XCTAssertEqual(store.window(id: popped.id)?.title, "Turbine Hall")
+        store.setActiveMode(.immersive)
+        XCTAssertEqual(store.windows.first(where: { $0.payload.dashboardId == dash.id })?.title, "Turbine Hall")
+        store.closeDashboardWindowsAcrossModes(dashboardId: dash.id)
+        XCTAssertFalse(store.windows.contains { $0.payload.dashboardId == dash.id })
+        store.setActiveMode(.tabletop)
+        XCTAssertFalse(store.windows.contains { $0.payload.dashboardId == dash.id })
+
+        // 5. Deleting a dashboard/widget immediately clears triggered 3D alert beacons (no zombies!)
+        var latestBeacons: [AlertBeacon] = []
+        dashStore.onBeaconsChanged = { latestBeacons = $0 }
+        let alarmWidget = DashboardWidget(
+            kind: .progressBar,
+            label: "Low Diesel",
+            accent: .amber,
+            source: .worldBlock(x: 10, y: 64, z: 10, blockName: "Diesel Tank", field: .fluidLevel),
+            threshold: DashboardThresholdRule(comparator: .below, thresholdPercent: 50.0, severity: .critical, spawn3DBeacon: true)
+        )
+        dashStore.addWidget(to: dash.id, widget: alarmWidget)
+        dashStore.recordPolledBlockMetrics([
+            AssignedBlockMetric(x: 10, y: 64, z: 10, name: "Diesel Tank", status: "Low", progress: nil, progressText: nil, euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil, euRate: nil, euRateNum: nil, fluidName: "Diesel", fluidStored: 100_000, fluidCapacity: 1_000_000, fluidPercent: 10.0, itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil)
+        ])
+        XCTAssertEqual(latestBeacons.count, 1)
+        dashStore.removeWidget(from: dash.id, widgetId: alarmWidget.id)
+        XCTAssertTrue(dashStore.triggeredWidgetBeacons.isEmpty)
+        XCTAssertTrue(latestBeacons.isEmpty)
+
+        try? FileManager.default.removeItem(at: tmpDir)
+    }
 }

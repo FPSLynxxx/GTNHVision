@@ -567,7 +567,7 @@ enum WMLayoutEngine {
         mode: WMViewMode
     ) {
         let targetIndices = windows.indices
-            .filter { windows[$0].isVisibleInSpace && windows[$0].presentation == .floating }
+            .filter { windows[$0].isVisibleInSpace && windows[$0].presentation == .floating && !windows[$0].isPositionLocked }
             .sorted { windows[$0].zOrder < windows[$1].zOrder }
         guard !targetIndices.isEmpty else { return }
 

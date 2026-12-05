@@ -107,6 +107,11 @@ public final class WailaCaptureEngine {
         return false;
     }
 
+    /** Cancels only the primary live crosshair/tap WAILA request without aborting pinned cards or dashboard thumbnails! */
+    public synchronized void cancelPrimary() {
+        active = null;
+    }
+
     public synchronized void cancel() {
         active = null;
         activePinned = null;

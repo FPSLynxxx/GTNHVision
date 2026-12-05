@@ -73,6 +73,10 @@ struct WMSpawnedWindowView: View {
                 onAdjustDockSlide: { wm.adjustDockedSlide(id: window.id, delta: $0) },
                 onUndock: { wm.undock(id: window.id) },
                 onCyclePresentation: { wm.cyclePresentation(id: window.id, worldBlock: worldPinBlockTarget) },
+                onCollapseToStatusBar: { wm.setPresentation(id: window.id, mode: .statusBar) },
+                onPinIn3DWorld: worldPinBlockTarget.map { target in
+                    { wm.setPresentation(id: window.id, mode: .worldPinned(x: target.x, y: target.y, z: target.z)) }
+                },
                 onRestoreFromStatusBar: { wm.setPresentation(id: window.id, mode: .floating) },
                 onMinimize: { wm.minimize(id: window.id) },
                 onClose: { wm.close(id: window.id) }
@@ -161,36 +165,22 @@ struct WMSpawnedWindowView: View {
 
         case .waila:
             if let snap = window.payload.lockedSnapshot ?? sceneManager.inspectedBlock {
-                let hasCachedImg: Bool = {
-                    guard let key = window.payload.cachedImageKey else { return false }
-                    return wm.imageCache.image(forKey: key) != nil || (snap.wailaImage != nil && !(snap.wailaImage?.isEmpty ?? true))
-                }()
-                VStack(spacing: 10) {
-                    if hasCachedImg && window.payload.validationError == nil && snap.wailaError == nil,
-                       let key = window.payload.cachedImageKey {
-                        WMCachedImageView(cacheKey: key, fallbackBase64: snap.wailaImage, cache: wm.imageCache)
-                            .frame(maxHeight: 150)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 10)
-                    }
-                    InspectorCardView(
-                        result: snap,
-                        isImmersive: sceneManager.isImmersiveOpen,
-                        isLockedCopy: window.payload.isLockedWaila,
-                        hasExternalCachedImage: hasCachedImg,
-                        validationError: window.payload.validationError,
-                        onFlyHere: { sceneManager.teleportTo(x: snap.x, y: snap.y, z: snap.z) },
-                        onDuplicateAndLock: { _ = wm.duplicateAndLockWaila(result: snap) },
-                        onPinCopyIn3D: {
-                            _ = wm.duplicateAndLockWaila(
-                                result: snap,
-                                presentation: .worldPinned(x: snap.x, y: snap.y, z: snap.z)
-                            )
-                        },
-                        onRetryValidation: { wm.validateLockedWindows(using: bridge) },
-                        onDismiss: { wm.close(id: window.id) }
-                    )
-                }
+                WMLockedAwareWailaBodyView(
+                    window: window,
+                    snap: snap,
+                    cache: wm.imageCache,
+                    isImmersive: sceneManager.isImmersiveOpen,
+                    onFlyHere: { sceneManager.teleportTo(x: snap.x, y: snap.y, z: snap.z) },
+                    onDuplicateAndLock: { _ = wm.duplicateAndLockWaila(result: snap) },
+                    onPinCopyIn3D: {
+                        _ = wm.duplicateAndLockWaila(
+                            result: snap,
+                            presentation: .worldPinned(x: snap.x, y: snap.y, z: snap.z)
+                        )
+                    },
+                    onRetryValidation: { wm.validateLockedWindows(using: bridge) },
+                    onDismiss: { wm.close(id: window.id) }
+                )
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "cube.transparent")
@@ -255,6 +245,7 @@ struct WMTabletopStageBarView: View {
 
     @State private var isEditingName: Bool = false
     @State private var draftName: String = ""
+    @FocusState private var nameFieldFocused: Bool
 
     var body: some View {
         let shape = Capsule()
@@ -275,6 +266,7 @@ struct WMTabletopStageBarView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.callout.weight(.medium))
                         .frame(minWidth: 110, maxWidth: 170)
+                        .focused($nameFieldFocused)
                         .onSubmit {
                             onRename(draftName)
                             isEditingName = false
@@ -340,6 +332,7 @@ struct WMTabletopStageBarView: View {
                     Button {
                         draftName = window.customName ?? window.title
                         isEditingName = true
+                        nameFieldFocused = true
                     } label: {
                         Label("Rename Stage", systemImage: "pencil")
                     }
@@ -384,7 +377,7 @@ struct WMTabletopStageBarView: View {
                     Image(systemName: "ellipsis")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                         .background(Color.secondary.opacity(0.14), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -402,8 +395,9 @@ struct WMTabletopStageBarView: View {
                 )
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .frame(width: 360, height: 56)
+        .clipShape(shape)
         .overlay {
             if let outlineColor {
                 shape.strokeBorder(outlineColor, lineWidth: 1.5)
@@ -411,6 +405,49 @@ struct WMTabletopStageBarView: View {
         }
         .glassBackgroundEffect(in: shape)
         .simultaneousGesture(TapGesture().onEnded { onFocus() })
+    }
+}
+
+/// Observes `WMImageCache.revision` so newly `Duplicate & Lock` / `Pin 3D` WAILA cards flip cleanly from
+/// async PNG decode to rendered tooltip the millisecond decoding finishes (never stuck on fallback spinner!).
+private struct WMLockedAwareWailaBodyView: View {
+    let window: WMWindow
+    let snap: InspectResult
+    @ObservedObject var cache: WMImageCache
+    let isImmersive: Bool
+    let onFlyHere: () -> Void
+    let onDuplicateAndLock: () -> Void
+    let onPinCopyIn3D: () -> Void
+    let onRetryValidation: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let _ = cache.revision
+        let hasCachedImg: Bool = {
+            guard let key = window.payload.cachedImageKey else { return false }
+            return cache.image(forKey: key) != nil || (snap.wailaImage != nil && !(snap.wailaImage?.isEmpty ?? true))
+        }()
+        VStack(spacing: 10) {
+            if hasCachedImg && window.payload.validationError == nil && snap.wailaError == nil,
+               let key = window.payload.cachedImageKey {
+                WMCachedImageView(cacheKey: key, fallbackBase64: snap.wailaImage, cache: cache)
+                    .frame(maxHeight: 150)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+            }
+            InspectorCardView(
+                result: snap,
+                isImmersive: isImmersive,
+                isLockedCopy: window.payload.isLockedWaila,
+                hasExternalCachedImage: hasCachedImg,
+                validationError: window.payload.validationError,
+                onFlyHere: onFlyHere,
+                onDuplicateAndLock: onDuplicateAndLock,
+                onPinCopyIn3D: onPinCopyIn3D,
+                onRetryValidation: onRetryValidation,
+                onDismiss: onDismiss
+            )
+        }
     }
 }
 
@@ -488,13 +525,19 @@ struct AlertsWindowView: View {
                                     } else {
                                         sceneManager.focusTabletopOn(x: alert.x, y: alert.y, z: alert.z)
                                     }
-                                    bridge.sendInspectRequest(
-                                        fx: Float(alert.x) + 0.5,
-                                        fy: Float(alert.y) + 0.5,
-                                        fz: Float(alert.z) + 0.5,
-                                        dim: sceneManager.currentDimension
-                                    )
-                                    _ = wm.open(.waila)
+                                    if bridge.isConnected {
+                                        if let cur = sceneManager.inspectedBlock,
+                                           (cur.x != alert.x || cur.y != alert.y || cur.z != alert.z) {
+                                            sceneManager.setInspectedBlock(nil)
+                                        }
+                                        bridge.sendInspectRequest(
+                                            fx: Float(alert.x) + 0.5,
+                                            fy: Float(alert.y) + 0.5,
+                                            fz: Float(alert.z) + 0.5,
+                                            dim: sceneManager.currentDimension
+                                        )
+                                        _ = wm.open(.waila)
+                                    }
                                 }
                                 .font(.subheadline.bold())
                                 .buttonStyle(.bordered)

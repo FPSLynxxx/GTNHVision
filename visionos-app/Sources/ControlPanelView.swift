@@ -81,15 +81,15 @@ struct ControlPanelView: View {
                 .textFieldStyle(.roundedBorder)
 
             Button {
-                if bridge.isConnected || bridge.isReconnecting {
+                if bridge.isConnected || bridge.isReconnecting || bridge.isConnecting {
                     bridge.disconnect()
                 } else {
                     bridge.connect()
                 }
             } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: (bridge.isConnected || bridge.isReconnecting) ? "bolt.slash.fill" : "bolt.fill")
-                    Text(bridge.isConnected ? "Disconnect" : (bridge.isReconnecting ? bridge.statusText : "Connect"))
+                    Image(systemName: (bridge.isConnected || bridge.isReconnecting || bridge.isConnecting) ? "bolt.slash.fill" : "bolt.fill")
+                    Text(bridge.isConnected ? "Disconnect" : ((bridge.isReconnecting || bridge.isConnecting) ? bridge.statusText : "Connect"))
                         .font(.subheadline.bold())
                         .lineLimit(1)
                         .fixedSize()
@@ -99,7 +99,7 @@ struct ControlPanelView: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
-            .tint(bridge.isConnected ? Color.red : (bridge.isReconnecting ? Color.orange : Color.blue))
+            .tint(bridge.isConnected ? Color.red : ((bridge.isReconnecting || bridge.isConnecting) ? Color.orange : Color.blue))
             .hoverEffect(.highlight)
         }
     }
@@ -278,6 +278,11 @@ struct ControlPanelView: View {
                     tint: .yellow
                 ) {
                     sceneManager.companionCrosshairWailaSync.toggle()
+                    if sceneManager.companionCrosshairWailaSync {
+                        _ = wm.open(.waila)
+                    } else {
+                        bridge.dismissInspector()
+                    }
                 }
                 companionToggleButton(
                     title: sceneManager.companionViewLocked ? "View Locked" : "Lock Gestures",
@@ -365,9 +370,6 @@ struct ControlPanelView: View {
     }
 
     private var lightingSection: some View {
-        let shadowsOn = sceneManager.isImmersiveOpen
-            ? sceneManager.immersiveShadowsEnabled
-            : sceneManager.tabletopShadowsEnabled
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Lighting & Sky")
@@ -375,35 +377,22 @@ struct ControlPanelView: View {
                     .foregroundStyle(Color.secondary)
                 Spacer()
                 Button {
-                    sceneManager.liveEnvSync.toggle()
+                    if sceneManager.liveEnvSync {
+                        sceneManager.manualTimeTicks = sceneManager.effectiveTimeTicks
+                        sceneManager.liveEnvSync = false
+                    } else {
+                        sceneManager.liveEnvSync = true
+                    }
                 } label: {
                     Text(sceneManager.liveEnvSync ? "Live Sync: On" : "Live Sync: Off")
                         .font(.caption.bold())
                         .foregroundStyle(sceneManager.liveEnvSync ? Color.black : Color.white)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 36)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.liveEnvSync ? Color.green : Color.gray.opacity(0.35))
-                .hoverEffect(.highlight)
-
-                Button {
-                    if sceneManager.isImmersiveOpen {
-                        sceneManager.immersiveShadowsEnabled.toggle()
-                    } else {
-                        sceneManager.tabletopShadowsEnabled.toggle()
-                    }
-                } label: {
-                    Text(shadowsOn ? "Shadows: On" : "Shadows: Off")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 36)
-                }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .tint(shadowsOn ? Color.teal : Color.gray.opacity(0.35))
                 .hoverEffect(.highlight)
             }
 
@@ -739,6 +728,8 @@ struct ControlPanelView: View {
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
+                .disabled(sceneManager.maxSubchunkY <= 0)
+                .opacity(sceneManager.maxSubchunkY <= 0 ? 0.4 : 1.0)
                 .hoverEffect(.highlight)
 
                 Button {
@@ -753,6 +744,8 @@ struct ControlPanelView: View {
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
+                .disabled(sceneManager.maxSubchunkY >= 15)
+                .opacity(sceneManager.maxSubchunkY >= 15 ? 0.4 : 1.0)
                 .hoverEffect(.highlight)
             }
 
@@ -809,6 +802,7 @@ struct ControlPanelView: View {
                         reset()
                     } else {
                         sceneManager.resetDioramaView()
+                        wm.resetWorkspaceAnchor(for: .tabletop)
                     }
                 } label: {
                     Text("Reset Tabletop Position")

@@ -35,16 +35,18 @@ struct InspectorCardView: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 10) {
-                HStack(spacing: 5) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     if isLockedCopy {
                         Image(systemName: "lock.fill")
-                            .font(.caption.bold())
+                            .font(.caption2.bold())
                             .foregroundStyle(Color.cyan)
                     }
                     Text("\(result.x), \(result.y), \(result.z)")
-                        .font(.caption.monospacedDigit())
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
 
                 Spacer(minLength: 4)
@@ -52,38 +54,40 @@ struct InspectorCardView: View {
                 if !isLockedCopy {
                     if let onDuplicateAndLock {
                         Button(action: onDuplicateAndLock) {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 Image(systemName: "lock.doc.fill")
-                                Text("Duplicate & Lock")
+                                Text(isImmersive ? "Lock" : "Duplicate & Lock")
                                     .font(.caption.bold())
                                     .lineLimit(1)
                                     .fixedSize()
                             }
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 40)
                         }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
                         .tint(Color.cyan.opacity(0.85))
+                        .contentShape(.hoverEffect, Capsule())
                         .hoverEffect(.highlight)
                         .help("Create an independent copy locked to this block without locking WAILA")
                     }
 
                     if let onPinCopyIn3D {
                         Button(action: onPinCopyIn3D) {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 Image(systemName: "mappin.and.ellipse")
                                 Text("Pin 3D")
                                     .font(.caption.bold())
                                     .lineLimit(1)
                                     .fixedSize()
                             }
-                            .padding(.horizontal, 11)
-                            .frame(minHeight: 44)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 40)
                         }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
                         .tint(Color.cyan)
+                        .contentShape(.hoverEffect, Capsule())
                         .hoverEffect(.highlight)
                         .help("Pin an independent copy in 3D space above this block")
                     }
@@ -91,19 +95,20 @@ struct InspectorCardView: View {
 
                 if isLockedCopy || isImmersive {
                     Button(action: onFlyHere) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Image(systemName: "location.fill")
-                            Text(isLockedCopy ? "Teleport To" : "Teleport")
+                            Text("Teleport")
                                 .font(.caption.bold())
                                 .lineLimit(1)
                                 .fixedSize()
                         }
-                        .padding(.horizontal, 13)
-                        .frame(minHeight: 44)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 40)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(Color.blue)
+                    .contentShape(.hoverEffect, Capsule())
                     .accessibilityLabel("Teleport To Block")
                     .hoverEffect(.highlight)
                     .help("Teleport camera directly to this block")
@@ -131,7 +136,22 @@ struct InspectorCardView: View {
         if let validationError {
             invalidElementBanner(reason: validationError)
         } else if let error = result.wailaError {
-            unavailable(systemImage: "exclamationmark.triangle", text: "WAILA capture failed: \(error)")
+            VStack(spacing: 10) {
+                unavailable(systemImage: "exclamationmark.triangle", text: "WAILA capture failed: \(error)")
+                if let onRetryValidation {
+                    Button(action: onRetryValidation) {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 40)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(Color.cyan)
+                    .contentShape(.hoverEffect, Capsule())
+                    .hoverEffect(.highlight)
+                }
+            }
         } else if result.wailaImage == nil {
             if isLockedCopy {
                 lockedFallbackSummary
@@ -166,11 +186,12 @@ struct InspectorCardView: View {
                             .font(.caption.bold())
                             .foregroundStyle(Color.black)
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 40)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(Color.cyan)
+                    .contentShape(.hoverEffect, Capsule())
                     .hoverEffect(.highlight)
                 }
             }

@@ -37,7 +37,6 @@ struct DioramaView: View {
 
     @State private var windowRig = WMRig()
     @State private var rs = DioramaRenderState()
-    @State private var alertPulse: Bool = false
 
     var body: some View {
         RealityView { content, attachments in
@@ -47,7 +46,7 @@ struct DioramaView: View {
 
             // Mount SpatialWM v2 workspace (owns Option A Floating Holographic Tabletop stage + all docked/floating HUDs!)
             windowRig.workspaceRoot.removeFromParent()
-            windowRig.workspaceRoot.position = wm.workspaceAnchor(for: .tabletop)
+            windowRig.orbitWorkspaceInTabletop(to: wm.workspaceAnchor(for: .tabletop))
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 1.0)
             content.add(windowRig.workspaceRoot)
 
@@ -101,6 +100,7 @@ struct DioramaView: View {
                     store: wm,
                     isImmersive: false,
                     headWorldPos: nil,
+                    sceneManager: sceneManager,
                     reduceMotion: reduceMotion
                 )
                 if !sceneManager.isImmersiveOpen {
@@ -211,6 +211,9 @@ struct DioramaView: View {
                 dashboardStore.recordPolledBlockMetrics(metrics)
                 sceneManager.updateWidgetAlertBeacons(dashboardStore.triggeredWidgetBeacons)
             }
+            dashboardStore.onBeaconsChanged = { beacons in
+                sceneManager.updateWidgetAlertBeacons(beacons)
+            }
             bridge.onSelfTestRequested = {
                 OnDeviceSelfTest.run(
                     bridge: bridge,
@@ -254,6 +257,11 @@ struct DioramaView: View {
             windowRig.teardown()
             sceneManager.dioramaContainer.removeFromParent()
             sceneManager.isTabletopOpen = false
+            if wm.activeMode == .tabletop {
+                wm.onRecenterWorkspace = nil
+                wm.onWorkspaceAnchorChanged = nil
+                wm.onEnterImmersiveFromTabletop = nil
+            }
         }
         // Quick gaze + pinch: VR Tap-to-Inspect any block on the tabletop (respects Hands-Free View Lock!)
         .simultaneousGesture(
@@ -262,12 +270,6 @@ struct DioramaView: View {
                 .onEnded { value in
                     if WMRig.isChromeEntity(value.entity) { return }
                     if sceneManager.companionViewLocked { return }
-                    if value.entity.name == "TabletopPedestal" {
-                        if wm.primaryWindow(kind: .waila)?.presentation == .floating {
-                            wm.close(.waila)
-                        }
-                        return
-                    }
                     let localPt = value.convert(value.location3D, from: .local, to: sceneManager.worldRoot)
                     let worldPt = sceneManager.worldCoordinates(
                         forWorldRootLocalPoint: SIMD3<Float>(Float(localPt.x), Float(localPt.y), Float(localPt.z))
@@ -433,10 +435,9 @@ struct DioramaView: View {
                     .overlay(
                         Capsule()
                             .strokeBorder(
-                                (isFault ? Color.red : Color.orange).opacity(alertPulse ? 0.95 : 0.20),
-                                lineWidth: alertPulse ? 2.5 : 1.0
+                                (isFault ? Color.red : Color.orange).opacity(0.75),
+                                lineWidth: 1.6
                             )
-                            .scaleEffect(1.0)
                     )
                     .hoverEffect(.highlight)
                     .help("Pause Follow, zoom 3D Desk Radar directly to \(topAlert.label), and inspect its live WAILA")
@@ -511,21 +512,35 @@ struct DioramaView: View {
                     sceneManager.tabletopCompactUnderground.toggle()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: sceneManager.tabletopCompactUnderground ? "square.split.bottomrightquarter" : "cube.fill")
+                        Image(systemName: sceneManager.tabletopCompactUnderground ? "mountain.2.fill" : "cube.fill")
                         Text(sceneManager.tabletopCompactUnderground ? "Surface" : "Full Caves")
                             .font(.caption.bold())
                             .lineLimit(1)
                             .fixedSize()
                     }
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(sceneManager.tabletopCompactUnderground ? Color.black : Color.white)
                     .padding(.horizontal, 10)
                     .frame(minHeight: 40)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .tint(sceneManager.tabletopCompactUnderground ? Color.gray.opacity(0.32) : Color.orange)
+                .tint(sceneManager.tabletopCompactUnderground ? Color.mint : Color.gray.opacity(0.32))
                 .hoverEffect(.highlight)
                 .help("Toggle Compact Underground (clean surface cutaway) vs Full Underground caves")
+
+                Button {
+                    sceneManager.resetDioramaView()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.white)
+                        .frame(width: 40, height: 40)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.circle)
+                .tint(Color.gray.opacity(0.32))
+                .hoverEffect(.highlight)
+                .help("Reset Tabletop zoom, pan, and rotation")
 
                 Button {
                     sceneManager.companionDeskTiltEnabled.toggle()

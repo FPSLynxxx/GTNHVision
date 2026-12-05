@@ -183,24 +183,26 @@ struct CustomDashboardCanvasView: View {
                 }
             }
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isEditing.toggle()
+            if dashboard != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isEditing.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isEditing ? "checkmark" : "slider.horizontal.3")
+                        Text(isEditing ? "Done" : "Edit")
+                            .font(.caption.bold())
+                    }
+                    .foregroundStyle(isEditing ? Color.black : Color.white)
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 40)
                 }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: isEditing ? "checkmark" : "slider.horizontal.3")
-                    Text(isEditing ? "Done" : "Edit")
-                        .font(.caption.bold())
-                }
-                .foregroundStyle(isEditing ? Color.black : Color.white)
-                .padding(.horizontal, 13)
-                .frame(minHeight: 40)
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(isEditing ? Color.green : Color.white.opacity(0.16))
+                .hoverEffect(.highlight)
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(isEditing ? Color.green : Color.white.opacity(0.16))
-            .hoverEffect(.highlight)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -211,11 +213,14 @@ struct CustomDashboardCanvasView: View {
     @ViewBuilder
     private func widgetRows(for dash: CustomDashboardSpec) -> some View {
         let rows = packRows(dash.widgets)
+        let indexById: [UUID: Int] = Dictionary(uniqueKeysWithValues: dash.widgets.enumerated().map { ($0.element.id, $0.offset) })
+        let totalCount = dash.widgets.count
         ForEach(rows.indices, id: \.self) { rIdx in
             let row = rows[rIdx]
             HStack(alignment: .top, spacing: 10) {
                 ForEach(row) { widget in
-                    widgetCard(widget: widget, dashboardId: dash.id)
+                    let idx = indexById[widget.id] ?? 0
+                    widgetCard(widget: widget, dashboardId: dash.id, widgetIndex: idx, totalWidgets: totalCount)
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -247,7 +252,7 @@ struct CustomDashboardCanvasView: View {
         return rows
     }
 
-    private func widgetCard(widget: DashboardWidget, dashboardId: String) -> some View {
+    private func widgetCard(widget: DashboardWidget, dashboardId: String, widgetIndex: Int, totalWidgets: Int) -> some View {
         let reading = store.resolveReading(for: widget, bridge: bridge, sceneManager: sceneManager)
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -283,10 +288,11 @@ struct CustomDashboardCanvasView: View {
                             Image(systemName: "location.fill")
                                 .font(.caption2.bold())
                                 .foregroundStyle(Color.cyan)
-                                .frame(width: 30, height: 30)
+                                .frame(width: 36, height: 36)
                                 .background(Color.cyan.opacity(0.16), in: Circle())
                         }
                         .buttonStyle(.plain)
+                        .contentShape(.hoverEffect, Circle())
                         .hoverEffect(.highlight)
                         .help("Teleport to bound block")
                     }
@@ -382,10 +388,15 @@ struct CustomDashboardCanvasView: View {
                                             sceneManager.teleportTo(x: coord.x, y: coord.y, z: coord.z)
                                         } label: {
                                             Image(systemName: "location.fill")
-                                                .font(.caption2)
+                                                .font(.caption2.bold())
                                                 .foregroundStyle(Color.cyan)
+                                                .frame(width: 36, height: 36)
+                                                .background(Color.cyan.opacity(0.16), in: Circle())
                                         }
                                         .buttonStyle(.plain)
+                                        .contentShape(.hoverEffect, Circle())
+                                        .hoverEffect(.highlight)
+                                        .help("Teleport to \(stage.label)")
                                     }
                                 }
                                 if let ratio = stage.fillRatio {
@@ -471,31 +482,27 @@ struct CustomDashboardCanvasView: View {
 
             if isEditing {
                 Divider().overlay(Color.white.opacity(0.12))
-                HStack(spacing: 6) {
-                    editIconBtn("arrow.up") { store.moveWidget(in: dashboardId, widgetId: widget.id, delta: -1) }
-                    editIconBtn("arrow.down") { store.moveWidget(in: dashboardId, widgetId: widget.id, delta: 1) }
+                HStack(spacing: 4) {
+                    editIconBtn("arrow.up", isDisabled: widgetIndex <= 0) {
+                        store.moveWidget(in: dashboardId, widgetId: widget.id, delta: -1)
+                    }
+                    editIconBtn("arrow.down", isDisabled: widgetIndex >= totalWidgets - 1) {
+                        store.moveWidget(in: dashboardId, widgetId: widget.id, delta: 1)
+                    }
                     editIconBtn(widget.colSpan == 2 ? "rectangle.split.2x1" : "rectangle") {
                         store.toggleWidgetColSpan(in: dashboardId, widgetId: widget.id)
                     }
-                    Spacer()
-                    Button {
+                    Spacer(minLength: 2)
+                    editIconBtn("slider.horizontal.3", tint: Color.cyan) {
                         isEditingNewWidget = false
                         editingWidget = widget
-                    } label: {
-                        Text("Configure")
-                            .font(.caption2.bold())
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 34)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    .tint(Color.blue)
-                    .hoverEffect(.highlight)
+                    .help("Configure widget")
 
                     editIconBtn("trash", tint: Color.red) {
                         store.removeWidget(from: dashboardId, widgetId: widget.id)
                     }
+                    .help("Delete widget")
                 }
             }
         }
@@ -513,16 +520,19 @@ struct CustomDashboardCanvasView: View {
         )
     }
 
-    private func editIconBtn(_ icon: String, tint: Color = Color.white, action: @escaping () -> Void) -> some View {
+    private func editIconBtn(_ icon: String, tint: Color = Color.white, isDisabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.caption.bold())
                 .foregroundStyle(tint)
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 32)
                 .background(tint.opacity(0.14), in: Circle())
         }
         .buttonStyle(.plain)
+        .contentShape(.hoverEffect, Circle())
         .hoverEffect(.highlight)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.35 : 1.0)
     }
 
     // MARK: - Edit Mode Widget Palette (Apple HIG 44pt Capsules)
@@ -632,19 +642,35 @@ struct CustomDashboardCanvasView: View {
 
     private var emptyState: some View {
         VStack(spacing: 14) {
-            Image(systemName: "rectangle.3.group.fill")
-                .font(.largeTitle)
-                .foregroundStyle(Color.cyan)
-            Text("Build a Custom Spatial Dashboard")
-                .font(.headline)
-                .foregroundStyle(Color.white)
-            Button("Create Power Grid GUI") {
-                _ = store.createPowerTemplate()
+            if let lockedId = lockedDashboardId {
+                Image(systemName: "rectangle.slash")
+                    .font(.largeTitle)
+                    .foregroundStyle(Color.secondary)
+                Text("This Custom GUI Was Deleted")
+                    .font(.headline)
+                    .foregroundStyle(Color.white)
+                Button("Close Window") {
+                    wm.closeDashboardWindowsAcrossModes(dashboardId: lockedId)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.red)
+                .hoverEffect(.highlight)
+            } else {
+                Image(systemName: "rectangle.3.group.fill")
+                    .font(.largeTitle)
+                    .foregroundStyle(Color.cyan)
+                Text("Build a Custom Spatial Dashboard")
+                    .font(.headline)
+                    .foregroundStyle(Color.white)
+                Button("Create Power Grid GUI") {
+                    _ = store.createPowerTemplate()
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.cyan)
+                .hoverEffect(.highlight)
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(Color.cyan)
-            .hoverEffect(.highlight)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(24)
@@ -753,7 +779,13 @@ private struct WidgetInspectorSheet: View {
                     if case .staticText = finalDraft.source {
                         finalDraft.source = .staticText(staticBodyText)
                     }
-                    finalDraft.threshold = enableThreshold
+                    let trimmedLabel = finalDraft.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedLabel.isEmpty {
+                        finalDraft.label = finalDraft.source.summaryLabel
+                    } else {
+                        finalDraft.label = trimmedLabel
+                    }
+                    finalDraft.threshold = (enableThreshold && finalDraft.source.supportsThresholdPercent)
                         ? DashboardThresholdRule(
                             comparator: thresholdComp,
                             thresholdPercent: thresholdPercent,
@@ -787,6 +819,35 @@ private struct WidgetInspectorSheet: View {
                             }
                         }
                         .pickerStyle(.menu)
+                        .onChange(of: draft.kind) { _, next in
+                            switch next {
+                            case .sectionLabel:
+                                if case .staticText = draft.source { break }
+                                draft.source = .staticText(staticBodyText)
+                                enableThreshold = false
+                            case .wailaThumbnail:
+                                if case .wailaSnapshot = draft.source { break }
+                                if let c = draft.source.boundBlockCoords {
+                                    let bName = recentBlocks.first { $0.x == c.x && $0.y == c.y && $0.z == c.z }?.name ?? draft.label
+                                    draft.source = .wailaSnapshot(x: c.x, y: c.y, z: c.z, blockName: bName)
+                                } else if let blk = inspectedBlock {
+                                    draft.source = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name)
+                                }
+                                enableThreshold = false
+                            case .productionChain:
+                                if case .productionChain = draft.source { break }
+                                if let c = draft.source.boundBlockCoords {
+                                    let bName = recentBlocks.first { $0.x == c.x && $0.y == c.y && $0.z == c.z }?.name ?? draft.label
+                                    let ref = BoundBlockRef(x: c.x, y: c.y, z: c.z, blockName: bName, slot: nil, dim: currentDim)
+                                    draft.source = .productionChain(stages: [ChainStageBinding(label: bName, blocks: [ref], field: .fluidLevel, accent: draft.accent)])
+                                }
+                                enableThreshold = false
+                            default:
+                                if !draft.source.supportsThresholdPercent {
+                                    enableThreshold = false
+                                }
+                            }
+                        }
                         Picker("Width", selection: $draft.colSpan) {
                             Text("Half Width (1 Col)").tag(1)
                             Text("Full Width (2 Cols)").tag(2)
@@ -911,47 +972,62 @@ private struct WidgetInspectorSheet: View {
                             .pickerStyle(.menu)
                         }
 
-                        Menu {
-                            ForEach(SystemMetricKind.allCases) { metric in
-                                Button(metric.displayName) {
-                                    draft.source = .systemMetric(metric)
-                                    if draft.label.isEmpty || draft.label == draft.kind.displayName {
-                                        draft.label = metric.displayName
+                        HStack(spacing: 8) {
+                            Menu {
+                                ForEach(SystemMetricKind.allCases) { metric in
+                                    Button(metric.displayName) {
+                                        draft.source = .systemMetric(metric)
+                                        enableThreshold = false
+                                        if draft.label.isEmpty || draft.label == draft.kind.displayName {
+                                            draft.label = metric.displayName
+                                        }
                                     }
                                 }
+                            } label: {
+                                Label("System Metric", systemImage: "waveform.path.ecg")
+                                    .font(.caption.bold())
                             }
-                        } label: {
-                            Label("Bind System Metric", systemImage: "waveform.path.ecg")
-                                .font(.caption.bold())
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+
+                            Button {
+                                draft.source = .staticText(staticBodyText)
+                                enableThreshold = false
+                            } label: {
+                                Label("Static Text", systemImage: "text.alignleft")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
                         }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
                     }
 
-                    Divider().overlay(Color.white.opacity(0.12))
+                    if draft.source.supportsThresholdPercent {
+                        Divider().overlay(Color.white.opacity(0.12))
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Threshold Alarm", isOn: $enableThreshold)
-                            .font(.caption.bold())
-                        if enableThreshold {
-                            HStack(spacing: 8) {
-                                Picker("When", selection: $thresholdComp) {
-                                    Text("Below <").tag(ThresholdComparator.below)
-                                    Text("Above >").tag(ThresholdComparator.above)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle("Threshold Alarm", isOn: $enableThreshold)
+                                .font(.caption.bold())
+                            if enableThreshold {
+                                HStack(spacing: 8) {
+                                    Picker("When", selection: $thresholdComp) {
+                                        Text("Below <").tag(ThresholdComparator.below)
+                                        Text("Above >").tag(ThresholdComparator.above)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    Text("\(Int(thresholdPercent))%")
+                                        .font(.caption.monospacedDigit().bold())
+                                        .frame(minWidth: 40)
+                                }
+                                Slider(value: $thresholdPercent, in: 5...95, step: 5)
+                                Picker("Severity", selection: $thresholdSeverity) {
+                                    Text("Warning").tag(ThresholdSeverity.warn)
+                                    Text("Critical").tag(ThresholdSeverity.critical)
                                 }
                                 .pickerStyle(.segmented)
-                                Text("\(Int(thresholdPercent))%")
-                                    .font(.caption.monospacedDigit().bold())
-                                    .frame(minWidth: 40)
+                                Toggle("Spawn 3D Alert Beacon", isOn: $thresholdBeacon)
+                                    .font(.caption)
                             }
-                            Slider(value: $thresholdPercent, in: 5...95, step: 5)
-                            Picker("Severity", selection: $thresholdSeverity) {
-                                Text("Warning").tag(ThresholdSeverity.warn)
-                                Text("Critical").tag(ThresholdSeverity.critical)
-                            }
-                            .pickerStyle(.segmented)
-                            Toggle("Spawn 3D Alert Beacon", isOn: $thresholdBeacon)
-                                .font(.caption)
                         }
                     }
                 }

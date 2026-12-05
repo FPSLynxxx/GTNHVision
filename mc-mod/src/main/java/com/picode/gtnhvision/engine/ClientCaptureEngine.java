@@ -409,7 +409,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         double[] req;
         while (budget-- > 0 && (req = pendingInspectRequests.poll()) != null) {
             if (req.length == 0) {
-                waila.cancel();
+                waila.cancelPrimary();
             } else {
                 handleInspectRequest(mc.theWorld, req[0], req[1], req[2]);
             }

@@ -8,9 +8,20 @@ final class BridgeClient: ObservableObject {
         didSet { UserDefaults.standard.set(hostAddress, forKey: "gtnh.bridge.hostAddress") }
     }
     @Published var isConnected: Bool = false
+    @Published var isConnecting: Bool = false
     @Published var isReconnecting: Bool = false
     @Published var autoReconnectEnabled: Bool = true {
-        didSet { UserDefaults.standard.set(autoReconnectEnabled, forKey: "gtnh.bridge.autoReconnect") }
+        didSet {
+            UserDefaults.standard.set(autoReconnectEnabled, forKey: "gtnh.bridge.autoReconnect")
+            if !autoReconnectEnabled {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                if isReconnecting { isReconnecting = false }
+                if !isConnected && !isConnecting {
+                    statusText = "Disconnected"
+                }
+            }
+        }
     }
     @Published var statusText: String = "Disconnected"
     @Published var worldName: String = "GTNH Vision"
@@ -97,9 +108,11 @@ final class BridgeClient: ObservableObject {
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !cleaned.isEmpty, let url = URL(string: "ws://\(cleaned)/ws") else {
             statusText = "Invalid host"
+            isConnecting = false
             isReconnecting = false
             return
         }
+        isConnecting = true
         statusText = isRetry ? "Reconnecting…" : "Connecting..."
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 64 * 1024 * 1024 // Allow large texture atlas PNG
@@ -136,6 +149,7 @@ final class BridgeClient: ObservableObject {
         preAtlasPatchQueue.removeAll()
         let wasConnected = isConnected
         if isConnected { isConnected = false }
+        if isConnecting { isConnecting = false }
         if markManualDisconnect {
             statusText = "Disconnected"
         }
@@ -269,6 +283,7 @@ final class BridgeClient: ObservableObject {
                 guard self.wsTask === task, self.connectionGen == gen else { break }
                 if !isConnected {
                     reconnectAttempt = 0
+                    isConnecting = false
                     isReconnecting = false
                     reconnectTask?.cancel()
                     reconnectTask = nil
@@ -283,6 +298,7 @@ final class BridgeClient: ObservableObject {
                 if !Task.isCancelled, self.wsTask === task, self.connectionGen == gen {
                     wsTask = nil
                     isInspectStreamActive = false
+                    isConnecting = false
                     isConnected = false
                     statusText = "Disconnected (\(error.localizedDescription))"
                     onDisconnected?()

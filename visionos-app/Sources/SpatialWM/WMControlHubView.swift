@@ -532,11 +532,13 @@ struct WMControlHubView: View {
                         }
 
                         if isCreatingLockGroup {
+                            let groupableWindows = wm.openWindows.filter { $0.presentation == .floating }
+                            let validPickedIds = selectedGroupWindowIds.filter { pid in groupableWindows.contains { $0.id == pid } }
                             VStack(alignment: .leading, spacing: 10) {
                                 TextField("Group name (e.g. Factory Ops)", text: $newGroupName)
                                     .textFieldStyle(.roundedBorder)
-                                ForEach(wm.openWindows) { w in
-                                    let picked = selectedGroupWindowIds.contains(w.id)
+                                ForEach(groupableWindows) { w in
+                                    let picked = validPickedIds.contains(w.id)
                                     Button {
                                         if picked { selectedGroupWindowIds.remove(w.id) }
                                         else { selectedGroupWindowIds.insert(w.id) }
@@ -566,10 +568,10 @@ struct WMControlHubView: View {
                                         .buttonStyle(.plain)
                                     }
                                     Spacer()
-                                    Button("Lock \(selectedGroupWindowIds.count)") {
+                                    Button("Lock \(validPickedIds.count)") {
                                         let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
                                         _ = wm.lockWindowsTogether(
-                                            Array(selectedGroupWindowIds),
+                                            Array(validPickedIds),
                                             name: trimmed.isEmpty ? nil : trimmed,
                                             color: newGroupColor
                                         )
@@ -579,7 +581,7 @@ struct WMControlHubView: View {
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .buttonBorderShape(.capsule)
-                                    .disabled(selectedGroupWindowIds.count < 2)
+                                    .disabled(validPickedIds.count < 2)
                                 }
                             }
                             .padding(12)
@@ -634,6 +636,9 @@ struct WMControlHubView: View {
                         }
                     WMHigIconButton(systemImage: "checkmark", label: "Save Group Name", tint: Color.accentColor.opacity(0.22), foreground: Color.accentColor) {
                         wm.renameLockGroup(id: grp.id, to: groupRenameDraft)
+                        renamingGroupId = nil
+                    }
+                    WMHigIconButton(systemImage: "xmark", label: "Cancel Rename", tint: Color.secondary.opacity(0.16)) {
                         renamingGroupId = nil
                     }
                 } else {
@@ -704,6 +709,9 @@ struct WMControlHubView: View {
                     }
                 WMHigIconButton(systemImage: "checkmark", label: "Save Name", tint: Color.accentColor.opacity(0.22), foreground: Color.accentColor) {
                     wm.renameWindow(id: win.id, name: windowRenameDraft)
+                    renamingWindowId = nil
+                }
+                WMHigIconButton(systemImage: "xmark", label: "Cancel Rename", tint: Color.secondary.opacity(0.16)) {
                     renamingWindowId = nil
                 }
             } else {
@@ -804,6 +812,10 @@ struct WMControlHubView: View {
                     TextField("Preset name (e.g. Power Ops)", text: $newPresetName)
                         .textFieldStyle(.roundedBorder)
                         .font(.body.weight(.medium))
+                        .onSubmit {
+                            _ = wm.savePreset(named: newPresetName)
+                            newPresetName = ""
+                        }
                     Button {
                         _ = wm.savePreset(named: newPresetName)
                         newPresetName = ""
@@ -839,6 +851,9 @@ struct WMControlHubView: View {
                                     }
                                 WMHigIconButton(systemImage: "checkmark", label: "Save Preset Name", tint: Color.accentColor.opacity(0.22), foreground: Color.accentColor) {
                                     wm.renamePreset(id: preset.id, to: presetRenameDraft)
+                                    renamingPresetId = nil
+                                }
+                                WMHigIconButton(systemImage: "xmark", label: "Cancel Rename", tint: Color.secondary.opacity(0.16)) {
                                     renamingPresetId = nil
                                 }
                             } else {
@@ -917,6 +932,7 @@ struct WMControlHubView: View {
 /// the native XROS Control Hub or exit back to Tabletop even if all 2D windows were closed.
 struct WMImmersiveEscapePillView: View {
     @ObservedObject var wm: WMStore
+    @EnvironmentObject private var sceneManager: SceneManager
 
     var body: some View {
         HStack(spacing: 16) {
@@ -943,6 +959,7 @@ struct WMImmersiveEscapePillView: View {
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
+            .disabled(sceneManager.isTransitioningSpace)
             .contentShape(.hoverEffect, Capsule())
             .hoverEffect(.highlight)
         }

@@ -78,67 +78,81 @@ struct EnvironmentWindowView: View {
     // MARK: - 2. Live Server Sync vs. Local Visual Time Scrubber
 
     private var timeControlSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Day / Night Cycle")
-                    .font(.caption.bold())
-                    .foregroundStyle(Color.secondary)
-                Spacer()
-                Button {
-                    sceneManager.liveEnvSync.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: sceneManager.liveEnvSync ? "antenna.radiowaves.left.and.right" : "hand.raised.fill")
-                        Text(sceneManager.liveEnvSync ? "Live Sync: On" : "Manual Preview")
-                            .font(.caption.bold())
+        TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Day / Night Cycle")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    Button {
+                        if sceneManager.liveEnvSync {
+                            // Seed manualTimeTicks from live clock BEFORE turning off Live Sync so clock never jumps to stale Noon!
+                            sceneManager.manualTimeTicks = sceneManager.effectiveTimeTicks
+                            sceneManager.liveEnvSync = false
+                        } else {
+                            sceneManager.liveEnvSync = true
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: sceneManager.liveEnvSync ? "antenna.radiowaves.left.and.right" : "hand.raised.fill")
+                            Text(sceneManager.liveEnvSync ? "Live Sync: On" : "Manual Preview")
+                                .font(.caption.bold())
+                        }
+                        .foregroundStyle(sceneManager.liveEnvSync ? Color.black : Color.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
                     }
-                    .foregroundStyle(sceneManager.liveEnvSync ? Color.black : Color.white)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 42)
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.liveEnvSync ? Color.green : Color.orange)
+                    .contentShape(.hoverEffect, Capsule())
+                    .hoverEffect(.highlight)
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .tint(sceneManager.liveEnvSync ? Color.green : Color.orange)
-                .hoverEffect(.highlight)
-            }
 
-            Slider(
-                value: Binding(
-                    get: { Double(sceneManager.effectiveTimeTicks) },
-                    set: { newVal in
-                        sceneManager.liveEnvSync = false
-                        sceneManager.manualTimeTicks = Float(newVal)
-                    }
-                ),
-                in: 0...23999,
-                step: 100
-            )
-            .tint(Color.cyan)
+                Slider(
+                    value: Binding(
+                        get: { Double(sceneManager.effectiveTimeTicks) },
+                        set: { newVal in
+                            sceneManager.manualTimeTicks = Float(newVal)
+                            if sceneManager.liveEnvSync {
+                                sceneManager.liveEnvSync = false
+                            }
+                        }
+                    ),
+                    in: 0...23999,
+                    step: 100
+                )
+                .tint(Color.cyan)
 
-            HStack(spacing: 8) {
-                timePresetBtn("Dawn", ticks: 0)
-                timePresetBtn("Noon", ticks: 6000)
-                timePresetBtn("Sunset", ticks: 12600)
-                timePresetBtn("Night", ticks: 18000)
+                HStack(spacing: 8) {
+                    timePresetBtn("Dawn", ticks: 0)
+                    timePresetBtn("Noon", ticks: 6000)
+                    timePresetBtn("Sunset", ticks: 12600)
+                    timePresetBtn("Night", ticks: 18000)
+                }
             }
         }
     }
 
     private func timePresetBtn(_ label: String, ticks: Float) -> some View {
-        let isNear = !sceneManager.liveEnvSync && abs(sceneManager.manualTimeTicks - ticks) < 900
+        let diff = abs(sceneManager.manualTimeTicks - ticks)
+        let wrapDist = min(diff, 24000.0 - diff)
+        let isNear = !sceneManager.liveEnvSync && wrapDist < 900
         return Button {
-            sceneManager.liveEnvSync = false
             sceneManager.manualTimeTicks = ticks
+            if sceneManager.liveEnvSync { sceneManager.liveEnvSync = false }
         } label: {
             Text(label)
                 .font(.caption.bold())
                 .foregroundStyle(Color.white)
                 .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 40)
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(.borderedProminent)
         .buttonBorderShape(.capsule)
         .tint(isNear ? Color.orange : Color.white.opacity(0.14))
+        .contentShape(.hoverEffect, Capsule())
         .hoverEffect(.highlight)
     }
 
@@ -188,35 +202,43 @@ struct EnvironmentWindowView: View {
                 )
             }
 
-            HStack(spacing: 6) {
-                Button {
-                    sceneManager.manualWeatherOverride = nil
-                } label: {
-                    Text("Live")
-                        .font(.caption2.bold())
-                        .foregroundStyle(sceneManager.manualWeatherOverride == nil ? Color.black : Color.white)
-                        .frame(maxWidth: .infinity, minHeight: 42)
-                }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .tint(sceneManager.manualWeatherOverride == nil ? Color.green : Color.white.opacity(0.14))
-                .hoverEffect(.highlight)
-
-                ForEach(WeatherKind.allCases) { wk in
-                    let active = sceneManager.manualWeatherOverride == wk
+            if sceneManager.currentDimension != 0 {
+                Text("Weather overrides apply in Overworld only (\(sceneManager.dimensionName) has no precipitation).")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
                     Button {
-                        sceneManager.manualWeatherOverride = wk
+                        sceneManager.manualWeatherOverride = nil
                     } label: {
-                        Text(wk.rawValue)
-                            .font(.caption2.bold())
-                            .foregroundStyle(Color.white)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: 42)
+                        Text("Live")
+                            .font(.caption.bold())
+                            .foregroundStyle(sceneManager.manualWeatherOverride == nil ? Color.black : Color.white)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
-                    .tint(active ? Color.blue : Color.white.opacity(0.14))
+                    .tint(sceneManager.manualWeatherOverride == nil ? Color.green : Color.white.opacity(0.14))
+                    .contentShape(.hoverEffect, Capsule())
                     .hoverEffect(.highlight)
+
+                    ForEach(WeatherKind.allCases) { wk in
+                        let active = sceneManager.manualWeatherOverride == wk
+                        Button {
+                            sceneManager.manualWeatherOverride = wk
+                        } label: {
+                            Text(wk.rawValue)
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.white)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(active ? Color.blue : Color.white.opacity(0.14))
+                        .contentShape(.hoverEffect, Capsule())
+                        .hoverEffect(.highlight)
+                    }
                 }
             }
         }

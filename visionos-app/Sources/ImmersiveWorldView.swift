@@ -235,6 +235,8 @@ struct ImmersiveWorldView: View {
                     store: wm,
                     isImmersive: true,
                     headWorldPos: headWorldPos,
+                    worldOffset: sceneManager.immersiveFlyOffset,
+                    sceneManager: sceneManager,
                     reduceMotion: reduceMotion
                 )
                 sceneManager.stepWorldAnimations(dt: dt)
@@ -276,6 +278,7 @@ struct ImmersiveWorldView: View {
             }
             Attachment(id: WMRig.escapePillAttachmentId) {
                 WMImmersiveEscapePillView(wm: wm)
+                    .environmentObject(sceneManager)
             }
             ForEach(wm.visibleWindows) { win in
                 Attachment(id: win.id) {
@@ -306,7 +309,12 @@ struct ImmersiveWorldView: View {
                 }
             }
             wm.onSummonControlHub = {
-                if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
+                if sceneManager.isCompanionWindowOpen {
+                    // Dismiss & reopen so ControlHub spawns cleanly right in front of your current gaze!
+                    dismissWindow(id: "ControlHub")
+                    sceneManager.isCompanionWindowOpen = false
+                }
+                if !sceneManager.isControlHubOpenRequested {
                     sceneManager.isControlHubOpenRequested = true
                     openWindow(id: "ControlHub")
                     Task { @MainActor in
@@ -352,6 +360,9 @@ struct ImmersiveWorldView: View {
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
                 sceneManager.updateWidgetAlertBeacons(dashboardStore.triggeredWidgetBeacons)
+            }
+            dashboardStore.onBeaconsChanged = { beacons in
+                sceneManager.updateWidgetAlertBeacons(beacons)
             }
             bridge.onSelfTestRequested = {
                 OnDeviceSelfTest.run(
@@ -652,10 +663,10 @@ struct ImmersiveWorldView: View {
                 materials: [mat]
             )
             grab.name = Self.frontPillGrabName
-            grab.position = SIMD3<Float>(0, 0.044, 0.004)
+            grab.position = SIMD3<Float>(0, 0.056, 0.0)
             grab.components.set(InputTargetComponent())
             grab.components.set(HoverEffectComponent())
-            grab.collision = CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.24, 0.055, 0.04))])
+            grab.collision = CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.22, 0.026, 0.024))])
             rs.frontPillRoot.addChild(grab)
             rs.frontPillGrabEntity = grab
         }

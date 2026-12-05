@@ -54,6 +54,7 @@ final class WMRig {
     // while preserving exact apparent angular size — ZERO Early-Z penalty on the 3D Minecraft world!)
     private var occlusionCheckAccum: Float = 0.08
     private var lastOcclusionHeadPos: SIMD3<Float> = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+    private var lastOcclusionWorldOffset: SIMD3<Float> = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
     private var lastOcclusionLayoutVersion: Int = -1
     private var targetOcclusionFactor: [String: Float] = [:]
     private var currentOcclusionFactor: [String: Float] = [:]
@@ -88,11 +89,12 @@ final class WMRig {
     private static let tetherRodMesh = MeshResource.generateCylinder(height: 1.0, radius: 0.5)
     private static let tetherDotMesh = MeshResource.generateSphere(radius: 0.5)
     private static let grabCollision = CollisionComponent(
-        shapes: [.generateBox(size: SIMD3<Float>(1.18, 3.2, 3.0))],
+        shapes: [.generateBox(size: SIMD3<Float>(1.18, 2.6, 2.2))],
         filter: CollisionFilter(group: [.default, SceneManager.uiCollisionGroup], mask: .all)
     )
+    // Compact 1.8 cm radius (3.6 cm diameter) resize handle collider — keeps bottom-corner buttons 100% unblocked!
     private static let resizeCollision = CollisionComponent(
-        shapes: [.generateSphere(radius: 2.0)],
+        shapes: [.generateSphere(radius: 0.72)],
         filter: CollisionFilter(group: [.default, SceneManager.uiCollisionGroup], mask: .all)
     )
 
@@ -180,10 +182,29 @@ final class WMRig {
     }
 
     static func isChromeEntity(_ entity: Entity) -> Bool {
-        entity.name == orbitGrabName
-            || entity.name.hasPrefix(grabPrefix)
-            || entity.name.hasPrefix(resizeBRPrefix)
-            || entity.name.hasPrefix(resizeBLPrefix)
+        var cur: Entity? = entity
+        while let e = cur {
+            let n = e.name
+            // If we hit the 3D Minecraft terrain containers first, this is world geometry (NOT UI chrome!)
+            if n == "DioramaContainer" || n == "GTNHWorldRoot" || n == "WMTabletopStageHost" || n == "WMTabletopOffsetCompensator" {
+                return false
+            }
+            if n == orbitGrabName
+                || n.hasPrefix(grabPrefix)
+                || n.hasPrefix(resizeBRPrefix)
+                || n.hasPrefix(resizeBLPrefix)
+                || n.hasPrefix("WMNode:")
+                || n == "WMWorkspaceRoot"
+                || n == "WMStatusBarRoot"
+                || n == escapePillAttachmentId
+                || n == "TabletopFrontPillRoot"
+                || n == "TabletopFrontPillGrab"
+                || e is ViewAttachmentEntity {
+                return true
+            }
+            cur = e.parent
+        }
+        return false
     }
 
     // MARK: - Workspace Orbit Placement / Alignment
@@ -259,13 +280,15 @@ final class WMRig {
             }
             escapeAtt.position = orbitHandlePosition + SIMD3<Float>(0, -0.06, 0.02)
             escapeAtt.orientation = simd_quatf(angle: -0.12, axis: SIMD3<Float>(1, 0, 0))
+            escapeAtt.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 240))
             escapeAtt.isEnabled = isImmersive
         }
 
         let needsTabletopPinTrack = !isImmersive && store.hasWorldPinnedWindows
         let tabletopShouldRender = !isImmersive && !store.areAllHidden && (store.windows.first(where: { $0.kind == .tabletop })?.isVisibleInSpace ?? false)
         let tabletopDetached = tabletopShouldRender && (sceneManager.dioramaContainer.parent !== tabletopOffsetCompensator || !sceneManager.dioramaContainer.isEnabled)
-        if !force && !needsTabletopPinTrack && !tabletopDetached && lastSyncedVersion == store.layoutVersion
+        let handleStateChanged = (store.draggingWindowId != lastDraggingId) || (store.resizingWindowId != lastResizingId)
+        if !force && !needsTabletopPinTrack && !tabletopDetached && !handleStateChanged && lastSyncedVersion == store.layoutVersion
             && store.draggingWindowId == nil && store.resizingWindowId == nil {
             let missingAttachment = store.visibleWindows.contains {
                 windowAttachments[$0.id] == nil && attachments.entity(for: $0.id) != nil
@@ -511,6 +534,8 @@ final class WMRig {
         store: WMStore,
         isImmersive: Bool,
         headWorldPos: SIMD3<Float>?,
+        worldOffset: SIMD3<Float> = .zero,
+        sceneManager: SceneManager? = nil,
         reduceMotion: Bool = false
     ) {
         let clampedDt = min(max(dt, 0.001), 0.05)
@@ -614,10 +639,12 @@ final class WMRig {
             // forward along the eye ray with matching perspective scale so it is NEVER occluded and NEVER changes apparent size!
             occlusionCheckAccum += clampedDt
             let headMoved = simd_distance(headPos, lastOcclusionHeadPos) > 0.015
+            let worldMoved = simd_distance(worldOffset, lastOcclusionWorldOffset) > 0.05
             let layoutChanged = store.layoutVersion != lastOcclusionLayoutVersion
-            if occlusionCheckAccum >= 0.08, (headMoved || layoutChanged), let scene = workspaceRoot.scene {
+            if occlusionCheckAccum >= 0.08, (headMoved || worldMoved || layoutChanged), let scene = workspaceRoot.scene {
                 occlusionCheckAccum = 0
                 lastOcclusionHeadPos = headPos
+                lastOcclusionWorldOffset = worldOffset
                 lastOcclusionLayoutVersion = store.layoutVersion
                 for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
                     if store.draggingWindowId == win.id || store.resizingWindowId == win.id {
@@ -694,6 +721,19 @@ final class WMRig {
                     node.position = basePos
                     node.scale = baseScale
                 }
+            }
+        } else if !isImmersive, store.hasWorldPinnedWindows, let sm = sceneManager {
+            // Keep Tabletop `.worldPinned` cards & tether rods locked smoothly onto blocks during 90 Hz pan/rotate/zoom!
+            for win in store.windows where win.isVisibleInSpace {
+                guard case .worldPinned(let bx, let by, let bz) = win.presentation,
+                      let node = windowNodes[win.id] else { continue }
+                let localPt = sm.localPositionInWorldRoot(x: bx, y: by, z: bz)
+                let blockInWs = workspaceRoot.convert(position: localPt, from: sm.worldRoot)
+                let cardPos = blockInWs + SIMD3<Float>(0, 0.14, 0.04)
+                node.position = cardPos
+                baseNodePositions[win.id] = cardPos
+                targetPositions[win.id] = cardPos
+                updateTether(id: win.id, from: blockInWs, to: cardPos)
             }
         }
     }
@@ -836,9 +876,9 @@ final class WMRig {
             let w = max(0.09, min(curW * 0.44, 0.19))
             grab.scale = SIMD3<Float>(w, 0.009, 0.009)
             if isTabletop {
-                grab.position = SIMD3<Float>(0, -hh - 0.036 * s, 0.224 * s)
+                grab.position = SIMD3<Float>(0, -hh - max(0.036, 0.036 * s), 0.224 * s)
             } else {
-                grab.position = SIMD3<Float>(0, -hh - 0.017, 0.004)
+                grab.position = SIMD3<Float>(0, -hh - 0.022, 0.004)
             }
             grab.isEnabled = enabled
         }
@@ -846,18 +886,18 @@ final class WMRig {
         if let rBR = resizeBRHandles[id] {
             rBR.scale = SIMD3<Float>(repeating: len)
             if isTabletop {
-                rBR.position = SIMD3<Float>(max(hw + 0.009, 0.144 * s), -hh - 0.026 * s, 0.225 * s)
+                rBR.position = SIMD3<Float>(max(hw + 0.022, 0.156 * s), -hh - max(0.026, 0.026 * s), 0.225 * s)
             } else {
-                rBR.position = SIMD3<Float>(hw + 0.009, -hh - 0.009, 0.005)
+                rBR.position = SIMD3<Float>(hw + 0.022, -hh - 0.022, 0.004)
             }
             rBR.isEnabled = enabled
         }
         if let rBL = resizeBLHandles[id] {
             rBL.scale = SIMD3<Float>(repeating: len)
             if isTabletop {
-                rBL.position = SIMD3<Float>(-max(hw + 0.009, 0.144 * s), -hh - 0.026 * s, 0.225 * s)
+                rBL.position = SIMD3<Float>(-max(hw + 0.022, 0.156 * s), -hh - max(0.026, 0.026 * s), 0.225 * s)
             } else {
-                rBL.position = SIMD3<Float>(-hw - 0.009, -hh - 0.009, 0.005)
+                rBL.position = SIMD3<Float>(-hw - 0.022, -hh - 0.022, 0.004)
             }
             rBL.isEnabled = enabled
         }

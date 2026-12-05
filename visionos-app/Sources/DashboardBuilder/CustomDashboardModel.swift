@@ -117,6 +117,16 @@ enum BlockFieldExtractor: String, CaseIterable, Codable, Identifiable {
         case .storageCount: return "Stored Item Count"
         }
     }
+
+    /// Whether this block field produces a 0–100% numeric value that can evaluate threshold alarm rules.
+    var supportsThresholdPercent: Bool {
+        switch self {
+        case .energyCharge, .fluidLevel, .machineProgress, .storageCount:
+            return true
+        case .energyRate, .machineStatus:
+            return false
+        }
+    }
 }
 
 /// Reference to an explicitly user-assigned world block (optionally targeting a specific Storage Drawer slot `0–3` and dimension).
@@ -274,6 +284,17 @@ enum DashboardDataSource: Equatable, Codable {
 
     var boundBlockCoords: (x: Int, y: Int, z: Int)? {
         allBoundCoords.first
+    }
+
+    /// Only block sources whose extracted field produces a 0–100% fill/charge/progress ratio can evaluate threshold alarms.
+    var supportsThresholdPercent: Bool {
+        switch self {
+        case .worldBlock(_, _, _, _, let field),
+             .multiBlockAggregate(_, let field, _):
+            return field.supportsThresholdPercent
+        case .systemMetric, .productionChain, .wailaSnapshot, .staticText:
+            return false
+        }
     }
 }
 
