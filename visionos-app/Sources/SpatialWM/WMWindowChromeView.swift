@@ -50,9 +50,9 @@ struct WMHigIconButton: View {
 /// - Calm `64 pt` title bar with `≥60 pt` center-to-center gaze spacing (secondary actions tucked into a crisp `Menu`)
 /// - Respects `@Environment(\.accessibilityReduceMotion)`
 struct WMWindowChromeView<Content: View, StatusContent: View>: View {
-    static let outerCornerRadius: CGFloat = 32
-    static let contentInset: CGFloat = 16
-    static let innerCornerRadius: CGFloat = outerCornerRadius - contentInset // 16 pt concentric
+    static var outerCornerRadius: CGFloat { 32 }
+    static var contentInset: CGFloat { 16 }
+    static var innerCornerRadius: CGFloat { outerCornerRadius - contentInset } // 16 pt concentric
 
     let window: WMWindow
     var lockGroup: WMLockGroup? = nil

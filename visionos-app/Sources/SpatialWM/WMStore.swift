@@ -83,8 +83,8 @@ final class WMStore: ObservableObject {
 
     // MARK: - Initialization
 
-    init(ephemeral: Bool = false, persistence: WMPersistence? = nil, imageCache: WMImageCache = .shared) {
-        self.imageCache = imageCache
+    init(ephemeral: Bool = false, persistence: WMPersistence? = nil, imageCache: WMImageCache? = nil) {
+        self.imageCache = imageCache ?? .shared
         self.persistence = ephemeral ? nil : (persistence ?? WMPersistence())
 
         if !ephemeral, let loaded = self.persistence?.load() {
