@@ -153,6 +153,8 @@ final class SpatialWMTests: XCTestCase {
         let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("wm_persist_\(UUID().uuidString).json")
         let persistence = WMPersistence(fileURL: tmpFile)
         let store = WMStore(ephemeral: false, persistence: persistence)
+        // Clear the central Tabletop stage so Panel A (-0.40) dragging +0.15 doesn't collide with it and bounce the lock group back.
+        store.close(.tabletop)
 
         let a = store.popOut(kind: .waila, title: "Panel A", near: SIMD3<Float>(-0.40, 0.10, 0))
         let b = store.popOut(kind: .environment, title: "Panel B", near: SIMD3<Float>(0.40, 0.10, 0))
