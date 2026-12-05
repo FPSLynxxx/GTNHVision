@@ -63,11 +63,11 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
 
     var defaultSizePt: CGSize {
         switch self {
-        case .tabletop: return CGSize(width: 640, height: 380)
+        case .tabletop: return CGSize(width: 360, height: 56)
         case .waila: return CGSize(width: 492, height: 340)
         case .alerts: return CGSize(width: 424, height: 350)
-        case .dashboards: return CGSize(width: 468, height: 520)
-        case .environment: return CGSize(width: 428, height: 540)
+        case .dashboards: return CGSize(width: 468, height: 460)
+        case .environment: return CGSize(width: 428, height: 460)
         case .custom: return CGSize(width: 424, height: 380)
         }
     }
@@ -87,12 +87,12 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
         switch mode {
         case .tabletop:
             switch self {
-            case .tabletop: return SIMD3<Float>(0.0, -0.06, 0.08)
-            case .waila: return SIMD3<Float>(0.44, 0.08, 0.02)
-            case .alerts: return SIMD3<Float>(0.44, -0.18, 0.02)
-            case .dashboards: return SIMD3<Float>(0.0, 0.24, -0.02)
-            case .environment: return SIMD3<Float>(-0.44, 0.08, 0.02)
-            case .custom: return SIMD3<Float>(-0.44, -0.18, 0.02)
+            case .tabletop: return SIMD3<Float>(0.0, 0.02, 0.0)
+            case .waila: return SIMD3<Float>(0.56, 0.22, 0.0)
+            case .alerts: return SIMD3<Float>(0.56, -0.22, 0.0)
+            case .environment: return SIMD3<Float>(-0.56, 0.22, 0.0)
+            case .dashboards: return SIMD3<Float>(-0.56, -0.25, 0.0)
+            case .custom: return SIMD3<Float>(-0.56, -0.25, 0.0)
             }
         case .immersive:
             switch self {
@@ -520,7 +520,7 @@ struct WMPreset: Identifiable, Equatable, Codable {
 
 /// Versioned root persistence document written atomically to disk.
 struct WMPersistedStateV2: Equatable, Codable {
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 3
 
     var schemaVersion: Int = currentSchemaVersion
     var activeMode: WMViewMode = .tabletop

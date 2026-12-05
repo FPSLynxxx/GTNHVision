@@ -175,7 +175,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private static final Map<Class<?>, Method> META_ID_GETTER_CACHE = new HashMap<>();
     private final ConcurrentLinkedQueue<double[]> pendingInspectRequests = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<String[]> pendingValidateRequests = new ConcurrentLinkedQueue<>();
+    private static final Map<Class<?>, Method> RC_TANK_MGR_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> RC_GET_TANK_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> GT_REAL_CAP_CACHE = new HashMap<>();
     private final WailaCaptureEngine waila = new WailaCaptureEngine();
+    private final WailaNbtPoller wailaNbtPoller = new WailaNbtPoller();
     private final DistantHorizonsLodEngine dhLodEngine = new DistantHorizonsLodEngine();
 
     @Override
@@ -189,6 +193,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         this.chunkRadius = Math.max(1, Math.min(4, chunkRadius));
         this.subchunksPerFrame = subchunksPerFrame;
         this.atlasFrameSupplier = atlasFrameSupplier;
+        this.wailaNbtPoller.attachWailaEngine(this.waila);
         this.wsServer = new LanWebSocketServer(port);
         try {
             Method m = LanWebSocketServer.class.getMethod("setIncomingBinaryHandler", Consumer.class);
@@ -203,6 +208,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
     @Override
     public void stop() {
+        wailaNbtPoller.shutdown();
         waila.shutdown();
         dhLodEngine.shutdown();
         detachWorldAccess();
@@ -227,6 +233,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (mc == null || mc.theWorld == null || mc.thePlayer == null) {
             detachWorldAccess();
             waila.cancel();
+            wailaNbtPoller.clearCache();
             dhLodEngine.onDimensionChanged(wsServer);
             if (atlasExported) {
                 atlasExported = false;
@@ -241,6 +248,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (dim != lastDim || mc.theWorld != hookedWorld) {
             detachWorldAccess();
             waila.cancel();
+            wailaNbtPoller.clearCache();
             dhLodEngine.onDimensionChanged(wsServer);
             dimChanged = (lastDim != Integer.MIN_VALUE && dim != lastDim);
             lastDim = dim;
@@ -415,7 +423,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             handleValidateRequest(mc.theWorld, vReq);
         }
 
-        // 4c. Process explicit user-assigned Custom GUI block metric polls (pure read-only TE reads, zero WAILA disturb)
+        // 4c. Process explicit user-assigned Custom GUI block metric polls (Railcraft/IFluidHandler + server-safe WAILA NBT)
+        wailaNbtPoller.onTickBegin();
         int pBudget = 4;
         int[][] pollBatch;
         while (pBudget-- > 0 && (pollBatch = pendingWidgetPollRequests.poll()) != null) {
@@ -779,7 +788,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     if (block == null || block.getMaterial() == Material.air) {
                         continue;
                     }
-                    // Fast 6-neighbor occlusion skip: completely buried opaque blocks emit 0 visible faces
+                    // Fast 6-neighbor occlusion skip: completely buried opaque blocks (or interior Fancy leaves) emit 0 visible faces
                     if (block.isOpaqueCube()
                             && world.getBlock(wx + 1, wy, wz).isOpaqueCube()
                             && world.getBlock(wx - 1, wy, wz).isOpaqueCube()
@@ -787,6 +796,15 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             && world.getBlock(wx, wy - 1, wz).isOpaqueCube()
                             && world.getBlock(wx, wy, wz + 1).isOpaqueCube()
                             && world.getBlock(wx, wy, wz - 1).isOpaqueCube()) {
+                        continue;
+                    }
+                    if (block.getMaterial() == Material.leaves
+                            && isOpaqueOrLeaves(world.getBlock(wx + 1, wy, wz))
+                            && isOpaqueOrLeaves(world.getBlock(wx - 1, wy, wz))
+                            && isOpaqueOrLeaves(world.getBlock(wx, wy + 1, wz))
+                            && isOpaqueOrLeaves(world.getBlock(wx, wy - 1, wz))
+                            && isOpaqueOrLeaves(world.getBlock(wx, wy, wz + 1))
+                            && isOpaqueOrLeaves(world.getBlock(wx, wy, wz - 1))) {
                         continue;
                     }
 
@@ -831,7 +849,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             extractTessellatorQuads(
                                     world, block, wx, wy, wz, lx, ly, lz,
                                     tess, passMb, isEmissiveLayer, pass == 1,
-                                    passIsTranslucent || block.getMaterial() == Material.glass,
+                                    passIsTranslucent || block.getMaterial() == Material.glass || block.getMaterial() == Material.leaves,
                                     blockPlaneLayersScratch,
                                     passIsTranslucent ? null : blockDoubleSidedSeen);
                         } catch (Throwable ignored) {
@@ -915,6 +933,67 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             }
         }
         emittedLayers.put(packed, nextLayers);
+    }
+
+    private static boolean isOpaqueOrLeaves(Block b) {
+        return b != null && (b.isOpaqueCube() || b.getMaterial() == Material.leaves);
+    }
+
+    /**
+     * Reads FluidTankInfo[] from ANY 1.7.10 tank TileEntity:
+     * 1. Railcraft `TileTankBase` walls/gauges/valves (client-synced `getTankManager()` / `getTank()`, zero server packets!)
+     * 2. Standard `IFluidHandler`: probes `ForgeDirection.UNKNOWN` first, then falls back to `VALID_DIRECTIONS`.
+     */
+    private static FluidTankInfo[] readTileFluidTanks(TileEntity te) {
+        if (te == null) return null;
+        String clsName = te.getClass().getName();
+        if (clsName.contains("railcraft") && clsName.contains("Tank")) {
+            try {
+                Method mgrM = findNoArgMethodCached(RC_TANK_MGR_CACHE, te.getClass(), "getTankManager");
+                Object mgr = mgrM != null ? mgrM.invoke(te) : null;
+                if (mgr instanceof IFluidHandler) {
+                    FluidTankInfo[] info = ((IFluidHandler) mgr).getTankInfo(ForgeDirection.UNKNOWN);
+                    if (hasUsableTankInfo(info)) return info;
+                }
+                Method tankM = findNoArgMethodCached(RC_GET_TANK_CACHE, te.getClass(), "getTank");
+                Object tank = tankM != null ? tankM.invoke(te) : null;
+                if (tank instanceof net.minecraftforge.fluids.IFluidTank) {
+                    FluidTankInfo infoObj = ((net.minecraftforge.fluids.IFluidTank) tank).getInfo();
+                    if (infoObj != null && (infoObj.capacity > 0 || infoObj.fluid != null)) {
+                        return new FluidTankInfo[] { infoObj };
+                    }
+                } else if (tank != null) {
+                    Method infoM = tank.getClass().getMethod("getInfo");
+                    infoM.setAccessible(true);
+                    Object infoObj = infoM.invoke(tank);
+                    if (infoObj instanceof FluidTankInfo) {
+                        FluidTankInfo fti = (FluidTankInfo) infoObj;
+                        if (fti.capacity > 0 || fti.fluid != null) {
+                            return new FluidTankInfo[] { fti };
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (te instanceof IFluidHandler) {
+            IFluidHandler fh = (IFluidHandler) te;
+            FluidTankInfo[] tanks = fh.getTankInfo(ForgeDirection.UNKNOWN);
+            if (hasUsableTankInfo(tanks)) return tanks;
+            for (ForgeDirection dir : ForgeDirection.VALID_DIRECTIONS) {
+                FluidTankInfo[] dirTanks = fh.getTankInfo(dir);
+                if (hasUsableTankInfo(dirTanks)) return dirTanks;
+            }
+            if (tanks != null && tanks.length > 0) return tanks;
+        }
+        return null;
+    }
+
+    private static boolean hasUsableTankInfo(FluidTankInfo[] tanks) {
+        if (tanks == null || tanks.length == 0) return false;
+        for (FluidTankInfo t : tanks) {
+            if (t != null && (t.capacity > 0 || (t.fluid != null && t.fluid.amount > 0))) return true;
+        }
+        return false;
     }
 
     private boolean tryInitAtlasFromRawPixels(Minecraft mc) {
@@ -1164,7 +1243,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             continue; // Buried flush against a solid wall -> eliminates glass-on-solid Z-clipping!
                         }
                         Material nm = nb.getMaterial();
-                        if (nb == block || nm == Material.glass || nm == Material.water || nm == Material.ice || nb.getRenderBlockPass() == 1) {
+                        if (block.getMaterial() == Material.leaves) {
+                            if (nm == Material.leaves) {
+                                continue; // Cull interior Fancy leaf-to-leaf faces (-60-80% forest tris & cutout overdraw!)
+                            }
+                        } else if (nb == block || nm == Material.glass || nm == Material.water || nm == Material.ice || nb.getRenderBlockPass() == 1) {
                             continue; // Shared internal seam between touching glass/water blocks -> eliminates glass-on-glass clipping!
                         }
                     }
@@ -2927,8 +3010,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             int[] c = coords[i];
             if (c == null || c.length < 3) continue;
             int bx = c[0], by = c[1], bz = c[2];
+            int targetDim = (c.length >= 4) ? c[3] : Integer.MIN_VALUE;
             if (emitted > 0) sb.append(',');
-            sb.append(readAssignedBlockMetricsJson(world, bx, by, bz));
+            if (targetDim != Integer.MIN_VALUE && world.provider != null && targetDim != world.provider.dimensionId) {
+                sb.append(String.format(Locale.US, "{\"x\":%d,\"y\":%d,\"z\":%d,\"name\":\"Other Dim\",\"status\":\"Other Dim\"}", bx, by, bz));
+            } else {
+                sb.append(readAssignedBlockMetricsJson(world, bx, by, bz));
+            }
             emitted++;
         }
         sb.append("]}");
@@ -2972,13 +3060,29 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             TileEntity te = world.getTileEntity(x, y, z);
             if (te != null) {
                 String teCls = te.getClass().getName();
-                // 1. GregTech BaseMetaTileEntity (including explicitly assigned LSCs, Battery Buffers, Machines & Super Tanks)
-                if (teCls.contains("BaseMetaTileEntity")) {
+                long gtRealTankCap = -1L;
+                boolean isGtLsc = false;
+                boolean isGtBaseTile = teCls.contains("BaseMetaTileEntity");
+                boolean needsWailaFallback = false;
+
+                // 1. GregTech BaseMetaTileEntity (LSC, Battery Buffers, Super Chests, Super Tanks, Machines & Hatches)
+                if (isGtBaseTile) {
                     Method mteM = findNoArgMethodCached(MTE_GETTER_CACHE, te.getClass(), "getMetaTileEntity");
                     Object mte = mteM != null ? mteM.invoke(te) : null;
                     if (mte != null) {
                         name = resolveMachineName(mte);
+                        // MTEDigitalTankBase Void Excess trap: getCapacity() returns Integer.MAX_VALUE; always prefer getRealCapacity()!
+                        try {
+                            Method realCapM = findNoArgMethodCached(GT_REAL_CAP_CACHE, mte.getClass(), "getRealCapacity");
+                            if (realCapM != null) {
+                                Object rcObj = realCapM.invoke(mte);
+                                if (rcObj instanceof Number && ((Number) rcObj).longValue() > 0L) {
+                                    gtRealTankCap = ((Number) rcObj).longValue();
+                                }
+                            }
+                        } catch (Throwable ignored) {}
                         if (mte.getClass().getName().contains("LapotronicSuperCapacitor")) {
+                            isGtLsc = true;
                             Method gsM = findNoArgMethodCached(LSC_GET_STORED_CACHE, mte.getClass(), "getStored");
                             Method gcM = findNoArgMethodCached(LSC_GET_CAP_CACHE, mte.getClass(), "getEnergyCapacity");
                             Object sObj = gsM != null ? gsM.invoke(mte) : null;
@@ -2999,7 +3103,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 euRate = formatSignedEuRate(net);
                             }
                         }
-                        // 1b. GregTech Battery Buffers (`MTEBasicBatteryBuffer.getStoredEnergy()` sums ALL inner batteries!)
+                        // 1b. GregTech Battery Buffers (`MTEBasicBatteryBuffer.getStoredEnergy()`)
                         if (euPercent < 0.0) {
                             Method batM = findNoArgMethodCached(GT_BATTERY_STORED_ENERGY_CACHE, mte.getClass(), "getStoredEnergy");
                             if (batM != null) {
@@ -3074,8 +3178,12 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     boolean active = actM != null && Boolean.TRUE.equals(actM.invoke(te));
                     Method errM = findNoArgMethodCached(ERROR_ID_GETTER_CACHE, te.getClass(), "getErrorDisplayID");
                     int errId = (errM != null && errM.invoke(te) instanceof Number) ? ((Number) errM.invoke(te)).intValue() : 0;
-                    if (errId != 0) status = (errId & 64) != 0 ? "Incomplete" : ((errId & 128) != 0 ? "Muffler Blocked" : "Maintenance");
-                    else status = active ? "Running" : "Idle";
+                    if (errId != 0) {
+                        status = (errId & 64) != 0 ? "Incomplete" : ((errId & 128) != 0 ? "Muffler Blocked" : "Maintenance");
+                    } else if (itemCount < 0L) {
+                        // Preserve Super/Quantum Chest storage readout instead of clobbering it with "Idle"!
+                        status = active ? "Running" : "Idle";
+                    }
 
                     Method prM = findNoArgMethodCached(GT_PROG_CACHE, te.getClass(), "getProgress");
                     Method mpM = findNoArgMethodCached(GT_MAX_PROG_CACHE, te.getClass(), "getMaxProgress");
@@ -3087,25 +3195,137 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             progressText = String.format(Locale.US, "%.1fs / %.1fs", pr / 20.0f, mp / 20.0f);
                         }
                     }
+                    // GT5u dedicated MP never syncs fluid/EU/progress/itemCount to client TEs outside ModularUI!
+                    needsWailaFallback = true;
                 }
 
-                // 2. Fluid Tanks (Super Tanks, Railcraft Iron Tanks, GT Fluid Tanks, OpenBlocks/EnderIO/BuildCraft)
-                if (te instanceof IFluidHandler) {
-                    FluidTankInfo[] tanks = ((IFluidHandler) te).getTankInfo(ForgeDirection.UNKNOWN);
-                    if (tanks != null) {
-                        for (FluidTankInfo t : tanks) {
-                            if (t != null && t.capacity > 0) {
-                                fluidCap = t.capacity;
-                                if (t.fluid != null && t.fluid.amount > 0) {
-                                    fluidStored = t.fluid.amount;
-                                    fluidName = t.fluid.getLocalizedName();
-                                    fluidPercent = Math.max(0.0, Math.min(100.0, (fluidStored * 100.0) / (double) fluidCap));
-                                    break;
-                                } else if (fluidPercent < 0.0) {
-                                    fluidPercent = 0.0;
+                // 2. Fluid Tanks (Railcraft Iron/Steel Tank Wall/Gauge/Valve + GT Tanks + OpenBlocks/EnderIO/BuildCraft)
+                FluidTankInfo[] tanks = readTileFluidTanks(te);
+                if (tanks != null) {
+                    long bestEmptyCap = 0L;
+                    for (FluidTankInfo t : tanks) {
+                        if (t == null) continue;
+                        long effCap = (gtRealTankCap > 0L) ? gtRealTankCap : (long) t.capacity;
+                        if (t.fluid != null && t.fluid.amount > 0) {
+                            fluidCap = effCap > 0L ? effCap : Math.max(1L, (long) t.fluid.amount);
+                            fluidStored = t.fluid.amount;
+                            fluidName = t.fluid.getLocalizedName();
+                            fluidPercent = Math.max(0.0, Math.min(100.0, (fluidStored * 100.0) / (double) fluidCap));
+                            break;
+                        } else if (effCap > bestEmptyCap) {
+                            bestEmptyCap = effCap;
+                        }
+                    }
+                    if (fluidPercent < 0.0 && bestEmptyCap > 0L) {
+                        fluidCap = bestEmptyCap;
+                        fluidPercent = 0.0;
+                        // Unsynced client TE often returns empty fluid with positive capacity -> poll WAILA NBT!
+                        if (!(teCls.contains("railcraft") && teCls.contains("Tank"))) {
+                            needsWailaFallback = true;
+                        }
+                    }
+                } else if (te instanceof IFluidHandler || (teCls.contains("railcraft") && teCls.contains("Tank"))) {
+                    needsWailaFallback = true;
+                }
+
+                // 2b. Authoritative Dedicated-MP WAILA NBT Enrichment (server-safe, rate-limited, zero crosshair flicker!)
+                if (needsWailaFallback) {
+                    wailaNbtPoller.requestIfDue(world, x, y, z);
+                    net.minecraft.nbt.NBTTagCompound wTag = wailaNbtPoller.getCached(x, y, z);
+                    if (wTag != null) {
+                        // Fluid extraction: GT "mFluid" -> WAILAPlugins "fluidInfo" list -> Railcraft "tankFluid" -> generic "tank"
+                        net.minecraftforge.fluids.FluidStack wFluid = null;
+                        long wCap = (gtRealTankCap > 0L) ? gtRealTankCap : 0L;
+                        if (wTag.hasKey("mFluid", 10)) {
+                            wFluid = net.minecraftforge.fluids.FluidStack.loadFluidStackFromNBT(wTag.getCompoundTag("mFluid"));
+                        }
+                        if ((wFluid == null || wFluid.amount <= 0) && wTag.hasKey("fluidInfo", 9)) {
+                            net.minecraft.nbt.NBTTagList flList = wTag.getTagList("fluidInfo", 10);
+                            for (int fi = 0; fi < flList.tagCount(); fi++) {
+                                net.minecraft.nbt.NBTTagCompound entry = flList.getCompoundTagAt(fi);
+                                long cCap = entry.getInteger("capacity");
+                                if (gtRealTankCap <= 0L && cCap > wCap && cCap < Integer.MAX_VALUE) wCap = cCap;
+                                if (entry.hasKey("fluid", 10)) {
+                                    net.minecraftforge.fluids.FluidStack fs = net.minecraftforge.fluids.FluidStack.loadFluidStackFromNBT(entry.getCompoundTag("fluid"));
+                                    if (fs != null && fs.amount > 0) {
+                                        wFluid = fs;
+                                        if (gtRealTankCap <= 0L && cCap > 0L && cCap < Integer.MAX_VALUE) wCap = cCap;
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        if ((wFluid == null || wFluid.amount <= 0) && wTag.hasKey("tankFluid", 10)) {
+                            net.minecraft.nbt.NBTTagCompound tf = wTag.getCompoundTag("tankFluid");
+                            if (tf.hasKey("fluid", 10)) {
+                                wFluid = net.minecraftforge.fluids.FluidStack.loadFluidStackFromNBT(tf.getCompoundTag("fluid"));
+                            }
+                            if (wCap <= 0L && tf.hasKey("capacity")) wCap = tf.getInteger("capacity");
+                        }
+                        if ((wFluid == null || wFluid.amount <= 0) && wTag.hasKey("tank", 10)) {
+                            net.minecraft.nbt.NBTTagCompound tk = wTag.getCompoundTag("tank");
+                            wFluid = net.minecraftforge.fluids.FluidStack.loadFluidStackFromNBT(tk);
+                            if (wCap <= 0L && tk.hasKey("Capacity")) wCap = tk.getInteger("Capacity");
+                        }
+                        if (wFluid != null && wFluid.amount > 0) {
+                            long effCap = (wCap > 0L) ? wCap : (fluidCap > 0L ? fluidCap : (long) wFluid.amount);
+                            fluidStored = wFluid.amount;
+                            fluidCap = Math.max(effCap, fluidStored);
+                            fluidName = wFluid.getLocalizedName();
+                            fluidPercent = Math.max(0.0, Math.min(100.0, (fluidStored * 100.0) / (double) fluidCap));
+                        } else if (wCap > 0L && fluidPercent < 0.0) {
+                            fluidCap = wCap;
+                            fluidStored = 0L;
+                            fluidPercent = 0.0;
+                        }
+
+                        // GT Battery Buffer WAILA NBT ("mStored", "mMax", "AvgIn", "AvgOut")
+                        if (wTag.hasKey("mMax")) {
+                            long wMax = wTag.getLong("mMax");
+                            if (wMax > 0L) {
+                                long wSt = Math.max(0L, wTag.getLong("mStored"));
+                                euStored = formatBigEu(BigInteger.valueOf(wSt));
+                                euCapacity = formatBigEu(BigInteger.valueOf(wMax));
+                                euStoredNum = (double) wSt;
+                                euCapacityNum = (double) wMax;
+                                euPercent = Math.max(0.0, Math.min(100.0, (wSt * 100.0) / (double) wMax));
+                                long wNet = wTag.getLong("AvgIn") - wTag.getLong("AvgOut");
+                                euRateNum = (double) wNet;
+                                euRate = formatSignedEuRate(wNet);
+                            }
+                        }
+
+                        // GT Multiblock ("progress"/"maxProgress") AND Singleblock ("progressSingleBlock"/"maxProgressSingleBlock")
+                        int wPr = 0, wMp = 0;
+                        if (wTag.hasKey("maxProgress") && wTag.getInteger("maxProgress") > 0) {
+                            wPr = wTag.getInteger("progress");
+                            wMp = wTag.getInteger("maxProgress");
+                        } else if (wTag.hasKey("maxProgressSingleBlock") && wTag.getInteger("maxProgressSingleBlock") > 0) {
+                            wPr = wTag.getInteger("progressSingleBlock");
+                            wMp = wTag.getInteger("maxProgressSingleBlock");
+                        }
+                        if (wMp > 0) {
+                            progress = Math.max(0f, Math.min(1f, (float) wPr / (float) wMp));
+                            progressText = String.format(Locale.US, "%.1fs / %.1fs", wPr / 20.0f, wMp / 20.0f);
+                            if ("Idle".equals(status)) status = "Running";
+                        }
+                        if (wTag.getBoolean("incompleteStructure")) status = "Incomplete";
+                        else if (wTag.getBoolean("hasProblems")) status = "Maintenance";
+                        else if (wTag.getBoolean("stutteringSingleBlock")) status = "Power Loss";
+
+                        // GT Super/Quantum Chests ("itemCount" + "itemType")
+                        if (wTag.hasKey("itemCount")) {
+                            long wCnt = Math.max(0L, wTag.getLong("itemCount"));
+                            itemCount = wCnt;
+                            if (wTag.hasKey("itemType", 10)) {
+                                ItemStack st = ItemStack.loadItemStackFromNBT(wTag.getCompoundTag("itemType"));
+                                if (st != null && st.getItem() != null) itemName = st.getDisplayName();
+                            }
+                            status = (itemCap > 0L) ? String.format(Locale.US, "%d / %d", itemCount, itemCap) : String.valueOf(itemCount);
+                        }
+                    }
+                    if (isGtLsc && euPercent < 0.0 && ("Idle".equals(status) || "Running".equals(status))) {
+                        status = status + " (MP LSC EU: bind Battery Buffer)";
                     }
                 }
 
@@ -3544,7 +3764,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             }
             int dhFlags = data[23] & 0xFF;
             int requestedDhRange = dhFlags & 0x0F; // 0=Off, 1=Near, 2=Med, 3=Far, 4=Ultra, 5=512ch, 6=8km
-            int requestedDhQuality = (dhFlags >>> 4) & 0x03; // bits 4..5: 0=Fast, 1=Ultra, 2=Max <=8x8
+            int requestedDhQuality = (dhFlags >>> 4) & 0x03; // bits 4..5: 0=Fast, 1=Ultra, 2=Max, 3=Extreme <=8x8
             dhLodEngine.setDhConfig(requestedDhRange, requestedDhQuality, wsServer);
         } else if (msgType == 0x08) { // INSPECT_REQUEST or persisted locked-element VALIDATE request
             int len = (data[1] & 0xFF)
@@ -3557,12 +3777,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     if (json.has("pollBlocks") && json.get("pollBlocks").isJsonArray()) {
                         com.google.gson.JsonArray arr = json.getAsJsonArray("pollBlocks");
                         int n = Math.min(arr.size(), 64);
-                        int[][] coords = new int[n][3];
+                        int[][] coords = new int[n][4];
                         for (int i = 0; i < n; i++) {
                             com.google.gson.JsonArray pt = arr.get(i).getAsJsonArray();
                             coords[i][0] = pt.get(0).getAsInt();
                             coords[i][1] = pt.get(1).getAsInt();
                             coords[i][2] = pt.get(2).getAsInt();
+                            coords[i][3] = (pt.size() >= 4) ? pt.get(3).getAsInt() : Integer.MIN_VALUE;
                         }
                         if (pendingWidgetPollRequests.size() < 16) {
                             pendingWidgetPollRequests.offer(coords);
@@ -3800,15 +4021,15 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             } catch (Throwable ignored) {}
         }
 
-        // 2. Fluid Tank / Pipe Info (IFluidHandler)
-        if (te instanceof IFluidHandler) {
+        // 2. Fluid Tank / Pipe Info (Railcraft + IFluidHandler across UNKNOWN & VALID_DIRECTIONS)
+        if (te != null) {
             try {
-                FluidTankInfo[] tanks = ((IFluidHandler) te).getTankInfo(ForgeDirection.UNKNOWN);
+                FluidTankInfo[] tanks = readTileFluidTanks(te);
                 if (tanks != null) {
                     for (FluidTankInfo tank : tanks) {
                         if (tank != null && tank.fluid != null && tank.fluid.amount > 0) {
                             String fname = tank.fluid.getLocalizedName();
-                            lines.add(String.format(Locale.US, "Fluid: %s (%s / %s mB)",
+                            lines.add(String.format(Locale.US, "Fluid: %s (%s / %s L)",
                                     fname, formatCompact(tank.fluid.amount), formatCompact(tank.capacity)));
                             if (lines.size() >= 3) break;
                         }

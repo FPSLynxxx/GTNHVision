@@ -7,6 +7,7 @@ struct InspectorCardView: View {
     let result: InspectResult
     let isImmersive: Bool
     var isLockedCopy: Bool = false
+    var hasExternalCachedImage: Bool = false
     var validationError: String? = nil
     let onFlyHere: () -> Void
     var onDuplicateAndLock: (() -> Void)? = nil
@@ -21,14 +22,18 @@ struct InspectorCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            tooltip
-                .padding(10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 1.0)
-                )
+            if !(hasExternalCachedImage && validationError == nil && result.wailaError == nil) {
+                tooltip
+                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1.0)
+                    )
+            } else {
+                Spacer(minLength: 0)
+            }
 
             HStack(spacing: 10) {
                 HStack(spacing: 5) {

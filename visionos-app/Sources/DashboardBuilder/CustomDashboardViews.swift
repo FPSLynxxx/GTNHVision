@@ -19,7 +19,7 @@ struct CustomDashboardCanvasView: View {
 
     @State private var isEditing: Bool = false
     @State private var editingWidget: DashboardWidget? = nil
-    @State private var isAddingDashboard: Bool = false
+    @State private var isEditingNewWidget: Bool = false
 
     private var isPoppedOut: Bool {
         lockedDashboardId != nil
@@ -33,39 +33,63 @@ struct CustomDashboardCanvasView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topToolbar
-            Divider().overlay(Color.white.opacity(0.14))
+        ZStack {
+            VStack(spacing: 0) {
+                topToolbar
+                Divider().overlay(Color.white.opacity(0.14))
 
-            if let dash = dashboard {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        widgetRows(for: dash)
-                        if isEditing {
-                            addWidgetPalette(for: dash)
+                if let dash = dashboard {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            widgetRows(for: dash)
+                            if isEditing {
+                                addWidgetPalette(for: dash)
+                            }
                         }
+                        .padding(14)
                     }
-                    .padding(14)
+                } else {
+                    emptyState
                 }
-            } else {
-                emptyState
             }
-        }
-        .sheet(item: $editingWidget) { widget in
-            if let dash = dashboard {
+
+            if let widget = editingWidget, let dash = dashboard {
+                Color.black.opacity(0.55)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        editingWidget = nil
+                        isEditingNewWidget = false
+                    }
+
                 WidgetInspectorSheet(
                     widget: widget,
                     inspectedBlock: sceneManager.inspectedBlock,
+                    recentBlocks: store.recentInspectedBlocks,
+                    currentDim: sceneManager.currentDimension,
                     onSave: { updated in
-                        store.updateWidget(in: dash.id, widget: updated)
+                        if isEditingNewWidget {
+                            store.addWidget(to: dash.id, widget: updated)
+                        } else {
+                            store.updateWidget(in: dash.id, widget: updated)
+                        }
                         editingWidget = nil
+                        isEditingNewWidget = false
                     },
                     onCancel: {
                         editingWidget = nil
+                        isEditingNewWidget = false
                     }
                 )
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1.2)
+                )
+                .padding(12)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
+        .animation(.easeInOut(duration: 0.16), value: editingWidget?.id)
     }
 
     // MARK: - Top Dashboard Switcher + Edit Toggle (Apple HIG 44pt Targets)
@@ -299,7 +323,7 @@ struct CustomDashboardCanvasView: View {
                             Capsule().fill(Color.white.opacity(0.14))
                             Capsule()
                                 .fill(reading.accentColor)
-                                .frame(width: max(8, geo.size.width * CGFloat(ratio)))
+                                .frame(width: ratio <= 0.001 ? 0 : max(8, geo.size.width * CGFloat(ratio)))
                         }
                     }
                     .frame(height: 11)
@@ -368,7 +392,7 @@ struct CustomDashboardCanvasView: View {
                                     GeometryReader { geo in
                                         ZStack(alignment: .leading) {
                                             Capsule().fill(Color.white.opacity(0.12))
-                                            Capsule().fill(stage.color).frame(width: max(6, geo.size.width * CGFloat(ratio)))
+                                            Capsule().fill(stage.color).frame(width: ratio <= 0.001 ? 0 : max(6, geo.size.width * CGFloat(ratio)))
                                         }
                                     }
                                     .frame(height: 6)
@@ -430,7 +454,11 @@ struct CustomDashboardCanvasView: View {
                         }
                         Spacer(minLength: 0)
                         if let sev = reading.alarmSeverity {
-                            Text(sev == .critical ? "CRITICAL" : "LOW")
+                            let badgeText: String = {
+                                if sev == .critical { return "CRITICAL" }
+                                return widget.threshold?.comparator == .above ? "HIGH" : "LOW"
+                            }()
+                            Text(badgeText)
                                 .font(.caption2.bold())
                                 .foregroundStyle(Color.white)
                                 .padding(.horizontal, 7)
@@ -451,6 +479,7 @@ struct CustomDashboardCanvasView: View {
                     }
                     Spacer()
                     Button {
+                        isEditingNewWidget = false
                         editingWidget = widget
                     } label: {
                         Text("Configure")
@@ -509,21 +538,75 @@ struct CustomDashboardCanvasView: View {
                 ForEach(DashboardWidgetKind.allCases) { kind in
                     Button {
                         let defaultSource: DashboardDataSource
-                        if let blk = sceneManager.inspectedBlock, kind != .sectionLabel {
-                            let extractor: BlockFieldExtractor = (kind == .progressBar) ? .fluidLevel : (kind == .statusBadge ? .machineStatus : .energyRate)
-                            defaultSource = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: extractor)
-                        } else if kind == .sectionLabel {
-                            defaultSource = .staticText("Custom Section")
-                        } else {
-                            defaultSource = .systemMetric(kind == .statusBadge ? .alertCount : .serverTps)
+                        let defaultLabel: String
+                        let blk = sceneManager.inspectedBlock
+                        let curDim = sceneManager.currentDimension
+                        switch kind {
+                        case .sectionLabel:
+                            defaultSource = .staticText("")
+                            defaultLabel = "NEW SECTION"
+                        case .wailaThumbnail:
+                            if let blk {
+                                defaultSource = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name)
+                                defaultLabel = blk.name
+                            } else if let first = store.recentInspectedBlocks.first {
+                                defaultSource = .wailaSnapshot(x: first.x, y: first.y, z: first.z, blockName: first.name)
+                                defaultLabel = first.name
+                            } else {
+                                defaultSource = .staticText("Pinch a block first")
+                                defaultLabel = kind.displayName
+                            }
+                        case .productionChain:
+                            let recent = Array(store.recentInspectedBlocks.prefix(3))
+                            if !recent.isEmpty {
+                                let stages = recent.map { entry -> ChainStageBinding in
+                                    let f: BlockFieldExtractor = {
+                                        switch entry.category {
+                                        case .fluid: return .fluidLevel
+                                        case .item: return .storageCount
+                                        case .power: return .energyCharge
+                                        case .machine: return .machineProgress
+                                        }
+                                    }()
+                                    let ref = BoundBlockRef(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, slot: nil, dim: entry.dim)
+                                    return ChainStageBinding(label: entry.name, blocks: [ref], field: f, accent: .cyan)
+                                }
+                                defaultSource = .productionChain(stages: stages)
+                                defaultLabel = "Production Chain"
+                            } else if let blk {
+                                let ref = BoundBlockRef(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, slot: nil, dim: curDim)
+                                defaultSource = .productionChain(stages: [ChainStageBinding(label: blk.name, blocks: [ref], field: .fluidLevel, accent: .cyan)])
+                                defaultLabel = "Production Chain"
+                            } else {
+                                defaultSource = .productionChain(stages: [])
+                                defaultLabel = "Production Chain"
+                            }
+                        case .runway:
+                            if let blk {
+                                defaultSource = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: .fluidLevel)
+                                defaultLabel = "\(blk.name) Runway"
+                            } else {
+                                defaultSource = .staticText("Pinch a tank or battery first")
+                                defaultLabel = "Block Runway"
+                            }
+                        case .graph, .progressBar, .metricText, .statusBadge:
+                            if let blk {
+                                let extractor: BlockFieldExtractor = (kind == .progressBar) ? .fluidLevel : (kind == .statusBadge ? .machineStatus : .energyRate)
+                                defaultSource = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: extractor)
+                                defaultLabel = blk.name
+                            } else {
+                                defaultSource = .systemMetric(kind == .statusBadge ? .alertCount : .serverTps)
+                                defaultLabel = kind.displayName
+                            }
                         }
                         let newWidget = DashboardWidget(
                             kind: kind,
-                            label: kind == .sectionLabel ? "NEW SECTION" : kind.displayName,
+                            label: defaultLabel,
                             accent: .cyan,
+                            colSpan: kind.defaultColSpan,
                             source: defaultSource
                         )
-                        store.addWidget(to: dash.id, widget: newWidget)
+                        isEditingNewWidget = true
                         editingWidget = newWidget
                     } label: {
                         HStack(spacing: 6) {
@@ -613,112 +696,268 @@ private struct SparklineCanvasView: View {
     }
 }
 
-/// Apple visionOS HIG Widget Configuration Sheet: bind to system telemetry OR the currently inspected block,
-/// customize label, widget type, column width, and semantic accent color.
+/// Inline Apple visionOS HIG Widget Configuration Panel (safe inside RealityKit Attachments — avoids orphaned `.sheet` presentations).
 private struct WidgetInspectorSheet: View {
     @State private var draft: DashboardWidget
+    @State private var enableThreshold: Bool
+    @State private var thresholdComp: ThresholdComparator
+    @State private var thresholdPercent: Double
+    @State private var thresholdSeverity: ThresholdSeverity
+    @State private var thresholdBeacon: Bool
+    @State private var staticBodyText: String
     let inspectedBlock: InspectResult?
+    let recentBlocks: [RecentBlockEntry]
+    let currentDim: Int32
     let onSave: (DashboardWidget) -> Void
     let onCancel: () -> Void
 
     init(
         widget: DashboardWidget,
         inspectedBlock: InspectResult?,
+        recentBlocks: [RecentBlockEntry] = [],
+        currentDim: Int32 = 0,
         onSave: @escaping (DashboardWidget) -> Void,
         onCancel: @escaping () -> Void
     ) {
         _draft = State(initialValue: widget)
+        _enableThreshold = State(initialValue: widget.threshold != nil)
+        _thresholdComp = State(initialValue: widget.threshold?.comparator ?? .below)
+        _thresholdPercent = State(initialValue: widget.threshold?.thresholdPercent ?? 20.0)
+        _thresholdSeverity = State(initialValue: widget.threshold?.severity ?? .warn)
+        _thresholdBeacon = State(initialValue: widget.threshold?.spawn3DBeacon ?? true)
+        if case .staticText(let txt) = widget.source {
+            _staticBodyText = State(initialValue: txt)
+        } else {
+            _staticBodyText = State(initialValue: "")
+        }
         self.inspectedBlock = inspectedBlock
+        self.recentBlocks = recentBlocks
+        self.currentDim = currentDim
         self.onSave = onSave
         self.onCancel = onCancel
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("Display") {
-                    TextField("Custom Label", text: $draft.label)
-                    Picker("Widget Style", selection: $draft.kind) {
-                        ForEach(DashboardWidgetKind.allCases) { k in
-                            Label(k.displayName, systemImage: k.systemImage).tag(k)
-                        }
+        VStack(spacing: 0) {
+            HStack {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                Spacer()
+                Text("Configure Widget")
+                    .font(.headline.bold())
+                    .foregroundStyle(Color.white)
+                Spacer()
+                Button("Save") {
+                    var finalDraft = draft
+                    if case .staticText = finalDraft.source {
+                        finalDraft.source = .staticText(staticBodyText)
                     }
-                    Picker("Width", selection: $draft.colSpan) {
-                        Text("Half Width (1 Col)").tag(1)
-                        Text("Full Width (2 Cols)").tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                    HStack(spacing: 10) {
-                        ForEach(DashboardAccent.allCases) { acc in
-                            Button {
-                                draft.accent = acc
-                            } label: {
-                                Circle()
-                                    .fill(acc.color)
-                                    .frame(width: 30, height: 30)
-                                    .overlay(
-                                        Circle().stroke(Color.white, lineWidth: draft.accent == acc ? 3 : 0)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 4)
+                    finalDraft.threshold = enableThreshold
+                        ? DashboardThresholdRule(
+                            comparator: thresholdComp,
+                            thresholdPercent: thresholdPercent,
+                            severity: thresholdSeverity,
+                            spawn3DBeacon: thresholdBeacon
+                        )
+                        : nil
+                    onSave(finalDraft)
                 }
-
-                Section("Data Source") {
-                    Text(draft.source.summaryLabel)
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-
-                    if let blk = inspectedBlock {
-                        Button {
-                            let ext: BlockFieldExtractor = (draft.kind == .progressBar) ? .fluidLevel : (draft.kind == .statusBadge ? .machineStatus : .energyRate)
-                            draft.source = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: ext)
-                            if draft.label.isEmpty || draft.label == draft.kind.displayName {
-                                draft.label = blk.name
-                            }
-                        } label: {
-                            Label("Assign Inspected: \(blk.name) (\(blk.x), \(blk.y), \(blk.z))", systemImage: "cube.transparent")
-                        }
-                    }
-
-                    if case .worldBlock(let bx, let by, let bz, let bName, let currentField) = draft.source {
-                        Picker("Block Field", selection: Binding(
-                            get: { currentField },
-                            set: { newField in
-                                draft.source = .worldBlock(x: bx, y: by, z: bz, blockName: bName, field: newField)
-                            }
-                        )) {
-                            ForEach(BlockFieldExtractor.allCases) { ext in
-                                Text(ext.displayName).tag(ext)
-                            }
-                        }
-                    }
-
-                    ForEach(SystemMetricKind.allCases) { metric in
-                        Button {
-                            draft.source = .systemMetric(metric)
-                            if draft.label.isEmpty || draft.label == draft.kind.displayName {
-                                draft.label = metric.displayName
-                            }
-                        } label: {
-                            Label("System: \(metric.displayName)", systemImage: "waveform.path.ecg")
-                        }
-                    }
-                }
+                .bold()
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(Color.cyan)
             }
-            .navigationTitle("Configure Widget")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onCancel)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider().overlay(Color.white.opacity(0.14))
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("DISPLAY")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.secondary)
+                        TextField("Custom Label", text: $draft.label)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("Widget Style", selection: $draft.kind) {
+                            ForEach(DashboardWidgetKind.allCases) { k in
+                                Label(k.displayName, systemImage: k.systemImage).tag(k)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        Picker("Width", selection: $draft.colSpan) {
+                            Text("Half Width (1 Col)").tag(1)
+                            Text("Full Width (2 Cols)").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                        HStack(spacing: 10) {
+                            ForEach(DashboardAccent.allCases) { acc in
+                                Button {
+                                    draft.accent = acc
+                                } label: {
+                                    Circle()
+                                        .fill(acc.color)
+                                        .frame(width: 28, height: 28)
+                                        .overlay(
+                                            Circle().stroke(Color.white, lineWidth: draft.accent == acc ? 3 : 0)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.12))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("DATA SOURCE")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.secondary)
+                        Text(draft.source.summaryLabel)
+                            .font(.caption)
+                            .foregroundStyle(Color.cyan)
+
+                        if case .staticText = draft.source {
+                            TextField("Subtitle / Body Text", text: $staticBodyText)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        if let blk = inspectedBlock {
+                            Button {
+                                if draft.kind == .wailaThumbnail {
+                                    draft.source = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name)
+                                } else {
+                                    let ext: BlockFieldExtractor = (draft.kind == .progressBar) ? .fluidLevel : (draft.kind == .statusBadge ? .machineStatus : .energyRate)
+                                    draft.source = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: ext)
+                                }
+                                if draft.label.isEmpty || draft.label == draft.kind.displayName {
+                                    draft.label = blk.name
+                                }
+                            } label: {
+                                Label("Bind Inspected: \(blk.name) (\(blk.x), \(blk.y), \(blk.z))", systemImage: "cube.transparent")
+                                    .font(.caption.bold())
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                        }
+
+                        if !recentBlocks.isEmpty {
+                            Menu {
+                                ForEach(recentBlocks.prefix(8)) { entry in
+                                    Button("\(entry.name) (\(entry.x), \(entry.y), \(entry.z))") {
+                                        if draft.kind == .wailaThumbnail {
+                                            draft.source = .wailaSnapshot(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name)
+                                        } else {
+                                            let ext: BlockFieldExtractor = {
+                                                switch entry.category {
+                                                case .fluid: return .fluidLevel
+                                                case .item: return .storageCount
+                                                case .power: return .energyCharge
+                                                case .machine: return .machineProgress
+                                                }
+                                            }()
+                                            draft.source = .worldBlock(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, field: ext)
+                                        }
+                                        if draft.label.isEmpty || draft.label == draft.kind.displayName {
+                                            draft.label = entry.name
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Pick Recent Block", systemImage: "clock.arrow.circlepath")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                        }
+
+                        if case .worldBlock(let bx, let by, let bz, let bName, let currentField) = draft.source {
+                            Picker("Block Field", selection: Binding(
+                                get: { currentField },
+                                set: { newField in
+                                    draft.source = .worldBlock(x: bx, y: by, z: bz, blockName: bName, field: newField)
+                                }
+                            )) {
+                                ForEach(BlockFieldExtractor.allCases) { ext in
+                                    Text(ext.displayName).tag(ext)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        } else if case .multiBlockAggregate(let blocks, let currentField, let currentOp) = draft.source {
+                            Picker("Block Field", selection: Binding(
+                                get: { currentField },
+                                set: { newField in
+                                    draft.source = .multiBlockAggregate(blocks: blocks, field: newField, op: currentOp)
+                                }
+                            )) {
+                                ForEach(BlockFieldExtractor.allCases) { ext in
+                                    Text(ext.displayName).tag(ext)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            Picker("Combine Mode", selection: Binding(
+                                get: { currentOp },
+                                set: { newOp in
+                                    draft.source = .multiBlockAggregate(blocks: blocks, field: currentField, op: newOp)
+                                }
+                            )) {
+                                ForEach(AggregateOp.allCases) { op in
+                                    Text(op.displayName).tag(op)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+
+                        Menu {
+                            ForEach(SystemMetricKind.allCases) { metric in
+                                Button(metric.displayName) {
+                                    draft.source = .systemMetric(metric)
+                                    if draft.label.isEmpty || draft.label == draft.kind.displayName {
+                                        draft.label = metric.displayName
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Bind System Metric", systemImage: "waveform.path.ecg")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.12))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("Threshold Alarm", isOn: $enableThreshold)
+                            .font(.caption.bold())
+                        if enableThreshold {
+                            HStack(spacing: 8) {
+                                Picker("When", selection: $thresholdComp) {
+                                    Text("Below <").tag(ThresholdComparator.below)
+                                    Text("Above >").tag(ThresholdComparator.above)
+                                }
+                                .pickerStyle(.segmented)
+                                Text("\(Int(thresholdPercent))%")
+                                    .font(.caption.monospacedDigit().bold())
+                                    .frame(minWidth: 40)
+                            }
+                            Slider(value: $thresholdPercent, in: 5...95, step: 5)
+                            Picker("Severity", selection: $thresholdSeverity) {
+                                Text("Warning").tag(ThresholdSeverity.warn)
+                                Text("Critical").tag(ThresholdSeverity.critical)
+                            }
+                            .pickerStyle(.segmented)
+                            Toggle("Spawn 3D Alert Beacon", isOn: $thresholdBeacon)
+                                .font(.caption)
+                        }
+                    }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { onSave(draft) }
-                        .bold()
-                }
+                .padding(14)
             }
         }
-        .frame(width: 480, height: 540)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

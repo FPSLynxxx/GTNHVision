@@ -33,9 +33,11 @@ enum WMLayoutEngine {
     static let separationGapXMeters: Float = 0.068
     static let separationGapYMeters: Float = 0.074
 
-    /// Front-center anchor inside the compact `1.35 × 0.95 × 0.90 m` TabletopVolume (~1.15–1.25 m comfortable arm's reach).
-    static let defaultTabletopAnchor = SIMD3<Float>(0, 0.02, 0.16)
+    /// Centered ergonomic anchor inside the `1.64 × 1.08 × 1.00 m` TabletopVolume (zero clipping at 100%-125% UI scale).
+    static let defaultTabletopAnchor = SIMD3<Float>(0, 0.04, -0.04)
     static let defaultImmersiveAnchor = SIMD3<Float>(0, -0.05, 1.48)
+    /// Half-extents of `TabletopVolume` (`1.64 × 1.08 × 1.00 m`) for strict volume-safe window clamping.
+    static let tabletopVolumeHalfExtents = SIMD3<Float>(0.82, 0.54, 0.50)
 
     // MARK: - Cylindrical Orbital Workspace Projection
 
@@ -173,13 +175,19 @@ enum WMLayoutEngine {
     static func clampPosition(_ pos: SIMD3<Float>, halfSize: SIMD2<Float>, mode: WMViewMode) -> SIMD3<Float> {
         switch mode {
         case .tabletop:
-            let maxArc: Float = 0.95
-            let maxY: Float = max(0.24, 0.42 - halfSize.y)
-            let minY: Float = -0.28
+            let volHalf = tabletopVolumeHalfExtents
+            let margin: Float = 0.015
+            let anchor = defaultTabletopAnchor
+            let maxWorldX = max(0.05, volHalf.x - margin - halfSize.x - chromeOutsetXMeters)
+            let maxArc = orbitRadiusMeters * asin(min(maxWorldX / orbitRadiusMeters, 0.95))
+            let rawMaxY = (volHalf.y - margin - halfSize.y) - anchor.y
+            let rawMinY = (-volHalf.y + margin + halfSize.y + chromeOutsetBottomMeters) - anchor.y
+            let minY = min(rawMinY, rawMaxY)
+            let maxY = max(rawMinY, rawMaxY)
             return SIMD3<Float>(
                 min(max(pos.x, -maxArc), maxArc),
                 min(max(pos.y, minY), maxY),
-                min(max(pos.z, -0.28), 0.28)
+                min(max(pos.z, -0.26), 0.26)
             )
         case .immersive:
             let maxArc: Float = orbitRadiusMeters * 2.35
@@ -414,7 +422,7 @@ enum WMLayoutEngine {
     // MARK: - Topologically Resolve All Docked Trees (Avoid Overlap While Docked)
 
     /// Recomputes every docked child's exact position from its parent, guaranteeing zero overlap among docked windows.
-    static func resolveDockedLayout(_ windows: inout [WMWindow], globalScale: CGFloat) {
+    static func resolveDockedLayout(_ windows: inout [WMWindow], globalScale: CGFloat, clampMode: WMViewMode? = nil) {
         sanitizeDockGraph(&windows)
 
         // Build depth order (roots first, then children) so parents are always placed before children.
@@ -451,7 +459,11 @@ enum WMLayoutEngine {
                 )
                 dock.slideOffset = solved.slideOffset
                 windows[idx].dock = dock
-                windows[idx].position = solved.position
+                if let clampMode {
+                    windows[idx].position = clampPosition(solved.position, halfSize: half, mode: clampMode)
+                } else {
+                    windows[idx].position = solved.position
+                }
             }
             placed.append(PanelBox(id: win.id, center: windows[idx].position, halfW: half.x, halfH: half.y))
         }
@@ -545,7 +557,7 @@ enum WMLayoutEngine {
 
             if !movedAny { break }
         }
-        resolveDockedLayout(&windows, globalScale: globalScale)
+        resolveDockedLayout(&windows, globalScale: globalScale, clampMode: mode)
     }
 
     // MARK: - Auto-Tidy Arc / Stacking / Row / Grid

@@ -90,10 +90,12 @@ struct ImmersiveWorldView: View {
                 rs.hasInitializedPose = true
                 sceneManager.mixedSpaceScale = 1.0
                 sceneManager.mixedSpaceTargetScale = 1.0
-                sceneManager.isMixedTabletopMode = false
                 sceneManager.snapImmersiveToPlayer()
                 sceneManager.immersiveFlyOffset = sceneManager.immersiveTargetFlyOffset
                 sceneManager.immersiveYawRadians = sceneManager.immersiveTargetYawRadians
+                Task { @MainActor in
+                    sceneManager.isMixedTabletopMode = false
+                }
             }
             container.transform = Transform(
                 scale: SIMD3<Float>(repeating: sceneManager.mixedSpaceScale),
@@ -307,15 +309,22 @@ struct ImmersiveWorldView: View {
                 if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
                     sceneManager.isControlHubOpenRequested = true
                     openWindow(id: "ControlHub")
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
+                    }
                 }
             }
             wm.onExitImmersiveToTabletop = {
+                guard !sceneManager.isTransitioningSpace else { return }
+                sceneManager.isTransitioningSpace = true
                 Task { @MainActor in
+                    defer { sceneManager.isTransitioningSpace = false }
                     sceneManager.isIntentionalImmersiveDismiss = true
+                    await dismissImmersiveSpace()
                     if !sceneManager.isTabletopOpen {
                         openWindow(id: "TabletopVolume")
                     }
-                    await dismissImmersiveSpace()
                 }
             }
             bridge.onInspectResult = { result in
@@ -323,18 +332,22 @@ struct ImmersiveWorldView: View {
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
-                let hasOpenDash = wm.visibleWindows.contains { $0.kind == .dashboards } || sceneManager.isCompanionWindowOpen
+                let hasOpenDash = wm.visibleWindows.contains { $0.kind == .dashboards }
+                    || sceneManager.isCompanionWindowOpen
+                    || dashboardStore.hasActiveAlertBeaconRules
                 if hasOpenDash {
                     dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
-                    let assigned = dashboardStore.allAssignedBlockCoords
+                    let assigned = dashboardStore.allAssignedBlockCoordsForPoll(currentDim: sceneManager.currentDimension)
                     if !assigned.isEmpty {
                         bridge.sendWidgetPoll(coords: assigned)
                     }
+                    dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
                 }
                 wm.pollNextLiveWaila(using: bridge)
             }
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
+                sceneManager.updateWidgetAlertBeacons(dashboardStore.triggeredWidgetBeacons)
             }
             bridge.onSelfTestRequested = {
                 OnDeviceSelfTest.run(
@@ -346,6 +359,7 @@ struct ImmersiveWorldView: View {
             }
             bridge.onValidateResult = { result in
                 wm.applyLiveWailaUpdate(result)
+                dashboardStore.recordBlockInspect(result)
             }
             bridge.onConnected = {
                 wm.validateLockedWindows(using: bridge)
@@ -563,8 +577,7 @@ struct ImmersiveWorldView: View {
             rs.headAnchorTask = nil
             rs.skyLoadTask?.cancel()
             rs.skyLoadTask = nil
-            let sessionToStop = rs.arSession
-            Task { sessionToStop.stop() }
+            rs.arSession.stop()
             rs.frameSub?.cancel()
             rs.frameSub = nil
             windowRig.teardown()
@@ -572,8 +585,10 @@ struct ImmersiveWorldView: View {
             rs.frontPillGrabEntity = nil
             sceneManager.immersiveContainer.removeFromParent()
             sceneManager.isImmersiveOpen = false
-            sceneManager.onToggleTabletopFullScale = nil
-            sceneManager.onResetMixedTabletop = nil
+            if !sceneManager.isTabletopOpen {
+                sceneManager.onToggleTabletopFullScale = nil
+                sceneManager.onResetMixedTabletop = nil
+            }
             if wm.activeMode == .immersive {
                 wm.onRecenterWorkspace = nil
                 wm.onWorkspaceAnchorChanged = nil

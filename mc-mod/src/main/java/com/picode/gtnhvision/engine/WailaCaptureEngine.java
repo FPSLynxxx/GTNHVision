@@ -99,6 +99,14 @@ public final class WailaCaptureEngine {
         pinnedQueue.offer(new Request(world, x, y, z, json, server, true, cacheKey, forceSend));
     }
 
+    public boolean isTargetingBlock(int x, int y, int z) {
+        Request a = active;
+        if (a != null && a.x == x && a.y == y && a.z == z) return true;
+        Request p = activePinned;
+        if (p != null && p.x == x && p.y == y && p.z == z) return true;
+        return false;
+    }
+
     public synchronized void cancel() {
         active = null;
         activePinned = null;

@@ -4,10 +4,14 @@ import UIKit
 
 @MainActor
 final class BridgeClient: ObservableObject {
-    @Published var hostAddress: String = "192.168.1.99:8765"
+    @Published var hostAddress: String = "192.168.1.99:8765" {
+        didSet { UserDefaults.standard.set(hostAddress, forKey: "gtnh.bridge.hostAddress") }
+    }
     @Published var isConnected: Bool = false
     @Published var isReconnecting: Bool = false
-    @Published var autoReconnectEnabled: Bool = true
+    @Published var autoReconnectEnabled: Bool = true {
+        didSet { UserDefaults.standard.set(autoReconnectEnabled, forKey: "gtnh.bridge.autoReconnect") }
+    }
     @Published var statusText: String = "Disconnected"
     @Published var worldName: String = "GTNH Vision"
     /// Non-published live telemetry snapshot so 1 Hz ticks never force full RealityView body re-evaluations!
@@ -30,6 +34,13 @@ final class BridgeClient: ObservableObject {
     var onSelfTestRequested: (() -> Void)?
 
     init() {
+        let ud = UserDefaults.standard
+        if let savedHost = ud.string(forKey: "gtnh.bridge.hostAddress"), !savedHost.isEmpty {
+            hostAddress = savedHost
+        }
+        if ud.object(forKey: "gtnh.bridge.autoReconnect") != nil {
+            autoReconnectEnabled = ud.bool(forKey: "gtnh.bridge.autoReconnect")
+        }
         profiler.configure { [weak self] snap in
             self?.sendClientPerf(snap)
         }
@@ -204,10 +215,15 @@ final class BridgeClient: ObservableObject {
         wsTask.send(.data(frame)) { _ in }
     }
 
-    /// Polls live metrics ONLY for the exact `(x, y, z)` coordinates explicitly assigned by the user in Custom GUIs.
-    func sendWidgetPoll(coords: [(x: Int, y: Int, z: Int)]) {
+    /// Polls live metrics ONLY for the exact `(x, y, z, dim?)` coordinates explicitly assigned by the user in Custom GUIs.
+    func sendWidgetPoll(coords: [(x: Int, y: Int, z: Int, dim: Int32?)]) {
         guard let wsTask, isConnected, !coords.isEmpty else { return }
-        let arrays = coords.prefix(64).map { [$0.x, $0.y, $0.z] }
+        let arrays: [[Int]] = coords.prefix(64).map { c in
+            if let d = c.dim {
+                return [c.x, c.y, c.z, Int(d)]
+            }
+            return [c.x, c.y, c.z]
+        }
         guard let json = try? JSONSerialization.data(withJSONObject: ["pollBlocks": arrays]) else { return }
         var frame = Data(capacity: 5 + json.count)
         frame.append(WireMsgType.inspectRequest.rawValue)
@@ -215,6 +231,10 @@ final class BridgeClient: ObservableObject {
         withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
         frame.append(json)
         wsTask.send(.data(frame)) { _ in }
+    }
+
+    func sendWidgetPoll(coords: [(x: Int, y: Int, z: Int)]) {
+        sendWidgetPoll(coords: coords.map { ($0.x, $0.y, $0.z, nil) })
     }
 
     /// Tier C: Sends structured on-device M2 self-test pass/fail report back over `0x0A`.

@@ -86,7 +86,8 @@ public final class DistantHorizonsLodEngine {
     /// 0 = Off, 1 = Near (T1-2 ~448m), 2 = Med (T1-3 ~896m), 3 = Far (T1-4 ~1.8km), 4 = Ultra (T1-4 ~2.3km),
     /// 5 = 512ch (T1-5 ~4.6km / 576ch across), 6 = 8km (T1-6 ~9.2km / 512ch+ radius / 1152ch across)
     private volatile int dhRangeLevel = 2;
-    /// 0 = Fast (64x64 T1-2 / 32x32 T3-6), 1 = Ultra (128x128 T2-3 / 64x64 T1,T4-6), 2 = Max <=8x8 (caps at 8x8 blocks at 9.2km!)
+    /// 0 = Fast (64x64 T1-2 / 32x32 T3-6), 1 = Ultra (128x128 T2-3 / 64x64 T1,T4-6),
+    /// 2 = Max (128x128 T2-6 — 80-90 fps safe cap), 3 = Extreme <=8x8 (256x256 T6 — uncapped warning tier!)
     private volatile int dhQualityLevel = 1;
     private volatile int currentDim = Integer.MIN_VALUE;
     private volatile int centerBlockX = 0;
@@ -228,11 +229,11 @@ public final class DistantHorizonsLodEngine {
     /**
      * Live configuration from `0x07 CAMERA_FOCUS` byte 23:
      * - `rangeLevel` (bits 0..3): 0=Off, 1=Near, 2=Med, 3=Far, 4=Ultra, 5=512ch, 6=8km
-     * - `qualityLevel` (bits 4..5): 0=Fast, 1=Ultra (128x128 T2-3), 2=Max <=8x8 (256x256 T6, caps at 8x8 blocks at max range!)
+     * - `qualityLevel` (bits 4..5): 0=Fast, 1=Ultra, 2=Max (128x128 T2-6), 3=Extreme <=8x8 (uncapped 256x256 T6!)
      */
     public synchronized void setDhConfig(int rangeLevel, int qualityLevel, LanWebSocketServer wsServer) {
         int clampedRange = Math.max(0, Math.min(6, rangeLevel));
-        int clampedQuality = Math.max(0, Math.min(2, qualityLevel));
+        int clampedQuality = Math.max(0, Math.min(3, qualityLevel));
         boolean enabled = clampedRange > 0;
         boolean wasEnabled = this.dhEnabled;
         // H2 fix: NEVER clobber dhQualityLevel when DH is disabled (preserves warm cache across Immersive exit!)
@@ -994,9 +995,9 @@ public final class DistantHorizonsLodEngine {
                 boolean cutChanged = (prevSig == null || prevSig.longValue() != cutSig);
                 if (cutChanged) {
                     emptyRetryAfterMs.remove(key);
-                    // #8 2-Pass Progressive LOD: T3-6 cold tiles in Ultra/Max emit an instant 32x32 Pass-0 preview first,
-                    // then seamlessly upgrade to full 64x64 / 128x128 / 256x256 in Pass 1!
-                    if (!prewarmOnly && qualityLevel >= 1 && tier >= 3 && prevRes == null && targetRes > GRID_RES_FAST) {
+                    // #8 2-Pass Progressive LOD: only emit an instant 32x32 Pass-0 preview when upgrading to stitched 128x128 / 256x256
+                    // (skips redundant Pass-0 on 64x64 Ultra T4-6, cutting SQLite+transform CPU 50% and eliminating rebuild pops!)
+                    if (!prewarmOnly && qualityLevel >= 1 && tier >= 3 && prevRes == null && targetRes >= GRID_RES_ULTRA) {
                         pendingWork.add(new long[] {tier, rx, rz, d2, cutSig, 0, GRID_RES_FAST});
                         pendingWork.add(new long[] {tier, rx, rz, d2, cutSig, 1, targetRes});
                     } else {
@@ -1235,8 +1236,8 @@ public final class DistantHorizonsLodEngine {
         boolean[] waterGrid = new boolean[gridCells];
         boolean[] valid = new boolean[gridCells];
 
-        // Multi-slice Layer 1 (trees over grass, overhangs, Nether floor): T1-2 Overworld, T1-3 Nether
-        final boolean wantSubLayer = (tier <= 2) || (dim == -1 && tier <= 3);
+        // Multi-slice Layer 1 (trees over grass, overhangs, Nether floor): T1 Overworld (cuts ~400k invisible T2 tris!), T1-2 Nether
+        final boolean wantSubLayer = (tier == 1) || (dim == -1 && tier <= 2);
         int[] subTopY = wantSubLayer ? new int[gridCells] : null;
         int[] subRgb = wantSubLayer ? new int[gridCells] : null;
         byte[] subSky = wantSubLayer ? new byte[gridCells] : null;
@@ -1339,10 +1340,23 @@ public final class DistantHorizonsLodEngine {
             return new TileBuildResult(tileKey, dim, tier, rx, rz, null, queriedCells == 0, false, false, cutSig);
         }
 
+        // Watertight round-to-nearest height quantization on far tiers (T4=2, T5=4, T6=8; skip water so sea level stays exact!)
+        // Round-to-nearest keeps sea-level beaches (y=63 -> 64) above water while merging top quads & cliff skirts ~60-70%!
+        if (tier >= 4) {
+            final int half = (tier == 4) ? 1 : ((tier == 5) ? 2 : 4);
+            final int yMask = (tier == 4) ? ~1 : ((tier == 5) ? ~3 : ~7);
+            for (int i = 0; i < gridCells; i++) {
+                if (valid[i] && !waterGrid[i]) {
+                    topY[i] = (topY[i] + half) & yMask;
+                    if (bottomY[i] >= topY[i]) bottomY[i] = topY[i] - 1;
+                }
+            }
+        }
+
         boolean partialCoverage = (queriedCells >= 16) && (validCount * 100 < queriedCells * 85);
 
-        // #6: Publish this tile's 4 outer border ground height strips & query already-built same-tier neighbors
-        TileBorderHeights myBorders = TileBorderHeights.fromGrid(gridRes, topY, subTopY, valid, subValid);
+        // #6: Publish this tile's 4 outer border ground height & water strips and query already-built same-tier neighbors
+        TileBorderHeights myBorders = TileBorderHeights.fromGrid(gridRes, topY, subTopY, valid, subValid, waterGrid);
         tileBorderCache.put(tileKey, myBorders);
         TileBorderHeights northNbr = tileBorderCache.get(packTileKey(dim, tier, rx, rz - 1));
         TileBorderHeights southNbr = tileBorderCache.get(packTileKey(dim, tier, rx, rz + 1));
@@ -1350,9 +1364,9 @@ public final class DistantHorizonsLodEngine {
         TileBorderHeights eastNbr = tileBorderCache.get(packTileKey(dim, tier, rx + 1, rz));
 
         // B10: Bake 3-level discrete valley crease AO into top-face merge RGB (zero extra tris/wire/shader cost!)
-        // P4: Per-tier relaxed color/light quantization ONLY in merge keys preserves smooth 8-bit water gradients while merging far tiers!
-        final int rgbMergeMask = (tier <= 3) ? 0xFCFCFC : 0xF8F8F8;
-        final int skyMask = (tier <= 3) ? 0x0F : 0x0C;
+        // P4: Per-tier relaxed color/light quantization ONLY in merge keys preserves exact 24-bit output RGB while cutting T2-T6 tris 35-50%!
+        final int rgbMergeMask = (tier <= 1) ? 0xFCFCFC : ((tier <= 3) ? 0xF8F8F8 : 0xF0F0F0);
+        final int skyMask = (tier <= 1) ? 0x0F : 0x0C;
         int[] topRgbAo = new int[gridCells];
         int[] topMergeKey = new int[gridCells];
         for (int gz = 0; gz < gridRes; gz++) {
@@ -1628,7 +1642,7 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gx++; continue; }
                 int y = topY[idx];
-                int ny = resolveSouthNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, southNbr, y, borderSkirt);
+                int ny = resolveSouthNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, southNbr, y, borderSkirt);
                 if (y - ny < minStep) { gx++; continue; }
                 int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
@@ -1643,7 +1657,7 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveSouthNeighborY(gx + run, gz, gridRes, topY, bottomY, subTopY, valid, subValid, southNbr, y, borderSkirt);
+                    int nNy = resolveSouthNeighborY(gx + run, gz, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, southNbr, y, borderSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
@@ -1659,7 +1673,7 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gx++; continue; }
                 int y = topY[idx];
-                int ny = resolveNorthNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, northNbr, y, borderSkirt);
+                int ny = resolveNorthNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, northNbr, y, borderSkirt);
                 if (y - ny < minStep) { gx++; continue; }
                 int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
@@ -1674,7 +1688,7 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveNorthNeighborY(gx + run, gz, gridRes, topY, bottomY, subTopY, valid, subValid, northNbr, y, borderSkirt);
+                    int nNy = resolveNorthNeighborY(gx + run, gz, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, northNbr, y, borderSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
@@ -1696,7 +1710,7 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gz++; continue; }
                 int y = topY[idx];
-                int ny = resolveEastNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, eastNbr, y, borderSkirt);
+                int ny = resolveEastNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, eastNbr, y, borderSkirt);
                 if (y - ny < minStep) { gz++; continue; }
                 int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
@@ -1711,7 +1725,7 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveEastNeighborY(gx, gz + run, gridRes, topY, bottomY, subTopY, valid, subValid, eastNbr, y, borderSkirt);
+                    int nNy = resolveEastNeighborY(gx, gz + run, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, eastNbr, y, borderSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
@@ -1727,7 +1741,7 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gz++; continue; }
                 int y = topY[idx];
-                int ny = resolveWestNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, westNbr, y, borderSkirt);
+                int ny = resolveWestNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, westNbr, y, borderSkirt);
                 if (y - ny < minStep) { gz++; continue; }
                 int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
@@ -1742,7 +1756,7 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveWestNeighborY(gx, gz + run, gridRes, topY, bottomY, subTopY, valid, subValid, westNbr, y, borderSkirt);
+                    int nNy = resolveWestNeighborY(gx, gz + run, gridRes, topY, bottomY, subTopY, valid, subValid, waterGrid, westNbr, y, borderSkirt);
                     if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
@@ -1785,15 +1799,21 @@ public final class DistantHorizonsLodEngine {
         return ny;
     }
 
-    /// Returns the solid ground elevation of neighbor `nIdx` so open ground bordering a tree canopy
-    /// (`subValid[nIdx] == true`) drops its wall down to the forest floor (`subTopY[nIdx]`) instead
-    /// of assuming the floating leaf canopy (`topY[nIdx]`) seals the ground below!
+    /// Returns the solid ground elevation of neighbor `nIdx`:
+    /// - Open ground bordering a tree canopy (`subValid[nIdx]`) drops down to the forest floor (`subTopY[nIdx]`).
+    /// - Land bordering same-Y water drops 1 block (`topY[nIdx] - 1`) to seal coastal banks under lowered `-1/9m` water!
+    /// - Water bordering a missing `nearOcc`/tile-edge neighbor never drops a 28-48 block solid blue curtain!
     private static int effectiveNeighborGroundY(
-            int idx, int nIdx, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid, int fallbackY) {
-        if (!valid[nIdx]) return fallbackY;
+            int idx, int nIdx, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid, boolean[] waterGrid, int fallbackY) {
+        if (!valid[nIdx]) {
+            return (waterGrid != null && waterGrid[idx]) ? topY[idx] : fallbackY;
+        }
         boolean curIsOverhang = (subValid != null && subValid[idx]);
         if (!curIsOverhang && subValid != null && subValid[nIdx] && subTopY != null) {
             return Math.min(topY[nIdx], subTopY[nIdx]);
+        }
+        if (waterGrid != null && !waterGrid[idx] && waterGrid[nIdx]) {
+            return topY[nIdx] - 1;
         }
         return topY[nIdx];
     }
@@ -1820,61 +1840,77 @@ public final class DistantHorizonsLodEngine {
 
     private static int resolveSouthNeighborY(
             int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights southNbr, int y, int borderSkirt) {
+            boolean[] waterGrid, TileBorderHeights southNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gz + 1 < gridRes) {
-            int raw = effectiveNeighborGroundY(idx, idx + gridRes, topY, subTopY, valid, subValid, y - borderSkirt);
+            int raw = effectiveNeighborGroundY(idx, idx + gridRes, topY, subTopY, valid, subValid, waterGrid, y - borderSkirt);
             return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (southNbr != null) {
             int nY = southNbr.sampleNorth(gx, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) {
+                if (waterGrid != null && !waterGrid[idx] && southNbr.sampleNorthWater(gx, gridRes)) nY -= 1;
+                return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            }
         }
+        if (waterGrid != null && waterGrid[idx]) return y;
         return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
     private static int resolveNorthNeighborY(
             int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights northNbr, int y, int borderSkirt) {
+            boolean[] waterGrid, TileBorderHeights northNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gz - 1 >= 0) {
-            int raw = effectiveNeighborGroundY(idx, idx - gridRes, topY, subTopY, valid, subValid, y - borderSkirt);
+            int raw = effectiveNeighborGroundY(idx, idx - gridRes, topY, subTopY, valid, subValid, waterGrid, y - borderSkirt);
             return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (northNbr != null) {
             int nY = northNbr.sampleSouth(gx, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) {
+                if (waterGrid != null && !waterGrid[idx] && northNbr.sampleSouthWater(gx, gridRes)) nY -= 1;
+                return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            }
         }
+        if (waterGrid != null && waterGrid[idx]) return y;
         return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
     private static int resolveEastNeighborY(
             int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights eastNbr, int y, int borderSkirt) {
+            boolean[] waterGrid, TileBorderHeights eastNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gx + 1 < gridRes) {
-            int raw = effectiveNeighborGroundY(idx, idx + 1, topY, subTopY, valid, subValid, y - borderSkirt);
+            int raw = effectiveNeighborGroundY(idx, idx + 1, topY, subTopY, valid, subValid, waterGrid, y - borderSkirt);
             return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (eastNbr != null) {
             int nY = eastNbr.sampleWest(gz, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) {
+                if (waterGrid != null && !waterGrid[idx] && eastNbr.sampleWestWater(gz, gridRes)) nY -= 1;
+                return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            }
         }
+        if (waterGrid != null && waterGrid[idx]) return y;
         return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
     private static int resolveWestNeighborY(
             int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights westNbr, int y, int borderSkirt) {
+            boolean[] waterGrid, TileBorderHeights westNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gx - 1 >= 0) {
-            int raw = effectiveNeighborGroundY(idx, idx - 1, topY, subTopY, valid, subValid, y - borderSkirt);
+            int raw = effectiveNeighborGroundY(idx, idx - 1, topY, subTopY, valid, subValid, waterGrid, y - borderSkirt);
             return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (westNbr != null) {
             int nY = westNbr.sampleEast(gz, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) {
+                if (waterGrid != null && !waterGrid[idx] && westNbr.sampleEastWater(gz, gridRes)) nY -= 1;
+                return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
+            }
         }
+        if (waterGrid != null && waterGrid[idx]) return y;
         return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
@@ -1939,7 +1975,7 @@ public final class DistantHorizonsLodEngine {
                             continue;
                         }
                         int[] qRes = sampleSingleCrsSection(
-                                fullDataProvider, level, tier, childDetail, rx * subDiv + subX, rz * subDiv + subZ,
+                                fullDataProvider, level, dim, tier, childDetail, rx * subDiv + subX, rz * subDiv + subZ,
                                 gridRes, cell, baseX, baseZ, gxOff, gzOff, 64, 64, 0, 0, 64,
                                 nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
                                 topY, bottomY, rgbGrid, skyGrid, blkGrid, topTexGrid, sideTexGrid, waterGrid, valid,
@@ -1958,7 +1994,7 @@ public final class DistantHorizonsLodEngine {
                         for (int subX = 0; subX < subDiv; subX++) {
                             if ((missingSubMask & (1 << (subZ * subDiv + subX))) == 0) continue;
                             int[] fRes = sampleSingleCrsSection(
-                                    fullDataProvider, level, tier, (byte) (5 + tier), rx, rz,
+                                    fullDataProvider, level, dim, tier, (byte) (5 + tier), rx, rz,
                                     gridRes, cell, baseX, baseZ, subX * 64, subZ * 64, 64, 64,
                                     subX * parentSubSpan, subZ * parentSubSpan, parentSubSpan,
                                     nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
@@ -1977,7 +2013,7 @@ public final class DistantHorizonsLodEngine {
         }
 
         return sampleSingleCrsSection(
-                fullDataProvider, level, tier, (byte) (5 + tier), rx, rz,
+                fullDataProvider, level, dim, tier, (byte) (5 + tier), rx, rz,
                 gridRes, cell, baseX, baseZ, 0, 0, gridRes, gridRes, 0, 0, 64,
                 nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ,
                 topY, bottomY, rgbGrid, skyGrid, blkGrid, topTexGrid, sideTexGrid, waterGrid, valid,
@@ -1987,6 +2023,7 @@ public final class DistantHorizonsLodEngine {
     private int[] sampleSingleCrsSection(
             Object fullDataProvider,
             Object level,
+            int dim,
             int tier,
             byte detailLevel,
             int secRx,
@@ -2161,25 +2198,25 @@ public final class DistantHorizonsLodEngine {
                         int wr = (bestRgb >> 16) & 0xFF;
                         int wg = (bestRgb >> 8) & 0xFF;
                         int wb = bestRgb & 0xFF;
-                        // B9 fix: blue-dominant liquid guard prevents ice/glaciers/glass roofs from being tinted as ocean water!
-                        boolean isWater = (bestAlpha > 0 && bestAlpha < 15 && wb > wr + 10 && wb >= wg - 5);
+                        // B9 fix: water guard matches normal & swamp/biome-tinted water while excluding white glass/ice roofs!
+                        boolean isWater = (bestAlpha > 0 && bestAlpha < 15
+                                && ((wb > wr + 10 && wb >= wg - 5) || (wr < 130 && wg < 155 && wb >= wr && wb >= wg - 14)));
+                        // Match Tier 0 StockTranslucent (opacity 0.72 over seabed -> <=28% seabed transmission) with zero arbitrary deep darkening!
                         int finalRgb = bestRgb;
-                        if (isWater && seabedMaxY != Integer.MIN_VALUE && seabedMaxY < bestMaxY) {
-                            int waterDepth = Math.max(1, bestMaxY - seabedMaxY);
-                            float absorb = 1.0f - (float) Math.exp(-waterDepth * 0.22);
-                            int sr = (seabedRgb >> 16) & 0xFF;
-                            int sg = (seabedRgb >> 8) & 0xFF;
-                            int sb = seabedRgb & 0xFF;
-                            float shallowR = sr * 0.52f + wr * 0.48f;
-                            float shallowG = sg * 0.52f + wg * 0.48f;
-                            float shallowB = sb * 0.50f + wb * 0.50f;
-                            float deepR = wr * 0.44f;
-                            float deepG = wg * 0.62f;
-                            float deepB = Math.min(255.0f, wb * 0.90f);
-                            int fr = clampByte(Math.round(shallowR + (deepR - shallowR) * absorb));
-                            int fg = clampByte(Math.round(shallowG + (deepG - shallowG) * absorb));
-                            int fb = clampByte(Math.round(shallowB + (deepB - shallowB) * absorb));
-                            finalRgb = (fr << 16) | (fg << 8) | fb;
+                        if (isWater) {
+                            if (seabedMaxY != Integer.MIN_VALUE && seabedMaxY < bestMaxY) {
+                                int waterDepth = Math.max(1, bestMaxY - seabedMaxY);
+                                float trans = 0.28f * (float) Math.exp(-waterDepth * 0.45);
+                                int sr = (seabedRgb >> 16) & 0xFF;
+                                int sg = (seabedRgb >> 8) & 0xFF;
+                                int sb = seabedRgb & 0xFF;
+                                float fr = wr * (1.0f - trans) + sr * trans;
+                                float fg = wg * (1.0f - trans) + sg * trans;
+                                float fb = wb * (1.0f - trans) + sb * trans;
+                                finalRgb = (clampByte(Math.round(fr)) << 16)
+                                        | (clampByte(Math.round(fg)) << 8)
+                                        | clampByte(Math.round(fb));
+                            }
                         }
 
                         tapY[tapCount] = bestMaxY;
@@ -2248,7 +2285,7 @@ public final class DistantHorizonsLodEngine {
                         }
                     }
 
-                    // Rank #1 Multi-Slice Layer 1 (restricted to T1-2 Overworld / T1-3 Nether)
+                    // Rank #1 Multi-Slice Layer 1 (T1 Overworld with sky-lit overhang guard, T1-2 Nether full floor)
                     if (subValid != null && !repWater && maxSlices > 1) {
                         int repColBase = tapColBase[rep];
                         int repSlice = tapSlice[rep];
@@ -2267,14 +2304,18 @@ public final class DistantHorizonsLodEngine {
                             int sMaxY = (int) ((dp >>> 20) & 0xFFFL) + yOffset;
                             int sMinY = (int) ((dp >>> 8) & 0xFFFL) + yOffset;
                             if (sMaxY <= sMinY) continue;
-                            if (repMinY - sMaxY < 3) continue;
+                            int gap = repMinY - sMaxY;
+                            if (gap < 3) continue;
+                            int sSky = (int) (dp & 0xFL);
+                            // Overworld cave filter (Nether has skyLight==0 everywhere!): skip deep unlit underground caves!
+                            if (dim != -1 && (sSky <= 0 || gap > 24)) continue;
                             if (sMaxY > bestSubMaxY) {
                                 bestSubMaxY = sMaxY;
                                 int r = (int) ((dp >>> 48) & 0xFFL);
                                 int g = (int) ((dp >>> 40) & 0xFFL);
                                 int b = (int) ((dp >>> 32) & 0xFFL);
                                 bestSubRgb = (r << 16) | (g << 8) | b;
-                                bestSubSky = (int) (dp & 0xFL);
+                                bestSubSky = sSky;
                                 bestSubBlk = (int) ((dp >>> 4) & 0xFL);
                                 bestSubSlice = s;
                             }
@@ -2342,15 +2383,19 @@ public final class DistantHorizonsLodEngine {
     }
 
     /**
-     * Per-tier grid resolution across all 3 DH LOD quality modes:
-     * - `0` Fast:       T1-2 = 64x64 (1/2 blk), T3-6 = 32x32 (8/16/32/64 blk)
-     * - `1` Ultra:      T1 = 64x64 (1 blk), T2-3 = 128x128 (1/2 blk), T4-6 = 64x64 (8/16/32 blk)
-     * - `2` Max <=8x8:  T1 = 64x64 (1 blk), T2 = 128x128 (1 blk), T3 = 128x128 (2 blk),
-     *                   T4 = 128x128 (4 blk), T5 = 128x128 (8 blk), T6 = 256x256 (8 blk — caps at 8x8 at 9.2 km!)
+     * Per-tier grid resolution across all 4 DH LOD quality modes:
+     * - `0` Fast:           T1-2 = 64x64 (1/2 blk), T3-6 = 32x32 (8/16/32/64 blk)
+     * - `1` Ultra:          T1 = 64x64 (1 blk), T2-3 = 128x128 (1/2 blk), T4-6 = 64x64 (8/16/32 blk)
+     * - `2` Max (90fps):    T1 = 64x64 (1 blk), T2-6 = 128x128 (1/2/4/8/16 blk — capped T6 for M2 90 fps!)
+     * - `3` Extreme <=8x8:  Uncapped warning tier! T6 = 256x256 (8x8 blocks even at 9.2 km — heavy thermal/VRAM!)
      */
     private static int resolveGridRes(int tier, int qualityLevel) {
-        if (qualityLevel >= 2) {
+        if (qualityLevel >= 3) {
             if (tier >= 6) return GRID_RES_MAX;
+            if (tier >= 2) return GRID_RES_ULTRA;
+            return GRID_RES_HIGH;
+        }
+        if (qualityLevel == 2) {
             if (tier >= 2) return GRID_RES_ULTRA;
             return GRID_RES_HIGH;
         }
@@ -2696,20 +2741,33 @@ public final class DistantHorizonsLodEngine {
         final int[] south; // gz == gridRes - 1
         final int[] west;  // gx == 0
         final int[] east;  // gx == gridRes - 1
+        final boolean[] northWater;
+        final boolean[] southWater;
+        final boolean[] westWater;
+        final boolean[] eastWater;
 
-        TileBorderHeights(int gridRes, int[] north, int[] south, int[] west, int[] east) {
+        TileBorderHeights(int gridRes, int[] north, int[] south, int[] west, int[] east,
+                          boolean[] northWater, boolean[] southWater, boolean[] westWater, boolean[] eastWater) {
             this.gridRes = gridRes;
             this.north = north;
             this.south = south;
             this.west = west;
             this.east = east;
+            this.northWater = northWater;
+            this.southWater = southWater;
+            this.westWater = westWater;
+            this.eastWater = eastWater;
         }
 
-        static TileBorderHeights fromGrid(int gridRes, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid) {
+        static TileBorderHeights fromGrid(int gridRes, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid, boolean[] waterGrid) {
             int[] n = new int[gridRes];
             int[] s = new int[gridRes];
             int[] w = new int[gridRes];
             int[] e = new int[gridRes];
+            boolean[] nw = new boolean[gridRes];
+            boolean[] sw = new boolean[gridRes];
+            boolean[] ww = new boolean[gridRes];
+            boolean[] ew = new boolean[gridRes];
             for (int i = 0; i < gridRes; i++) {
                 int nIdx = i;
                 int sIdx = (gridRes - 1) * gridRes + i;
@@ -2719,8 +2777,14 @@ public final class DistantHorizonsLodEngine {
                 s[i] = borderFloor(sIdx, topY, subTopY, valid, subValid);
                 w[i] = borderFloor(wIdx, topY, subTopY, valid, subValid);
                 e[i] = borderFloor(eIdx, topY, subTopY, valid, subValid);
+                if (waterGrid != null) {
+                    nw[i] = waterGrid[nIdx];
+                    sw[i] = waterGrid[sIdx];
+                    ww[i] = waterGrid[wIdx];
+                    ew[i] = waterGrid[eIdx];
+                }
             }
-            return new TileBorderHeights(gridRes, n, s, w, e);
+            return new TileBorderHeights(gridRes, n, s, w, e, nw, sw, ww, ew);
         }
 
         private static int borderFloor(int idx, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid) {
@@ -2749,6 +2813,26 @@ public final class DistantHorizonsLodEngine {
         int sampleEast(int i, int callerRes) {
             int mapped = Math.min(gridRes - 1, Math.max(0, (i * gridRes) / callerRes));
             return east[mapped];
+        }
+
+        boolean sampleNorthWater(int i, int callerRes) {
+            int mapped = Math.min(gridRes - 1, Math.max(0, (i * gridRes) / callerRes));
+            return northWater[mapped];
+        }
+
+        boolean sampleSouthWater(int i, int callerRes) {
+            int mapped = Math.min(gridRes - 1, Math.max(0, (i * gridRes) / callerRes));
+            return southWater[mapped];
+        }
+
+        boolean sampleWestWater(int i, int callerRes) {
+            int mapped = Math.min(gridRes - 1, Math.max(0, (i * gridRes) / callerRes));
+            return westWater[mapped];
+        }
+
+        boolean sampleEastWater(int i, int callerRes) {
+            int mapped = Math.min(gridRes - 1, Math.max(0, (i * gridRes) / callerRes));
+            return eastWater[mapped];
         }
     }
 

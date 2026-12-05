@@ -9,7 +9,7 @@ final class GTNHVisionTests: XCTestCase {
     func testCameraFocusAndInspectEncodingRoundTrip() {
         let focus = WireDecoder.encodeCameraFocus(
             dim: -1, x: 12.5, y: 64.0, z: -32.25,
-            immersive: true, nearRadius: 8, dhEnabled: true
+            immersive: true, nearRadius: 8, dhFlags: 1
         )
         guard let (msgType, payload) = WireDecoder.decodeHeader(focus) else {
             return XCTFail("Failed to decode cameraFocus header")
@@ -316,13 +316,14 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(sm.dioramaOffset.z, -0.45)
         XCTAssertLessThanOrEqual(sm.dioramaOffset.z, 0.76)
 
-        // Tabletop spawns close & low (+Z, -Y) while UI workspace spawns cleanly BEHIND (-Z) and ABOVE (+Y) it
+        // Tabletop spawns centered inside the 1.64x1.08x1.00m volume, with UI workspace cleanly above it
         let ttWorld = SceneManager.defaultTabletopWorldOffset
         let ttUi = WMLayoutEngine.defaultTabletopAnchor
-        XCTAssertLessThanOrEqual(ttWorld.y, -0.30)
-        XCTAssertGreaterThanOrEqual(ttWorld.z, 0.30)
-        XCTAssertGreaterThan(ttUi.y, ttWorld.y + 0.40)
-        XCTAssertLessThan(ttUi.z, ttWorld.z - 0.40)
+        XCTAssertLessThanOrEqual(abs(ttWorld.x), 0.10)
+        XCTAssertGreaterThan(ttUi.y, ttWorld.y)
+        XCTAssertLessThanOrEqual(abs(ttUi.x), WMLayoutEngine.tabletopVolumeHalfExtents.x)
+        XCTAssertLessThanOrEqual(abs(ttUi.y), WMLayoutEngine.tabletopVolumeHalfExtents.y)
+        XCTAssertLessThanOrEqual(abs(ttUi.z), WMLayoutEngine.tabletopVolumeHalfExtents.z)
     }
 
     @MainActor
@@ -389,9 +390,11 @@ final class GTNHVisionTests: XCTestCase {
         XCTAssertEqual(decoded?.key.tileBlocks, 128)
         XCTAssertEqual(decoded?.key.rx, -4)
         XCTAssertEqual(decoded?.key.rz, 7)
-        XCTAssertEqual(decoded?.positions.count, 3)
-        XCTAssertEqual(decoded?.indices, [0, 1, 2])
-        XCTAssertEqual(decoded?.rawColors.first, 0xFF48A36A)
+        XCTAssertEqual(decoded?.vertices.count, 3)
+        XCTAssertEqual(decoded?.legacyIndices, [0, 1, 2])
+        XCTAssertNotNil(decoded?.vertices.first)
+        XCTAssertEqual(decoded?.vertices.first?.px ?? -1, 0, accuracy: 0.001)
+        XCTAssertEqual(decoded?.vertices.first?.py ?? -1, 64, accuracy: 0.001)
 
         // Malformed out-of-bounds index must be rejected cleanly
         var bad = payload

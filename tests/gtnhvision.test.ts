@@ -701,21 +701,21 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(hubSwift).toContain(".ornament(attachmentAnchor: .scene(.leading)");
     expect(inspectorSwift).toContain("Color.black.opacity(0.32)");
 
-    // Compact Tabletop volume keeps front-center workspace & trailing ControlHub within comfortable arm's reach (~1.1-1.4m)
+    // Spacious Tabletop volume (1.64x1.08x1.00m) fits the 3D hologram + left/right UI wings cleanly with zero overlap
     const sizeMatch = appSwift.match(/\.defaultSize\(width:\s*([0-9.]+),\s*height:\s*([0-9.]+),\s*depth:\s*([0-9.]+)/);
     expect(sizeMatch).not.toBeNull();
-    expect(parseFloat(sizeMatch![1])).toBeLessThanOrEqual(1.5);
+    expect(parseFloat(sizeMatch![1])).toBeLessThanOrEqual(1.7);
     expect(parseFloat(sizeMatch![3])).toBeLessThanOrEqual(1.0);
 
     const uiMatch = layoutSwift.match(/defaultTabletopAnchor\s*=\s*SIMD3<Float>\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)/);
     expect(uiMatch).not.toBeNull();
     const uiZ = parseFloat(uiMatch![3]);
-    expect(uiZ).toBeGreaterThanOrEqual(0.10);
+    expect(Math.abs(uiZ)).toBeLessThanOrEqual(0.25);
 
     expect(dioramaSwift).toContain("windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 1.0)");
     expect(dioramaSwift).toContain(".ornament(attachmentAnchor: .scene(.bottomFront)");
     expect(dioramaSwift).toContain("isControlHubOpenRequested");
-    expect(storeSwift).toContain("snap.workspaceAnchor.simd.z < 0.0");
+    expect(storeSwift).toContain("needsV3Migration");
   });
 
   test("Immersive defaults to Skybox with topmost Companion compositing & Phase 3 Distant Horizons multi-ring LOD pipeline", () => {
@@ -740,7 +740,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     // 2. Phase 3 DH shader, 0x03 wire decoder, LRU renderer & Java multi-ring engine
     expect(usda).toContain('def Material "StockDhLod"');
     expect(usda).toContain("inputs:fogStart");
-    expect(usda).toContain("inputs:fogEnd");
+    expect(usda).toContain("inputs:invFogSpan");
     expect(wireSwift).toContain("static func decodeDhLodTileMesh");
     expect(bridgeSwift).toContain("case .dhLodTileMesh:");
     expect(smSwift).toContain("func enqueueDhLodTile");
@@ -777,10 +777,13 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(smSwift).toContain("func activeDhWireFlags");
     expect(smSwift).toContain("func updateDhFogRange");
     expect(wireSwift).toContain("enum DhQualityPreset");
-    expect(wireSwift).toContain("case max8x8 = 2");
+    expect(wireSwift).toContain("case maxCapped = 2");
+    expect(wireSwift).toContain("case extreme8x8 = 3");
+    expect(wireSwift).toContain("var isThermalWarningTier: Bool");
     expect(cpSwift).toContain("Distant Horizons Range");
     expect(cpSwift).toContain("LOD Detail Quality");
     expect(cpSwift).toContain("DhQualityPreset.allCases");
+    expect(cpSwift).toContain("isThermalWarningTier");
     expect(dhJava).toContain("GRID_RES_HIGH = 64");
     expect(dhJava).toContain("GRID_RES_ULTRA = 128");
     expect(dhJava).toContain("GRID_RES_MAX = 256");
@@ -788,13 +791,17 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dhJava).toContain("public synchronized void setDhConfig");
     expect(dhJava).toContain("private static int resolveGridRes");
 
-    // Spatial quadrant DH rings, 24-byte DH vertex, StockDhLodFar & StockSkyDome, anti-stutter animation default & Pinned Base Anchor
+    // Spatial quadrant DH rings, pooled LowLevelMesh + Metal compute, 20-byte near vertex, StockOpaqueTabletop & StockDhLodFar & StockSkyDome
     const usda = readFileSync(join(REPO_ROOT, "visionos-app", "Resources", "StockMinecraftMaterials.usda"), "utf8");
     const capJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "ClientCaptureEngine.java"), "utf8");
+    const dhComputeSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DhRingCompute.swift"), "utf8");
+    expect(usda).toContain('def Material "StockOpaqueTabletop"');
     expect(usda).toContain('def Material "StockDhLodFar"');
     expect(usda).toContain('def Material "StockSkyDome"');
     expect(smSwift).toContain("private var dhRingEntities: [DhRingKey: ModelEntity]");
-    expect(smSwift).toContain("func packMergedDhRingBuffers");
+    expect(smSwift).toContain("dhRingPool");
+    expect(dhComputeSwift).toContain("gtnh_gen_quad_indices_u16");
+    expect(dhComputeSwift).toContain("gtnh_gen_quad_indices_u32");
     expect(smSwift).toContain("@Published var animatedTexturesEnabled: Bool = false");
     expect(smSwift).toContain("@Published var hdAnchorToBase: Bool = false");
     expect(cpSwift).toContain("HD Render Center");
@@ -815,13 +822,13 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dhJava).toContain("trySampleColumnRenderSource");
     expect(dhJava).toContain("subValid");
 
-    // #2 World-Locked Sin-Free 1-Block Dave Hoskins hash13 Micro-Noise + Luminance Bell Curve (ZERO unsupported MaterialX nodes!)
-    expect(usda).toContain("inputs:worldOriginOffset");
-    expect(usda).toContain("inputs:noiseIntensity");
-    expect(usda).toContain("inputs:noiseDropoff");
-    expect(usda).toContain("0.1031");
+    // #2 Ultra-Lean MaterialX 1.38 shaders (no heavy hash13/WaterFresnel/SnappedUV, precomputed reciprocals & mipmap-friendly near UVs)
+    expect(usda).toContain("inputs:invFogSpan");
+    expect(usda).toContain("inputs:invTexDropoff");
+    expect(usda).toContain("inputs:valleyStart");
+    expect(usda).toContain('string inputs:filtertype = "linear"');
+    expect(usda).not.toContain('def Shader "SnappedUV"');
     expect(usda).not.toContain('info:id = "ND_sin_float"');
-    expect(usda).toContain('info:id = "ND_floor_vector3"');
     expect(usda).not.toContain("ND_cellnoise3d_float");
     expect(usda).not.toContain("ND_modulo_float");
 
@@ -837,8 +844,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(usda).toContain("inputs:heightFogStrength");
     expect(usda).toContain("ValleyFog");
 
-    // #5 Beer-Lambert Depth-Tinted Water + Vanilla Directional Shading
-    expect(dhJava).toContain("Math.exp(-waterDepth * 0.22)");
+    // #5 Beer-Lambert Depth-Tinted Water (Tier 0 StockTranslucent parity) + Vanilla Directional Shading
+    expect(dhJava).toContain("Math.exp(-waterDepth * 0.45)");
     expect(wireSwift).toContain("let dirShades: [Float] = [1.0, 0.5, 0.8, 0.8, 0.6, 0.6]");
 
     // #6 Cross-Tile Border Height Cache + 0.01m Micro-Offset Flags
@@ -846,7 +853,16 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dhJava).toContain("tileBorderCache");
     expect(wireSwift).toContain("microX == 1 ? 0.01");
 
-    // #7 DH BlockTextureRegistry Ratio-Encoded 16x16 Texture Atlas (tier=0xFF, linear .raw TextureResource!)
+    // #7 DH BlockTextureRegistry Ratio-Encoded 16x16 Texture Atlas (tier=0xFF, linear .raw TextureResource) & 20-byte StockMinecraftVertex + 4px Mipmap Gutter
+    const atlasJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "ActiveAtlasPacker.java"), "utf8");
+    const capJava2 = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "ClientCaptureEngine.java"), "utf8");
+    const wailaPollerJava = readFileSync(join(REPO_ROOT, "mc-mod", "src", "main", "java", "com", "picode", "gtnhvision", "engine", "WailaNbtPoller.java"), "utf8");
+    expect(atlasJava).toContain("GUTTER = 4;");
+    expect(capJava2).toContain("isOpaqueOrLeaves");
+    expect(capJava2).toContain("getTankManager");
+    expect(capJava2).toContain("getRealCapacity");
+    expect(wailaPollerJava).toContain("GTNHVisionWailaCache");
+    expect(wailaPollerJava).toContain("blockExists");
     expect(dhJava).toContain("BlockTextureRegistry");
     expect(dhJava).toContain("DH_ATLAS_TIER_MARKER = 0xFF");
     expect(dhJava).toContain("DhBlockAtlasPacker");
@@ -856,23 +872,28 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(bridgeSwift).toContain("installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("func installDhBlockAtlas(cgImage:");
     expect(smSwift).toContain("semantic: .raw");
-    expect(smSwift).toContain(".init(semantic: .normal, format: .float3, offset: 12)");
-    expect(smSwift).toContain(".init(semantic: .uv1, format: .half2, offset: 32)");
+    expect(smSwift).toContain(".init(semantic: .uv0, format: .ushort2Normalized, offset: 12)");
+    expect(smSwift).toContain(".init(semantic: .color, format: .uchar4Normalized, offset: 16)");
+    expect(smSwift).toContain("lltDesc.mipmapLevelCount = (w >= 256 && h >= 256) ? 4 : 1");
+    expect(smSwift).toContain("generateMipmaps(for:");
 
-    // Placement-only orbit (no continuous head-follow jitter), DH Horizon Fog toggle, full-tier High Res & 1Hz stall fixes
+    // Placement-only orbit (no continuous head-follow jitter), DH Horizon Fog toggle, 4-tier DH quality & thermal telemetry
     const winEntSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SpatialWM", "WMRig.swift"), "utf8");
     const cpSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ControlPanelView.swift"), "utf8");
     const immSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ImmersiveWorldView.swift"), "utf8");
     const dioSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
+    const perfSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "PerfProfiler.swift"), "utf8");
 
     expect(winEntSwift).not.toContain("let localHead = workspaceRoot.convert(position: headPos, from: nil)");
     expect(usda).toContain("float inputs:fogEnabled = 1.0");
     expect(usda).toContain('def Shader "AppliedFogFactor"');
     expect(smSwift).toContain("@Published var dhFogEnabled: Bool = true");
+    expect(smSwift).toContain("@Published var tabletopCompactUnderground: Bool = true");
     expect(cpSwift).toContain("DH Horizon Fog");
+    expect(perfSwift).toContain("thermalState");
     expect(dhJava).toContain("configEpoch");
     expect(dhJava).toContain("lastDhAtlasFlushMs");
-    expect(dhJava).toMatch(/if \(tier >= 6\) return GRID_RES_MAX;/);
+    expect(dhJava).toContain("qualityLevel >= 3");
     expect(dhJava).toContain("sampleSingleCrsSection");
     expect(dhJava).toContain("TIER5_RADIUS_512CH");
     expect(dhJava).toContain("TIER6_RADIUS_8KM");
@@ -883,6 +904,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(skySwift).toContain("generateSphere(radius: 10500.0)");
     expect(immSwift).toContain("let hasOpenDash = wm.visibleWindows.contains");
     expect(dioSwift).toContain("let hasOpenDash = wm.visibleWindows.contains");
+    expect(dioSwift).toContain("ensureTabletopStageActive()");
 
     // Batches A+B+C DH Audit Upgrades (Stability, Quality, Performance)
     expect(dhJava).toContain("emittedTileCutSig");
@@ -893,23 +915,14 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dhJava).toContain("((long) (tier & 0xF)) << 60");
     expect(dhJava).not.toContain("1099511628211L");
     expect(wireSwift).toContain("dhSrgbToLinearByte");
-    expect(wireSwift).toContain("v0: isWater ? Float16(-1.0) : Float16(texTileId)");
+    expect(wireSwift).toContain("v0: isWater ? Float16(0.0) : Float16(texTileId)");
     expect(bridgeSwift).toContain("DispatchQueue.main.async");
     expect(bridgeSwift).toContain("sceneManager.clearWorld()");
     expect(skySwift).toContain("static func horizonColor(");
     expect(immSwift).toContain("sceneManager.makeSkyDomeMaterial(texture: tex)");
-    expect(smSwift).toContain("nonisolated private static func packMergedDhRingBuffers");
     expect(smSwift).toContain("nonisolated private static func packLowLevelStockBuffers");
     expect(smSwift).toContain("useUInt16 ? .uint16 : .uint32");
-    expect(usda).toContain("WaterFresnel");
-    // Upgrades #2 (Directional Sun + Sky Bounce), #4 (Animated Shimmering Water + Sun Glint), #6 (Near-to-DH Fog), #8 (2-Pass Progressive)
-    expect(usda).toContain("SunDirTint");
-    expect(usda).toContain("WaterAnimatedColor");
-    expect(usda).toContain("ND_time_float");
-    expect(usda).toContain("ND_normal_vector3");
     expect(dhJava).toContain("emittedTileGridRes");
-    expect(smSwift).toContain("waterSpecStrength");
-    expect(smSwift).toContain("sunWarmTint");
   });
 
   test("StockMinecraftMaterials.usda shader graph integrity (all connections stay intra-material & use proven MaterialX 1.38 nodes)", () => {
@@ -954,7 +967,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     ]);
 
     const matBlocks = usda.split(/(?=    def Material ")/g).filter((b) => b.startsWith('    def Material "'));
-    expect(matBlocks.length).toBe(8);
+    expect(matBlocks.length).toBe(9);
     for (const block of matBlocks) {
       const matName = block.match(/def Material "([^"]+)"/)?.[1];
       expect(matName).toBeDefined();

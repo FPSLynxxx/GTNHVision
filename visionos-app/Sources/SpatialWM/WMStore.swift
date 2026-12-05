@@ -93,7 +93,27 @@ final class WMStore: ObservableObject {
         } else {
             windows = Self.makeDefaultSingletonWindows(for: .tabletop)
         }
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        // Cold-launch Tabletop invariant: app ALWAYS launches in Shared-Space TabletopVolume, so activate `.tabletop` before first render!
+        if activeMode != .tabletop {
+            modeSnapshots[activeMode] = captureSnapshot()
+            activeMode = .tabletop
+            if let snap = modeSnapshots[.tabletop] {
+                applySnapshot(snap)
+            } else {
+                windows = Self.makeDefaultSingletonWindows(for: .tabletop)
+                lockGroups = []
+                areAllHidden = false
+            }
+            ensureBuiltInSingletons(for: .tabletop)
+        }
+        if let idx = windows.firstIndex(where: { $0.id == WMWindowKind.tabletop.id }) {
+            windows[idx].isOpen = true
+            windows[idx].isMinimized = false
+            if case .worldPinned = windows[idx].presentation {
+                windows[idx].presentation = .floating
+            }
+        }
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         syncHistoryFlags()
     }
 
@@ -175,7 +195,11 @@ final class WMStore: ObservableObject {
     }
 
     var openWindows: [WMWindow] {
-        windows.filter { $0.isOpen }
+        windows.filter { win in
+            guard win.isOpen else { return false }
+            if activeMode == .immersive && win.kind == .tabletop { return false }
+            return true
+        }
     }
 
     var minimizedWindows: [WMWindow] {
@@ -244,11 +268,55 @@ final class WMStore: ObservableObject {
         if let saved = modeSnapshots[nextMode] {
             applySnapshot(saved)
         } else {
-            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: nextMode)
         }
         ensureBuiltInSingletons(for: nextMode)
+        if nextMode == .tabletop {
+            forceTabletopSingletonVisible()
+        }
         history.clear()
         syncHistoryFlags()
+        bumpAndPersist()
+    }
+
+    /// Cold-launch & scene-mount guarantee for `TabletopVolume`:
+    /// Even if the last session exited in `.immersive` (persisting `activeMode = .immersive` and `tabletop.isOpen = false`),
+    /// calling this in BOTH `DioramaView.make:` and `.onAppear` guarantees the 3D Tabletop stage mounts immediately on frame 1!
+    func ensureTabletopStageActive() {
+        var mutated = false
+        if activeMode != .tabletop {
+            setActiveMode(.tabletop)
+            mutated = true
+        } else {
+            ensureBuiltInSingletons(for: .tabletop)
+        }
+        if areAllHidden {
+            areAllHidden = false
+            mutated = true
+        }
+        if forceTabletopSingletonVisible() {
+            mutated = true
+        }
+        if mutated {
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: .tabletop)
+            bumpAndPersist()
+        }
+    }
+
+    @discardableResult
+    private func forceTabletopSingletonVisible() -> Bool {
+        var changed = false
+        if let idx = windows.firstIndex(where: { $0.id == WMWindowKind.tabletop.id }) {
+            if !windows[idx].isOpen { windows[idx].isOpen = true; changed = true }
+            if windows[idx].isMinimized { windows[idx].isMinimized = false; changed = true }
+            if windows[idx].presentation != .floating { windows[idx].presentation = .floating; changed = true }
+        }
+        return changed
+    }
+
+    func setSyncDockedResize(_ enabled: Bool) {
+        guard syncDockedResize != enabled else { return }
+        syncDockedResize = enabled
         bumpAndPersist()
     }
 
@@ -557,10 +625,10 @@ final class WMStore: ObservableObject {
         bumpAndPersist()
     }
 
-    /// Duplicates ANY window (WAILA, Alerts, Environment, Custom GUI, or existing pop-out) as an independent pop-out.
+    /// Duplicates ANY spatial panel (WAILA, Alerts, Environment, Custom GUI, or pop-out) — forbids `.tabletop` (single 3D stage).
     @discardableResult
     func duplicateWindow(id: String) -> WMWindow? {
-        guard let source = window(id: id) else { return nil }
+        guard let source = window(id: id), source.kind != .tabletop else { return nil }
         recordUndoPoint("Duplicate \(source.displayTitle)")
 
         var nextPayload = source.payload
@@ -663,11 +731,11 @@ final class WMStore: ObservableObject {
         }
     }
 
-    /// Round-robin live WAILA poller (called on a gentle cadence from the active scene) for locked cards with `isLiveAutoUpdate`.
+    /// Round-robin live WAILA poller (called on a gentle cadence from the active scene) for visible locked cards with `isLiveAutoUpdate`.
     func pollNextLiveWaila(using bridge: BridgeClient) {
-        guard bridge.isConnected else { return }
+        guard bridge.isConnected, !areAllHidden else { return }
         let eligible = windows.filter {
-            $0.isOpen && $0.payload.isLockedWaila && $0.payload.isLiveAutoUpdateEnabled
+            $0.isOpen && !$0.isMinimized && $0.payload.isLockedWaila && $0.payload.isLiveAutoUpdateEnabled
         }
         guard !eligible.isEmpty else { return }
         let target = eligible[livePollCursor % eligible.count]
@@ -718,6 +786,10 @@ final class WMStore: ObservableObject {
 
     func setPresentation(id: String, mode: WMPresentationMode) {
         guard let idx = index(of: id), windows[idx].presentation != mode else { return }
+        // Forbid 3D world-pinning the `.tabletop` stage inside itself (would hide the hologram!)
+        if windows[idx].kind == .tabletop, case .worldPinned = mode {
+            return
+        }
         recordUndoPoint("Set \(mode.label) Mode")
         if mode != .floating {
             windows[idx].dock = nil
@@ -726,12 +798,16 @@ final class WMStore: ObservableObject {
             }
         }
         windows[idx].presentation = mode
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         bumpAndPersist()
     }
 
     func cyclePresentation(id: String, worldBlock: (x: Int, y: Int, z: Int)?) {
         guard let win = window(id: id) else { return }
+        if win.kind == .tabletop {
+            setPresentation(id: id, mode: win.presentation == .floating ? .statusBar : .floating)
+            return
+        }
         switch win.presentation {
         case .floating:
             setPresentation(id: id, mode: .statusBar)
@@ -1221,8 +1297,43 @@ final class WMStore: ObservableObject {
     func loadPreset(id: String) -> Bool {
         guard let preset = presets.first(where: { $0.id == id }) else { return false }
         recordUndoPoint("Load Preset \(preset.name)")
-        applySnapshot(preset.snapshot)
-        onWorkspaceAnchorChanged?(activeMode, preset.snapshot.workspaceAnchor.simd)
+        var safeSnap = preset.snapshot
+        if preset.mode != activeMode {
+            // Preserve current mode's workspace anchor and adapt windows safely so cross-mode presets never clip!
+            safeSnap.workspaceAnchor = WMVEC3(workspaceAnchor(for: activeMode))
+            let gScale = CGFloat(safeSnap.globalUIScale)
+            for i in safeSnap.windows.indices {
+                if safeSnap.windows[i].kind == .tabletop {
+                    safeSnap.windows[i].isOpen = (activeMode == .tabletop)
+                    if activeMode == .immersive {
+                        safeSnap.windows[i].dock = nil
+                    }
+                } else if activeMode == .immersive && safeSnap.windows[i].dock?.parentId == WMWindowKind.tabletop.id {
+                    safeSnap.windows[i].dock = nil
+                }
+                if safeSnap.windows[i].presentation == .floating {
+                    let half = safeSnap.windows[i].halfSizeMeters(globalScale: gScale)
+                    safeSnap.windows[i].position = WMLayoutEngine.clampPosition(
+                        safeSnap.windows[i].position,
+                        halfSize: half,
+                        mode: activeMode
+                    )
+                }
+            }
+            WMLayoutEngine.resolveDockedLayout(&safeSnap.windows, globalScale: gScale, clampMode: activeMode)
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: [],
+                windows: &safeSnap.windows,
+                globalScale: gScale,
+                mode: activeMode
+            )
+        }
+        applySnapshot(safeSnap)
+        ensureBuiltInSingletons(for: activeMode)
+        if activeMode == .tabletop {
+            forceTabletopSingletonVisible()
+        }
+        onWorkspaceAnchorChanged?(activeMode, safeSnap.workspaceAnchor.simd)
         bumpAndPersist()
         return true
     }
@@ -1247,18 +1358,39 @@ final class WMStore: ObservableObject {
 
     private func restoreFromPersistedState(_ state: WMPersistedStateV2) {
         activeMode = state.activeMode
-        presets = state.presets
+        let needsV3Migration = state.schemaVersion < WMPersistedStateV2.currentSchemaVersion
+        presets = state.presets.map { preset in
+            var copy = preset
+            if needsV3Migration && copy.mode == .tabletop && copy.snapshot.workspaceAnchor.simd.z > 0.08 {
+                copy.snapshot.workspaceAnchor = WMVEC3(WMLayoutEngine.defaultTabletopAnchor)
+            }
+            return copy
+        }
         for (rawMode, snap) in state.modeSnapshots {
             if let mode = WMViewMode(rawValue: rawMode) {
                 var migratedSnap = snap
-                if mode == .tabletop && snap.workspaceAnchor.simd.z < 0.0 {
-                    // Auto-migrate legacy far-back (z = -0.26) anchor from the old 2.0m volume to front-center close reach
+                if mode == .tabletop && (needsV3Migration || snap.workspaceAnchor.simd.z < -0.30 || snap.workspaceAnchor.simd.z > 0.36) {
+                    // Schema v3 migration: align Tabletop anchor & non-overlapping volume bounds (1.64 × 1.08 × 1.00 m)
                     migratedSnap.workspaceAnchor = WMVEC3(WMLayoutEngine.defaultTabletopAnchor)
-                    for i in migratedSnap.windows.indices where migratedSnap.windows[i].presentation == .floating {
-                        let half = migratedSnap.windows[i].halfSizeMeters(globalScale: CGFloat(migratedSnap.globalUIScale))
-                        if migratedSnap.windows[i].kind == .tabletop && migratedSnap.windows[i].dock == nil {
-                            migratedSnap.windows[i].position = WMWindowKind.tabletop.defaultSpawnPosition(for: .tabletop)
-                        } else {
+                    let gScale = CGFloat(migratedSnap.globalUIScale)
+                    for i in migratedSnap.windows.indices {
+                        if migratedSnap.windows[i].kind == .tabletop {
+                            migratedSnap.windows[i].baseWidthPt = Double(WMWindowKind.tabletop.defaultSizePt.width)
+                            migratedSnap.windows[i].baseHeightPt = Double(WMWindowKind.tabletop.defaultSizePt.height)
+                            if migratedSnap.windows[i].dock == nil {
+                                migratedSnap.windows[i].position = WMWindowKind.tabletop.defaultSpawnPosition(for: .tabletop)
+                            }
+                            if case .worldPinned = migratedSnap.windows[i].presentation {
+                                migratedSnap.windows[i].presentation = .floating
+                            }
+                        } else if migratedSnap.windows[i].kind == .dashboards {
+                            let p = migratedSnap.windows[i].position
+                            if abs(p.x) < 0.15 && abs(p.y - 0.24) < 0.08 {
+                                migratedSnap.windows[i].position = WMWindowKind.dashboards.defaultSpawnPosition(for: .tabletop)
+                            }
+                        }
+                        if migratedSnap.windows[i].presentation == .floating {
+                            let half = migratedSnap.windows[i].halfSizeMeters(globalScale: gScale)
                             migratedSnap.windows[i].position = WMLayoutEngine.clampPosition(
                                 migratedSnap.windows[i].position,
                                 halfSize: half,
@@ -1266,6 +1398,13 @@ final class WMStore: ObservableObject {
                             )
                         }
                     }
+                    WMLayoutEngine.resolveDockedLayout(&migratedSnap.windows, globalScale: gScale, clampMode: .tabletop)
+                    WMLayoutEngine.resolveNonDockedOverlaps(
+                        movingClusterIds: [],
+                        windows: &migratedSnap.windows,
+                        globalScale: gScale,
+                        mode: .tabletop
+                    )
                 }
                 modeSnapshots[mode] = migratedSnap
                 workspaceAnchors[mode] = migratedSnap.workspaceAnchor.simd

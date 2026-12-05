@@ -70,6 +70,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
     let onAdjustDockSlide: (Float) -> Void
     let onUndock: () -> Void
     let onCyclePresentation: () -> Void
+    var onRestoreFromStatusBar: (() -> Void)? = nil
     let onMinimize: () -> Void
     let onClose: () -> Void
     @ViewBuilder let statusContent: () -> StatusContent
@@ -95,7 +96,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                 label: "Restore from Status Bar",
                 tint: Color.accentColor.opacity(0.16),
                 foreground: Color.accentColor,
-                action: onCyclePresentation
+                action: { (onRestoreFromStatusBar ?? onCyclePresentation)() }
             )
         }
         .padding(.horizontal, 18)
@@ -265,8 +266,10 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                 Label("Rename Window", systemImage: "pencil")
             }
 
-            Button(action: onDuplicate) {
-                Label("Duplicate Window", systemImage: "plus.square.on.square")
+            if window.kind != .tabletop {
+                Button(action: onDuplicate) {
+                    Label("Duplicate Window", systemImage: "plus.square.on.square")
+                }
             }
 
             Button(action: onCyclePresentation) {

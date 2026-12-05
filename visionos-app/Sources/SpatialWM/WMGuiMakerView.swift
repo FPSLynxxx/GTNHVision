@@ -12,21 +12,25 @@ struct WMGuiMakerView: View {
     @State private var isRenamingGui: Bool = false
     @State private var renameGuiDraft: String = ""
 
-    // New widget composer state
+    // New / edit widget composer state
+    @State private var editingWidgetId: UUID? = nil
+    @State private var editingOriginalWidget: DashboardWidget? = nil
     @State private var draftKind: DashboardWidgetKind = .progressBar
     @State private var draftSourceMode: Int = 0 // 0 = System Metric, 1 = Bound Blocks (Single or Sum), 2 = Static Label
     @State private var draftMetric: SystemMetricKind = .serverTps
     @State private var draftBlockField: BlockFieldExtractor = .fluidLevel
     @State private var draftAggregateOp: AggregateOp = .sum
     @State private var draftDrawerSlot: Int = -1 // -1 = Auto/Primary, 0..3 = Specific Drawer Slot
-    @State private var selectedRecentBlockIds: Set<String> = []
+    @State private var selectedRecentBlockIds: [String] = []
     @State private var draftLabel: String = ""
+    @State private var draftStaticBody: String = ""
     @State private var draftAccent: DashboardAccent = .cyan
     @State private var draftColSpan: Int = 2
     // Wave 2 Threshold Alarm composer
     @State private var enableThreshold: Bool = false
     @State private var thresholdComp: ThresholdComparator = .below
     @State private var thresholdPercent: Double = 20.0
+    @State private var thresholdSeverity: ThresholdSeverity = .warn
     @State private var thresholdSpawnBeacon: Bool = true
 
     // Inline delete confirmation state (avoids broken stacked `.confirmationDialog` on visionOS)
@@ -99,12 +103,10 @@ struct WMGuiMakerView: View {
                         TextField("GUI Title", text: $renameGuiDraft)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit {
-                                dashboardStore.renameDashboard(id: dash.id, title: renameGuiDraft)
-                                isRenamingGui = false
+                                commitDashboardRename(dashId: dash.id)
                             }
                         WMHigIconButton(systemImage: "checkmark", label: "Save GUI Title", tint: Color.accentColor.opacity(0.22), foreground: Color.accentColor) {
-                            dashboardStore.renameDashboard(id: dash.id, title: renameGuiDraft)
-                            isRenamingGui = false
+                            commitDashboardRename(dashId: dash.id)
                         }
                     } else {
                         Button {
@@ -183,9 +185,20 @@ struct WMGuiMakerView: View {
 
     private func widgetComposerSection(for dash: CustomDashboardSpec) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Add Widget to \"\(dash.title)\"")
-                .font(.headline.weight(.bold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text(editingWidgetId == nil ? "Add Widget to \"\(dash.title)\"" : "Edit Widget in \"\(dash.title)\"")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(editingWidgetId == nil ? Color.secondary : Color.accentColor)
+                Spacer()
+                if editingWidgetId != nil {
+                    Button("Cancel Edit") {
+                        resetComposer()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                }
+            }
 
             VStack(alignment: .leading, spacing: 12) {
                 Picker("Widget Type", selection: $draftKind) {
@@ -196,6 +209,14 @@ struct WMGuiMakerView: View {
                 .pickerStyle(.menu)
                 .onChange(of: draftKind) { _, next in
                     draftColSpan = next.defaultColSpan
+                    switch next {
+                    case .wailaThumbnail, .productionChain:
+                        draftSourceMode = 1
+                    case .sectionLabel:
+                        draftSourceMode = 2
+                    default:
+                        break
+                    }
                 }
 
                 Picker("Data Source", selection: $draftSourceMode) {
@@ -231,12 +252,13 @@ struct WMGuiMakerView: View {
                             }
                         } else {
                             ForEach(dashboardStore.recentInspectedBlocks.prefix(8)) { entry in
-                                let isPicked = selectedRecentBlockIds.contains(entry.id)
+                                let orderIndex = selectedRecentBlockIds.firstIndex(of: entry.id)
+                                let isPicked = orderIndex != nil
                                 Button {
-                                    if isPicked {
-                                        selectedRecentBlockIds.remove(entry.id)
+                                    if let idx = orderIndex {
+                                        selectedRecentBlockIds.remove(at: idx)
                                     } else {
-                                        selectedRecentBlockIds.insert(entry.id)
+                                        selectedRecentBlockIds.append(entry.id)
                                         // Smart auto-field based on block category
                                         switch entry.category {
                                         case .fluid: draftBlockField = .fluidLevel
@@ -247,8 +269,16 @@ struct WMGuiMakerView: View {
                                     }
                                 } label: {
                                     HStack(spacing: 10) {
-                                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
-                                            .foregroundStyle(isPicked ? Color.accentColor : Color.secondary)
+                                        if let idx = orderIndex {
+                                            Text("\(idx + 1)")
+                                                .font(.caption2.monospacedDigit().bold())
+                                                .foregroundStyle(Color.black)
+                                                .frame(width: 20, height: 20)
+                                                .background(Color.accentColor, in: Circle())
+                                        } else {
+                                            Image(systemName: "circle")
+                                                .foregroundStyle(Color.secondary)
+                                        }
                                         Image(systemName: entry.category.systemImage)
                                             .foregroundStyle(Color.accentColor)
                                         VStack(alignment: .leading, spacing: 1) {
@@ -256,7 +286,10 @@ struct WMGuiMakerView: View {
                                                 .font(.callout.weight(.semibold))
                                                 .foregroundStyle(.primary)
                                                 .lineLimit(1)
-                                            Text("(\(entry.x), \(entry.y), \(entry.z))\(entry.drawerSlotNames.isEmpty ? "" : " · \(entry.drawerSlotNames.count) drawer slots")")
+                                            let slotSummary = entry.drawerSlotNames.isEmpty
+                                                ? ""
+                                                : " · " + entry.drawerSlotNames.prefix(4).joined(separator: ", ")
+                                            Text("(\(entry.x), \(entry.y), \(entry.z))\(slotSummary)")
                                                 .font(.caption2.monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
@@ -276,6 +309,11 @@ struct WMGuiMakerView: View {
                             }
                         }
                         .pickerStyle(.menu)
+                        .onChange(of: draftBlockField) { _, next in
+                            if next != .storageCount {
+                                draftDrawerSlot = -1
+                            }
+                        }
 
                         if selectedRecentBlockIds.count >= 2 && draftKind != .productionChain {
                             Picker("Combine Mode", selection: $draftAggregateOp) {
@@ -287,16 +325,27 @@ struct WMGuiMakerView: View {
                         }
 
                         if draftBlockField == .storageCount {
+                            let firstPickedSlotNames: [String] = {
+                                guard let firstId = selectedRecentBlockIds.first,
+                                      let entry = dashboardStore.recentInspectedBlocks.first(where: { $0.id == firstId }) else {
+                                    return []
+                                }
+                                return entry.drawerSlotNames
+                            }()
                             Picker("Drawer Slot", selection: $draftDrawerSlot) {
                                 Text("Auto / First Item").tag(-1)
-                                Text("Slot 0 (Top-Left)").tag(0)
-                                Text("Slot 1 (Top-Right)").tag(1)
-                                Text("Slot 2 (Bottom-Left)").tag(2)
-                                Text("Slot 3 (Bottom-Right)").tag(3)
+                                Text(slotMenuLabel(index: 0, pos: "Top-Left", names: firstPickedSlotNames)).tag(0)
+                                Text(slotMenuLabel(index: 1, pos: "Bottom-Left", names: firstPickedSlotNames)).tag(1)
+                                Text(slotMenuLabel(index: 2, pos: "Top-Right", names: firstPickedSlotNames)).tag(2)
+                                Text(slotMenuLabel(index: 3, pos: "Bottom-Right", names: firstPickedSlotNames)).tag(3)
                             }
                             .pickerStyle(.menu)
                         }
                     }
+                } else if draftSourceMode == 2 {
+                    TextField("Subtitle / Body Text (optional)", text: $draftStaticBody)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout.weight(.medium))
                 }
 
                 // Wave 2 Optional Threshold Alarm Rule
@@ -314,6 +363,11 @@ struct WMGuiMakerView: View {
                             .frame(minWidth: 44)
                     }
                     Slider(value: $thresholdPercent, in: 5...95, step: 5)
+                    Picker("Alarm Severity", selection: $thresholdSeverity) {
+                        Text("Warning").tag(ThresholdSeverity.warn)
+                        Text("Critical").tag(ThresholdSeverity.critical)
+                    }
+                    .pickerStyle(.segmented)
                     Toggle("Spawn 3D Alert Beacon in World", isOn: $thresholdSpawnBeacon)
                         .font(.caption.weight(.semibold))
                 }
@@ -353,14 +407,32 @@ struct WMGuiMakerView: View {
                         source = .systemMetric(draftMetric)
                         fallbackLabel = draftMetric.displayName
                     } else if draftSourceMode == 1 {
-                        let pickedEntries = dashboardStore.recentInspectedBlocks.filter { selectedRecentBlockIds.contains($0.id) }
-                        let slotVal: Int? = draftDrawerSlot >= 0 ? draftDrawerSlot : nil
+                        // Preserve exact tap order for Production Chains and Multi-Block Aggregates!
+                        let pickedEntries: [RecentBlockEntry] = selectedRecentBlockIds.compactMap { sid in
+                            dashboardStore.recentInspectedBlocks.first(where: { $0.id == sid })
+                        }
+                        let slotVal: Int? = (draftBlockField == .storageCount && draftDrawerSlot >= 0) ? draftDrawerSlot : nil
                         let boundRefs: [BoundBlockRef] = {
                             if !pickedEntries.isEmpty {
-                                return pickedEntries.map { BoundBlockRef(x: $0.x, y: $0.y, z: $0.z, blockName: $0.name, slot: slotVal) }
+                                return pickedEntries.map { BoundBlockRef(x: $0.x, y: $0.y, z: $0.z, blockName: $0.name, slot: slotVal, dim: $0.dim) }
+                            }
+                            // Preserve existing widget's block binding when editing after a relaunch (recent tray is ephemeral)
+                            if let orig = editingOriginalWidget {
+                                switch orig.source {
+                                case .worldBlock(let x, let y, let z, let bName, _):
+                                    return [BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: slotVal, dim: nil)]
+                                case .multiBlockAggregate(let blocks, _, _):
+                                    return blocks.map { BoundBlockRef(x: $0.x, y: $0.y, z: $0.z, blockName: $0.blockName, slot: slotVal ?? $0.slot, dim: $0.dim) }
+                                case .wailaSnapshot(let x, let y, let z, let bName):
+                                    return [BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: nil, dim: nil)]
+                                case .productionChain(let stages):
+                                    return stages.flatMap(\.blocks)
+                                default:
+                                    break
+                                }
                             }
                             if let blk = sceneManager.inspectedBlock {
-                                return [BoundBlockRef(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, slot: slotVal)]
+                                return [BoundBlockRef(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, slot: slotVal, dim: sceneManager.currentDimension)]
                             }
                             return []
                         }()
@@ -394,32 +466,47 @@ struct WMGuiMakerView: View {
                             fallbackLabel = "Unassigned"
                         }
                     } else {
-                        let txt = draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                        source = .staticText(txt.isEmpty ? "Factory Section" : txt)
-                        fallbackLabel = txt.isEmpty ? "Factory Section" : txt
+                        let bodyTxt = draftStaticBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let lblTxt = draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        source = .staticText(bodyTxt)
+                        fallbackLabel = lblTxt.isEmpty ? (bodyTxt.isEmpty ? "Factory Section" : bodyTxt) : lblTxt
                     }
                     let finalLabel = draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
                     let alarmRule: DashboardThresholdRule? = enableThreshold
                         ? DashboardThresholdRule(
                             comparator: thresholdComp,
                             thresholdPercent: thresholdPercent,
-                            severity: thresholdPercent <= 15 ? .critical : .warn,
+                            severity: thresholdSeverity,
                             spawn3DBeacon: thresholdSpawnBeacon
                         )
                         : nil
-                    let widget = DashboardWidget(
-                        kind: draftKind,
-                        label: finalLabel.isEmpty ? fallbackLabel : finalLabel,
-                        accent: draftAccent,
-                        colSpan: draftColSpan,
-                        source: source,
-                        threshold: alarmRule
-                    )
-                    dashboardStore.addWidget(to: dash.id, widget: widget)
-                    draftLabel = ""
-                    selectedRecentBlockIds.removeAll()
+                    if let editId = editingWidgetId {
+                        let updated = DashboardWidget(
+                            id: editId,
+                            kind: draftKind,
+                            label: finalLabel.isEmpty ? fallbackLabel : finalLabel,
+                            subtitle: editingOriginalWidget?.subtitle,
+                            accent: draftAccent,
+                            colSpan: draftColSpan,
+                            source: source,
+                            threshold: alarmRule
+                        )
+                        dashboardStore.updateWidget(in: dash.id, widget: updated)
+                        wm.showToast("Updated \"\(updated.label)\"", canUndo: false)
+                    } else {
+                        let widget = DashboardWidget(
+                            kind: draftKind,
+                            label: finalLabel.isEmpty ? fallbackLabel : finalLabel,
+                            accent: draftAccent,
+                            colSpan: draftColSpan,
+                            source: source,
+                            threshold: alarmRule
+                        )
+                        dashboardStore.addWidget(to: dash.id, widget: widget)
+                    }
+                    resetComposer()
                 } label: {
-                    Label("Add Widget", systemImage: "plus.circle.fill")
+                    Label(editingWidgetId == nil ? "Add Widget" : "Save Widget Changes", systemImage: editingWidgetId == nil ? "plus.circle.fill" : "checkmark.circle.fill")
                         .font(.callout.weight(.bold))
                         .frame(maxWidth: .infinity, minHeight: 46)
                 }
@@ -473,11 +560,16 @@ struct WMGuiMakerView: View {
                             dashboardStore.moveWidget(in: dash.id, widgetId: w.id, delta: 1)
                         }
 
+                        WMHigIconButton(systemImage: "pencil", label: "Edit \(w.label)", tint: Color.accentColor.opacity(0.16), foreground: Color.accentColor) {
+                            loadWidgetIntoComposer(w)
+                        }
+
                         WMHigIconButton(systemImage: w.colSpan == 2 ? "rectangle.split.2x1" : "rectangle", label: "Toggle Width", tint: Color.secondary.opacity(0.14)) {
                             dashboardStore.toggleWidgetColSpan(in: dash.id, widgetId: w.id)
                         }
 
                         WMHigIconButton(systemImage: "trash", label: "Delete \(w.label)", tint: Color.red.opacity(0.16), role: .destructive) {
+                            if editingWidgetId == w.id { resetComposer() }
                             dashboardStore.removeWidget(from: dash.id, widgetId: w.id)
                             wm.showToast("Removed \"\(w.label)\"", canUndo: false)
                         }
@@ -487,5 +579,85 @@ struct WMGuiMakerView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Helpers
+
+    private func commitDashboardRename(dashId: String) {
+        let trimmed = renameGuiDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        dashboardStore.renameDashboard(id: dashId, title: trimmed)
+        if !trimmed.isEmpty {
+            for win in wm.windows where win.payload.dashboardId == dashId {
+                wm.renameWindow(id: win.id, name: trimmed)
+            }
+        }
+        isRenamingGui = false
+    }
+
+    private func slotMenuLabel(index: Int, pos: String, names: [String]) -> String {
+        if index < names.count && !names[index].isEmpty {
+            return "Slot \(index) (\(pos)): \(names[index])"
+        }
+        return "Slot \(index) (\(pos))"
+    }
+
+    private func loadWidgetIntoComposer(_ w: DashboardWidget) {
+        editingWidgetId = w.id
+        editingOriginalWidget = w
+        draftKind = w.kind
+        draftLabel = w.label
+        draftAccent = w.accent
+        draftColSpan = w.colSpan
+        draftDrawerSlot = -1
+        draftStaticBody = ""
+        selectedRecentBlockIds = []
+        switch w.source {
+        case .systemMetric(let metric):
+            draftSourceMode = 0
+            draftMetric = metric
+        case .worldBlock(let x, let y, let z, _, let field):
+            draftSourceMode = 1
+            draftBlockField = field
+            selectedRecentBlockIds = ["\(x),\(y),\(z)"]
+        case .multiBlockAggregate(let blocks, let field, let op):
+            draftSourceMode = 1
+            draftBlockField = field
+            draftAggregateOp = op
+            draftDrawerSlot = blocks.first?.slot ?? -1
+            selectedRecentBlockIds = blocks.map(\.coordKey)
+        case .wailaSnapshot(let x, let y, let z, _):
+            draftSourceMode = 1
+            selectedRecentBlockIds = ["\(x),\(y),\(z)"]
+        case .productionChain(let stages):
+            draftSourceMode = 1
+            selectedRecentBlockIds = stages.flatMap { $0.blocks.map(\.coordKey) }
+        case .staticText(let body):
+            draftSourceMode = 2
+            draftStaticBody = body
+        }
+        if let rule = w.threshold {
+            enableThreshold = true
+            thresholdComp = rule.comparator
+            thresholdPercent = rule.thresholdPercent
+            thresholdSeverity = rule.severity
+            thresholdSpawnBeacon = rule.spawn3DBeacon
+        } else {
+            enableThreshold = false
+            thresholdComp = .below
+            thresholdPercent = 20.0
+            thresholdSeverity = .warn
+            thresholdSpawnBeacon = true
+        }
+    }
+
+    private func resetComposer() {
+        editingWidgetId = nil
+        editingOriginalWidget = nil
+        draftLabel = ""
+        draftStaticBody = ""
+        draftDrawerSlot = -1
+        selectedRecentBlockIds.removeAll()
+        enableThreshold = false
+        thresholdSeverity = .warn
     }
 }

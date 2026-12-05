@@ -26,50 +26,52 @@ struct EnvironmentWindowView: View {
     // MARK: - 1. Live Solar Arc & World Clock Header
 
     private var solarArcHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(sceneManager.formattedWorldClock)
-                            .font(.title.monospacedDigit().bold())
-                            .foregroundStyle(Color.white)
-                        Text(sceneManager.dayPhaseLabel)
-                            .font(.caption.bold())
-                            .foregroundStyle(Color.black)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.cyan, in: Capsule())
+        TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(sceneManager.formattedWorldClock)
+                                .font(.title.monospacedDigit().bold())
+                                .foregroundStyle(Color.white)
+                            Text(sceneManager.dayPhaseLabel)
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.black)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.cyan, in: Capsule())
+                        }
+                        Text("Day \(sceneManager.dayCount) · \(sceneManager.dimensionName)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
                     }
-                    Text("Day \(sceneManager.dayCount) · \(sceneManager.dimensionName)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(Color.secondary)
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Image(systemName: sceneManager.moonSystemImage)
-                            .font(.caption.bold())
-                            .foregroundStyle(Color.indigo)
-                        Text(sceneManager.moonPhaseName)
-                            .font(.caption2.bold())
-                            .foregroundStyle(Color.white.opacity(0.9))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.10), in: Capsule())
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 5) {
+                            Image(systemName: sceneManager.moonSystemImage)
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.indigo)
+                            Text(sceneManager.moonPhaseName)
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.white.opacity(0.9))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.10), in: Capsule())
 
-                    Text("Solar \(sceneManager.solarEfficiencyPercent)%")
-                        .font(.caption2.monospacedDigit().bold())
-                        .foregroundStyle(sceneManager.solarEfficiencyPercent > 50 ? Color.yellow : Color.secondary)
+                        Text("Solar \(sceneManager.solarEfficiencyPercent)%")
+                            .font(.caption2.monospacedDigit().bold())
+                            .foregroundStyle(sceneManager.solarEfficiencyPercent > 50 ? Color.yellow : Color.secondary)
+                    }
                 }
+
+                SolarArcCanvasView(
+                    ticks: sceneManager.effectiveTimeTicks,
+                    weather: sceneManager.effectiveWeather,
+                    dimension: sceneManager.currentDimension
+                )
+                .frame(height: 68)
             }
-
-            SolarArcCanvasView(
-                ticks: sceneManager.effectiveTimeTicks,
-                weather: sceneManager.effectiveWeather,
-                dimension: sceneManager.currentDimension
-            )
-            .frame(height: 68)
         }
     }
 

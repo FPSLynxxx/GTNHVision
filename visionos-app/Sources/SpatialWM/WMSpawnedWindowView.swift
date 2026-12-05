@@ -23,8 +23,8 @@ struct WMSpawnedWindowView: View {
         if let dashId = window.payload.dashboardId,
            let dash = dashboardStore.dashboards.first(where: { $0.id == dashId }) {
             for widget in dash.widgets {
-                if case .worldBlock(let x, let y, let z, _, _) = widget.source {
-                    return (x, y, z)
+                if let firstCoord = widget.source.boundBlockCoords {
+                    return firstCoord
                 }
             }
         }
@@ -52,7 +52,7 @@ struct WMSpawnedWindowView: View {
                 onMatchNeighborHeight: { wm.matchDockedNeighborHeight(id: window.id) },
                 onAdjustDockSlide: { wm.adjustDockedSlide(id: window.id, delta: $0) },
                 onUndock: { wm.undock(id: window.id) },
-                onCyclePresentation: { wm.cyclePresentation(id: window.id, worldBlock: worldPinBlockTarget) },
+                onCollapseToStatusBar: { wm.setPresentation(id: window.id, mode: .statusBar) },
                 onMinimize: { wm.minimize(id: window.id) }
             )
         } else {
@@ -73,6 +73,7 @@ struct WMSpawnedWindowView: View {
                 onAdjustDockSlide: { wm.adjustDockedSlide(id: window.id, delta: $0) },
                 onUndock: { wm.undock(id: window.id) },
                 onCyclePresentation: { wm.cyclePresentation(id: window.id, worldBlock: worldPinBlockTarget) },
+                onRestoreFromStatusBar: { wm.setPresentation(id: window.id, mode: .floating) },
                 onMinimize: { wm.minimize(id: window.id) },
                 onClose: { wm.close(id: window.id) }
             ) {
@@ -160,8 +161,12 @@ struct WMSpawnedWindowView: View {
 
         case .waila:
             if let snap = window.payload.lockedSnapshot ?? sceneManager.inspectedBlock {
+                let hasCachedImg: Bool = {
+                    guard let key = window.payload.cachedImageKey else { return false }
+                    return wm.imageCache.image(forKey: key) != nil || (snap.wailaImage != nil && !(snap.wailaImage?.isEmpty ?? true))
+                }()
                 VStack(spacing: 10) {
-                    if let key = window.payload.cachedImageKey {
+                    if hasCachedImg, let key = window.payload.cachedImageKey {
                         WMCachedImageView(cacheKey: key, fallbackBase64: snap.wailaImage, cache: wm.imageCache)
                             .frame(maxHeight: 150)
                             .padding(.horizontal, 12)
@@ -171,6 +176,7 @@ struct WMSpawnedWindowView: View {
                         result: snap,
                         isImmersive: sceneManager.isImmersiveOpen,
                         isLockedCopy: window.payload.isLockedWaila,
+                        hasExternalCachedImage: hasCachedImg,
                         validationError: window.payload.validationError,
                         onFlyHere: { sceneManager.teleportTo(x: snap.x, y: snap.y, z: snap.z) },
                         onDuplicateAndLock: { _ = wm.duplicateAndLockWaila(result: snap) },
@@ -243,7 +249,7 @@ struct WMTabletopStageBarView: View {
     let onMatchNeighborHeight: () -> Void
     let onAdjustDockSlide: (Float) -> Void
     let onUndock: () -> Void
-    let onCyclePresentation: () -> Void
+    let onCollapseToStatusBar: () -> Void
     let onMinimize: () -> Void
 
     @State private var isEditingName: Bool = false
@@ -256,18 +262,18 @@ struct WMTabletopStageBarView: View {
                 ? Color.yellow.opacity(0.76)
                 : (window.dock != nil ? Color.accentColor.opacity(0.55) : nil))
 
-        HStack(spacing: 16) {
-            HStack(spacing: 10) {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "cube.fill")
-                    .font(.headline.weight(.bold))
+                    .font(.callout.weight(.bold))
                     .foregroundStyle(Color.cyan)
                     .accessibilityHidden(true)
 
                 if isEditingName {
                     TextField("Tabletop Name", text: $draftName)
                         .textFieldStyle(.roundedBorder)
-                        .font(.body.weight(.medium))
-                        .frame(minWidth: 140, maxWidth: 220)
+                        .font(.callout.weight(.medium))
+                        .frame(minWidth: 110, maxWidth: 170)
                         .onSubmit {
                             onRename(draftName)
                             isEditingName = false
@@ -291,71 +297,44 @@ struct WMTabletopStageBarView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(window.displayTitle)
-                            .font(.headline.weight(.bold))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text("\(sceneManager.dimensionName) · \(sceneManager.xrayFilter == .off ? "All Layers" : sceneManager.xrayFilter.rawValue)")
-                            .font(.caption.weight(.medium))
+                        Text("\(sceneManager.dimensionName) · \(sceneManager.xrayFilter == .off ? "All" : sceneManager.xrayFilter.rawValue)")
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
 
                     if isDockMaster {
-                        Label("Master · +\(dockedChildCount)", systemImage: "crown.fill")
-                            .font(.caption.weight(.bold))
+                        Label("+\(dockedChildCount)", systemImage: "crown.fill")
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(Color.yellow)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
                             .background(Color.yellow.opacity(0.18), in: Capsule())
                             .help("Master stage — dragging moves \(dockedChildCount) docked window\(dockedChildCount == 1 ? "" : "s") together")
                     }
 
                     if window.isPositionLocked {
-                        Label("Pinned", systemImage: "pin.fill")
+                        Image(systemName: "pin.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.orange)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
                     } else if let grp = lockGroup {
-                        Text(grp.name)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(grp.color.swiftUIColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
+                        Circle()
+                            .fill(grp.color.swiftUIColor)
+                            .frame(width: 9, height: 9)
                     } else if isResizing {
                         Text("\(Int(round(window.userScale * 100)))%")
-                            .font(.callout.monospacedDigit().weight(.bold))
+                            .font(.caption.monospacedDigit().weight(.bold))
                             .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
                     }
                 }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
             if !isEditingName {
-                WMHigIconButton(
-                    systemImage: "scope",
-                    label: "Recenter Tabletop",
-                    tint: Color.cyan.opacity(0.18),
-                    foreground: Color.cyan
-                ) {
-                    sceneManager.resetDioramaView()
-                }
-
-                WMHigIconButton(
-                    systemImage: "visionpro",
-                    label: "Enter 1:1 Immersive Space",
-                    tint: Color.indigo.opacity(0.28),
-                    foreground: Color.white
-                ) {
-                    wm.onEnterImmersiveFromTabletop?()
-                }
-
                 Menu {
                     Button {
                         draftName = window.customName ?? window.title
@@ -363,34 +342,18 @@ struct WMTabletopStageBarView: View {
                     } label: {
                         Label("Rename Stage", systemImage: "pencil")
                     }
+                    Button {
+                        sceneManager.resetDioramaView()
+                    } label: {
+                        Label("Reset Tabletop View", systemImage: "scope")
+                    }
                     Button(action: onTogglePositionLocked) {
                         Label(
                             window.isPositionLocked ? "Unpin Position & Size" : "Pin Position & Freeze Size",
                             systemImage: window.isPositionLocked ? "lock.open" : "lock.fill"
                         )
                     }
-                    Button {
-                        sceneManager.cycleXRayFilter()
-                    } label: {
-                        Label("Cycle X-Ray (\(sceneManager.xrayFilter.rawValue))", systemImage: "viewfinder")
-                    }
-                    Button {
-                        sceneManager.companionFollowPlayer.toggle()
-                    } label: {
-                        Label(
-                            sceneManager.companionFollowPlayer ? "Disable Auto-Follow" : "Enable Auto-Follow",
-                            systemImage: sceneManager.companionFollowPlayer ? "figure.walk.circle.fill" : "figure.walk"
-                        )
-                    }
-                    Button {
-                        sceneManager.companionViewLocked.toggle()
-                    } label: {
-                        Label(
-                            sceneManager.companionViewLocked ? "Unlock Terrain Gestures" : "Lock Terrain Gestures",
-                            systemImage: sceneManager.companionViewLocked ? "lock.open" : "lock.fill"
-                        )
-                    }
-                    Button(action: onCyclePresentation) {
+                    Button(action: onCollapseToStatusBar) {
                         Label("Collapse to Status Bar", systemImage: "rectangle.compress.vertical")
                     }
                     if let dock = window.dock {
@@ -420,7 +383,7 @@ struct WMTabletopStageBarView: View {
                     Image(systemName: "ellipsis")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 40, height: 40)
                         .background(Color.secondary.opacity(0.14), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -438,8 +401,8 @@ struct WMTabletopStageBarView: View {
                 )
             }
         }
-        .padding(.horizontal, 20)
-        .frame(width: window.baseSize.width, height: WMWindow.titleBarHeightPt)
+        .padding(.horizontal, 14)
+        .frame(width: window.baseSize.width, height: window.baseSize.height)
         .overlay {
             if let outlineColor {
                 shape.strokeBorder(outlineColor, lineWidth: 1.5)
@@ -452,7 +415,9 @@ struct WMTabletopStageBarView: View {
 
 /// Full Machine Alerts window body rendered inside spawned `.alerts` spatial windows.
 struct AlertsWindowView: View {
+    @EnvironmentObject private var bridge: BridgeClient
     @EnvironmentObject private var sceneManager: SceneManager
+    @EnvironmentObject private var wm: WMStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -522,6 +487,13 @@ struct AlertsWindowView: View {
                                     } else {
                                         sceneManager.focusTabletopOn(x: alert.x, y: alert.y, z: alert.z)
                                     }
+                                    bridge.sendInspectRequest(
+                                        fx: Float(alert.x) + 0.5,
+                                        fy: Float(alert.y) + 0.5,
+                                        fz: Float(alert.z) + 0.5,
+                                        dim: sceneManager.currentDimension
+                                    )
+                                    _ = wm.open(.waila)
                                 }
                                 .font(.subheadline.bold())
                                 .buttonStyle(.bordered)

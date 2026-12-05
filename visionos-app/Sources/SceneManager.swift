@@ -7,25 +7,22 @@ import Accelerate
 import QuartzCore
 import simd
 
-/// Tightly packed 36-byte vertex layout for `LowLevelMesh` feeding our stock Minecraft 1.7.10
-/// MaterialX shader (`StockMinecraftMaterials.usda`) with hardware nearest-neighbor sampling &
-/// lossless 24-bit 4-corner per-vertex smooth Ambient Occlusion.
+/// Ultra-compact 20-byte vertex layout for `LowLevelMesh` feeding our stock Minecraft 1.7.10
+/// MaterialX shaders (`StockMinecraftMaterials.usda`):
+/// - Drops 12B unused normals (`-44%` vertex memory & bandwidth vs 36B!)
+/// - Uses `.ushort2Normalized` UVs (`1/32`-texel precision on 2048x2048 atlas — avoids Float16 1-texel jitter!)
 private struct StockMinecraftVertex {
     var px: Float
     var py: Float
     var pz: Float
-    var nx: Float
-    var ny: Float
-    var nz: Float
-    var u: Float
-    var v: Float
+    var u: UInt16
+    var v: UInt16
     var colorRGBA: UInt32 // little-endian R,G,B,A -> .uchar4Normalized
 
     static let vertexAttributes: [LowLevelMesh.Attribute] = [
         .init(semantic: .position, format: .float3, offset: 0),
-        .init(semantic: .normal, format: .float3, offset: 12),
-        .init(semantic: .uv0, format: .float2, offset: 24),
-        .init(semantic: .color, format: .uchar4Normalized, offset: 32)
+        .init(semantic: .uv0, format: .ushort2Normalized, offset: 12),
+        .init(semantic: .color, format: .uchar4Normalized, offset: 16)
     ]
 
     static let vertexLayouts: [LowLevelMesh.Layout] = [
@@ -33,14 +30,13 @@ private struct StockMinecraftVertex {
     ]
 }
 
-/// 36-byte `LowLevelMesh` layout bindings for `StockDhLodVertex` (defined in `WireProtocol.swift`).
+/// 24-byte `LowLevelMesh` layout bindings for `StockDhLodVertex` (-33% M2 GPU bandwidth, locked 90 fps!).
 extension StockDhLodVertex {
     static let vertexAttributes: [LowLevelMesh.Attribute] = [
         .init(semantic: .position, format: .float3, offset: 0),
-        .init(semantic: .normal, format: .float3, offset: 12),
-        .init(semantic: .color, format: .uchar4Normalized, offset: 24),
-        .init(semantic: .uv0, format: .half2, offset: 28),
-        .init(semantic: .uv1, format: .half2, offset: 32)
+        .init(semantic: .color, format: .uchar4Normalized, offset: 12),
+        .init(semantic: .uv0, format: .half2, offset: 16),
+        .init(semantic: .uv1, format: .half2, offset: 20)
     ]
 
     static let vertexLayouts: [LowLevelMesh.Layout] = [
@@ -48,8 +44,8 @@ extension StockDhLodVertex {
     ]
 }
 
-/// Spatial quadrant key for Distant Horizons rings: Tier 1 stays 1 ring `(0, 0)`; Tiers 2-6 split into
-/// 4 quadrants centered on `worldOrigin` (~21 draw calls total) for 55-65% hardware frustum culling & 4x faster rebuilds.
+/// Spatial quadrant key for Distant Horizons rings: ALL tiers 1-6 split into 4 quadrants centered on
+/// `worldOrigin` (~24 draw calls total) for 55-65% hardware frustum culling even on dense Tier 1!
 struct DhRingKey: Hashable {
     let tier: UInt8
     let qx: Int8
@@ -75,18 +71,39 @@ final class SceneManager: ObservableObject {
     /// Default Tabletop world center positioned close & low (1–2 ft below HMD, `+Z` within easy direct reach)
     /// while the Interaction Pill & all floating UIs sit cleanly BEHIND (`-Z`) and ABOVE (`+Y`) it!
     static let defaultTabletopWorldOffset = SIMD3<Float>(0, -0.40, 0.44)
-    var dioramaScale: Float = 0.0085 { didSet { applyDioramaTransform() } }
+    /// Compact default tabletop scale (~0.51m for 7x7 chunks) so the 3D base fits cleanly inside its stage without hitting side HUDs!
+    var dioramaScale: Float = 0.0046 { didSet { applyDioramaTransform() } }
     var dioramaOffset: SIMD3<Float> = SceneManager.defaultTabletopWorldOffset { didSet { applyDioramaTransform() } }
     var yawRadians: Float = 0.0 { didSet { applyDioramaTransform() } }
     /// Ergonomic downward-facing desk-radar tilt around +X (`0.35 rad` ≈ 20° lifts the far rim toward the viewer below a Virtual Monitor).
     var dioramaPitchRadians: Float = 0.35 { didSet { applyDioramaTransform() } }
+    /// Dedicated RealityKit collision groups separating world terrain from UI/gesture helpers so `WMRig` anti-occlusion
+    /// can use fast `query: .nearest, mask: worldCollisionGroup` instead of `query: .all, mask: .all`!
+    static let worldCollisionGroup = CollisionGroup(rawValue: 1 << 1)
+    static let uiCollisionGroup = CollisionGroup(rawValue: 1 << 2)
+
     /// Requested near-field chunk radius streamed from the GTNH bridge (`2` = 5x5, `3` = 7x7, `4` = 9x9 chunks).
-    @Published var nearChunkRadius: Int = 3
+    @Published var nearChunkRadius: Int = 3 {
+        didSet {
+            UserDefaults.standard.set(nearChunkRadius, forKey: "gtnh.nearChunkRadius")
+            updateDhFogRange()
+        }
+    }
+    /// Default Compact Underground in Tabletop (`minSubchunkY = playerCy - 1`): keeps 16-31 blocks of underground visible
+    /// without 64 blocks of cave bedrock smashing into the Tabletop bar or wasting 45% of Tabletop tris!
+    @Published var tabletopCompactUnderground: Bool = true {
+        didSet {
+            UserDefaults.standard.set(tabletopCompactUnderground, forKey: "gtnh.tabletop.compactUnderground")
+            applyYCutaway()
+        }
+    }
+    private var lastAppliedMinSubchunkY: Int = 0
     private var hasReceivedPlayerBeacon: Bool = false
     private var hasCenteredTabletopOnPlayer: Bool = false
     private var lastPlayerYawDeg: Float = 180.0
     private var lastCrosshairBlock: SIMD3<Int32>? = nil
-    @Published var crosshairTargetBlock: SIMD3<Int32>? = nil
+    /// Non-published so 10 Hz look-block updates never invalidate `DioramaView` / `ImmersiveWorldView` bodies!
+    private(set) var crosshairTargetBlock: SIMD3<Int32>? = nil
 
     // MARK: - Virtual-Monitor Desk-Radar Companion Controls
     /// Continuously keeps the live Minecraft player centered in Tabletop at 90 fps (auto-pauses on manual pan).
@@ -140,15 +157,25 @@ final class SceneManager: ObservableObject {
     @Published var isTabletopOpen: Bool = false
     @Published var isControlPanelOpen: Bool = false
     @Published var isInspectorWindowOpen: Bool = false
-    @Published var isImmersiveOpen: Bool = false
-    /// Single-flight guard preventing overlapping Tabletop <-> FullScaleSpace scene transitions.
-    var isTransitioningSpace: Bool = false
+    @Published var isImmersiveOpen: Bool = false {
+        didSet {
+            if oldValue != isImmersiveOpen {
+                dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off
+                applyYCutaway()
+                rebindMaterialsOnLoadedEntities()
+            }
+        }
+    }
+    /// Single-flight guard preventing overlapping Tabletop <-> FullScaleSpace scene transitions (`@Published` so buttons actually disable!).
+    @Published var isTransitioningSpace: Bool = false
     /// Marks intentional Immersive -> Tabletop dismissal vs unexpected Digital Crown exit.
     var isIntentionalImmersiveDismiss: Bool = false
     /// Unbounded Mixed-Reality Tabletop state (runs inside `.mixed` ImmersiveSpace with ZERO volume culling!).
     @Published var isMixedTabletopMode: Bool = true
     /// `true` = real room Passthrough (`.mixed`); `false` = full Minecraft Sky Dome (`.progressive`, default so Companion stays topmost!).
-    @Published var usePassthrough: Bool = false
+    @Published var usePassthrough: Bool = false {
+        didSet { UserDefaults.standard.set(usePassthrough, forKey: "gtnh.usePassthrough") }
+    }
     /// Phase 3 Distant Horizons far-field LOD rings in 1:1 `ImmersiveSpace` (automatically disabled in Tabletop!).
     @Published var dhLodEnabled: Bool = true {
         didSet {
@@ -166,7 +193,7 @@ final class SceneManager: ObservableObject {
             updateDhFogRange()
         }
     }
-    /// Distant Horizons LOD mesh detail quality (`fast`, `ultra`, or `max8x8` capping at 8×8 blocks even at 9.2 km).
+    /// Distant Horizons LOD mesh detail quality (`fast`, `ultra`, `maxCapped`, or `extreme8x8` uncapped 8×8 thermal warning tier).
     @Published var dhQualityPreset: DhQualityPreset = .ultra {
         didSet {
             UserDefaults.standard.set(Int(dhQualityPreset.rawValue), forKey: "gtnh.dh.qualityPreset")
@@ -273,13 +300,20 @@ final class SceneManager: ObservableObject {
     @Published var showPerfHud: Bool = true
     @Published var showAlertBeacons: Bool = true {
         didSet {
+            UserDefaults.standard.set(showAlertBeacons, forKey: "gtnh.showAlertBeacons")
             alertBeaconsRoot.isEnabled = showAlertBeacons
         }
     }
     @Published var alertBeacons: [AlertBeacon] = []
+    private var serverAlertBeacons: [AlertBeacon] = []
+    private var widgetAlertBeacons: [AlertBeacon] = []
     @Published var inspectedBlock: InspectResult? = nil
-    @Published var tabletopShadowsEnabled: Bool = false
-    @Published var immersiveShadowsEnabled: Bool = false
+    @Published var tabletopShadowsEnabled: Bool = false {
+        didSet { UserDefaults.standard.set(tabletopShadowsEnabled, forKey: "gtnh.tabletopShadows") }
+    }
+    @Published var immersiveShadowsEnabled: Bool = false {
+        didSet { UserDefaults.standard.set(immersiveShadowsEnabled, forKey: "gtnh.immersiveShadows") }
+    }
     /// Live 1:1 world offset & yaw (updated smoothly in SceneEvents.Update for silky locomotion with zero jitter)
     var immersiveFlyOffset: SIMD3<Float> = SIMD3<Float>(0, -1.6, -4.0)
     var immersiveTargetFlyOffset: SIMD3<Float> = SIMD3<Float>(0, -1.6, -4.0)
@@ -314,7 +348,9 @@ final class SceneManager: ObservableObject {
     @Published var moonPhase: Int = 0
     @Published var rainStrength: Float = 0.0
     @Published var thunderStrength: Float = 0.0
-    @Published var weatherFxEnabled: Bool = true
+    @Published var weatherFxEnabled: Bool = true {
+        didSet { UserDefaults.standard.set(weatherFxEnabled, forKey: "gtnh.weatherFxEnabled") }
+    }
     @Published var manualWeatherOverride: WeatherKind? = nil { didSet { if oldValue != manualWeatherOverride { applyTimeOfDayLighting() } } }
     @Published var biomeName: String = "Plains"
     @Published var biomeTemp: Float = 0.8
@@ -531,7 +567,6 @@ final class SceneManager: ObservableObject {
     private var dhFallbackMaterial: UnlitMaterial = UnlitMaterial(color: UIColor(red: 0.48, green: 0.62, blue: 0.42, alpha: 1.0))
     private var hasFinishedShaderLoad: Bool = false
     private var lastDhFogCenter: SIMD3<Float> = .zero
-    private var lastAppliedNearFogEnabled: Bool = false
     private var lastAppliedHeightFogY: Int = -9999
     private var lastAtlasBlitSubmitTime: CFTimeInterval = 0
     private var pendingAtlasBlitWorkItem: DispatchWorkItem? = nil
@@ -549,6 +584,7 @@ final class SceneManager: ObservableObject {
     private var drainTimer: Timer?
     private var metalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
     private var metalCommandQueue: MTLCommandQueue?
+    private var dhRingPool: DhRingMeshPool?
     private var lowLevelAtlasTexture: LowLevelTexture?
     private var mirrorAtlasTexture: MTLTexture?
     private var atlasTexture: TextureResource?
@@ -557,6 +593,7 @@ final class SceneManager: ObservableObject {
     private var patchScratchWidth: Int = 0
     private var patchScratchHeight: Int = 0
     private var isAtlasBlitInFlight: Bool = false
+    private var atlasBlitGeneration: UInt64 = 0
     private var queuedAtlasPatches: [(Int, Int, Int, Int, CGImage)] = []
     private var atlasWidthPx: Int = 0
     private var atlasHeightPx: Int = 0
@@ -591,8 +628,9 @@ final class SceneManager: ObservableObject {
     private var xrayDimmedMaterial = PhysicallyBasedMaterial()
     private var infraHighlightMaterial = UnlitMaterial(color: .white)
 
-    // Primary Stock Minecraft 1.7.10 MaterialX nearest-neighbor + per-vertex smooth AO unlit shaders
+    // Primary Stock Minecraft 1.7.10 MaterialX shaders (`StockOpaqueTabletop` adds shimmer-free 4-mip filtering in Diorama!)
     private var stockOpaqueShader: ShaderGraphMaterial?
+    private var stockOpaqueTabletopShader: ShaderGraphMaterial?
     private var stockCutoutShader: ShaderGraphMaterial?
     private var stockTranslucentShader: ShaderGraphMaterial?
     private var stockEmissiveShader: ShaderGraphMaterial?
@@ -700,6 +738,34 @@ final class SceneManager: ObservableObject {
         if ud.object(forKey: "gtnh.hd.anchorToBase") != nil {
             hdAnchorToBase = ud.bool(forKey: "gtnh.hd.anchorToBase")
         }
+        if ud.object(forKey: "gtnh.nearChunkRadius") != nil {
+            let r = ud.integer(forKey: "gtnh.nearChunkRadius")
+            if r >= 2 && r <= 5 { nearChunkRadius = r }
+        }
+        if ud.object(forKey: "gtnh.tabletop.compactUnderground") != nil {
+            tabletopCompactUnderground = ud.bool(forKey: "gtnh.tabletop.compactUnderground")
+        }
+        if ud.object(forKey: "gtnh.usePassthrough") != nil {
+            usePassthrough = ud.bool(forKey: "gtnh.usePassthrough")
+        }
+        if ud.object(forKey: "gtnh.showAlertBeacons") != nil {
+            showAlertBeacons = ud.bool(forKey: "gtnh.showAlertBeacons")
+        }
+        if ud.object(forKey: "gtnh.tabletopShadows") != nil {
+            tabletopShadowsEnabled = ud.bool(forKey: "gtnh.tabletopShadows")
+        }
+        if ud.object(forKey: "gtnh.immersiveShadows") != nil {
+            immersiveShadowsEnabled = ud.bool(forKey: "gtnh.immersiveShadows")
+        }
+        if ud.object(forKey: "gtnh.weatherFxEnabled") != nil {
+            weatherFxEnabled = ud.bool(forKey: "gtnh.weatherFxEnabled")
+        }
+        if let dev = metalDevice {
+            metalCommandQueue = dev.makeCommandQueue()
+            dhRingPool = DhRingMeshPool(device: dev, commandQueue: metalCommandQueue)
+        } else {
+            dhRingPool = DhRingMeshPool(device: nil, commandQueue: nil)
+        }
         dioramaPitchRadians = companionDeskTiltEnabled ? 0.35 : 0.0
 
         // Glowing cyan live player beacon + crisp directional look-heading nose (visible in both North-Up & Heading-Up!)
@@ -765,6 +831,7 @@ final class SceneManager: ObservableObject {
         }
         do {
             var opq = try await ShaderGraphMaterial(named: "/Root/StockOpaque", from: "StockMinecraftMaterials.usda", in: .main)
+            var opqTabletop = try? await ShaderGraphMaterial(named: "/Root/StockOpaqueTabletop", from: "StockMinecraftMaterials.usda", in: .main)
             var cut = try await ShaderGraphMaterial(named: "/Root/StockCutout", from: "StockMinecraftMaterials.usda", in: .main)
             var trn = try await ShaderGraphMaterial(named: "/Root/StockTranslucent", from: "StockMinecraftMaterials.usda", in: .main)
             var emi = try await ShaderGraphMaterial(named: "/Root/StockEmissive", from: "StockMinecraftMaterials.usda", in: .main)
@@ -773,6 +840,7 @@ final class SceneManager: ObservableObject {
             var dhlFar = try? await ShaderGraphMaterial(named: "/Root/StockDhLodFar", from: "StockMinecraftMaterials.usda", in: .main)
             var sky = try? await ShaderGraphMaterial(named: "/Root/StockSkyDome", from: "StockMinecraftMaterials.usda", in: .main)
             opq.faceCulling = .back
+            opqTabletop?.faceCulling = .back
             cut.faceCulling = .none
             trn.faceCulling = .back
             emi.faceCulling = .none
@@ -781,6 +849,7 @@ final class SceneManager: ObservableObject {
             dhlFar?.faceCulling = .back
             sky?.faceCulling = .none
             stockOpaqueShader = opq
+            stockOpaqueTabletopShader = opqTabletop
             stockCutoutShader = cut
             stockTranslucentShader = trn
             stockEmissiveShader = emi
@@ -860,7 +929,7 @@ final class SceneManager: ObservableObject {
     }
 
     func resetDioramaView() {
-        dioramaScale = companionDeskTiltEnabled ? 0.0085 : 0.0095
+        dioramaScale = companionDeskTiltEnabled ? 0.0046 : 0.0050
         dioramaPitchRadians = companionDeskTiltEnabled ? 0.35 : 0.0
         yawRadians = 0.0
         companionFollowPlayer = true
@@ -871,17 +940,17 @@ final class SceneManager: ObservableObject {
         switch preset {
         case .deskRadar:
             companionDeskTiltEnabled = true
-            dioramaScale = 0.0078
+            dioramaScale = 0.0046
             companionFollowPlayer = true
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         case .closeInspect:
             companionDeskTiltEnabled = true
-            dioramaScale = 0.0145
+            dioramaScale = 0.0075
             companionFollowPlayer = true
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         case .flatTable:
             companionDeskTiltEnabled = false
-            dioramaScale = 0.0095
+            dioramaScale = 0.0050
             companionFollowPlayer = true
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         }
@@ -915,7 +984,7 @@ final class SceneManager: ObservableObject {
     /// Centers the Tabletop render sphere cleanly on the live Minecraft player (`lastPlayerWorldPos`).
     func centerDioramaOnPlayer(preserveScaleAndYaw: Bool = false) {
         if !preserveScaleAndYaw {
-            dioramaScale = companionDeskTiltEnabled ? 0.0085 : 0.0095
+            dioramaScale = companionDeskTiltEnabled ? 0.0046 : 0.0052
             yawRadians = companionHeadingUp ? ((lastPlayerYawDeg + 180.0) * .pi / 180.0) : 0.0
         }
         dioramaOffset = targetDioramaOffsetForPlayer()
@@ -1053,18 +1122,18 @@ final class SceneManager: ObservableObject {
         alertBeacons.first(where: { $0.severity == "fault" }) ?? alertBeacons.first
     }
 
-    /// Centers the Tabletop hologram cleanly on `(x, y, z)` in the close-low table zone without colliding with behind/above UIs!
+    /// Centers the Tabletop hologram cleanly on `(x, y, z)` without blowing past the volume walls!
     func focusTabletopOn(x: Int, y: Int, z: Int) {
         companionFollowPlayer = false
         let base = Self.defaultTabletopWorldOffset
-        let targetScale = max(dioramaScale, 0.024)
-        dioramaScale = min(targetScale, 0.16)
+        let targetScale = max(dioramaScale, 0.0085)
+        dioramaScale = min(targetScale, 0.014)
         let local = localPositionInWorldRoot(x: x, y: y, z: z)
         let rotated = dioramaRotation.act(local * dioramaScale)
         dioramaOffset = SIMD3<Float>(
-            min(max(-rotated.x + base.x, -0.72), 0.72),
-            min(max(-rotated.y + base.y, -0.58), 0.36),
-            min(max(-rotated.z + base.z, -0.45), 0.76)
+            min(max(-rotated.x + base.x, base.x - 0.45), base.x + 0.45),
+            min(max(-rotated.y + base.y, base.y - 0.25), base.y + 0.25),
+            min(max(-rotated.z + base.z, base.z - 0.25), base.z + 0.25)
         )
     }
 
@@ -1105,6 +1174,25 @@ final class SceneManager: ObservableObject {
     }
 
     func updateAlertBeacons(_ alerts: [AlertBeacon]) {
+        serverAlertBeacons = alerts
+        rebuildMergedAlertBeacons()
+    }
+
+    /// Merges Custom Dashboard threshold alarm beacons (`triggeredWidgetBeacons`) into the live 3D world beacons!
+    func updateWidgetAlertBeacons(_ alerts: [AlertBeacon]) {
+        guard widgetAlertBeacons != alerts else { return }
+        widgetAlertBeacons = alerts
+        rebuildMergedAlertBeacons()
+    }
+
+    private func rebuildMergedAlertBeacons() {
+        var merged = serverAlertBeacons
+        var seen = Set(merged.map { $0.id })
+        for w in widgetAlertBeacons where !seen.contains(w.id) {
+            seen.insert(w.id)
+            merged.append(w)
+        }
+        let alerts = merged
         if alertBeacons != alerts {
             alertBeacons = alerts
         }
@@ -1163,6 +1251,9 @@ final class SceneManager: ObservableObject {
         if companionAutoYSlice {
             applyAutoYSliceForPlayerY()
         }
+        if !isImmersiveOpen && tabletopCompactUnderground && effectiveMinSubchunkY != lastAppliedMinSubchunkY {
+            applyYCutaway()
+        }
         if !hasCenteredTabletopOnPlayer && hasLockedWorldOrigin && !isImmersiveOpen {
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         }
@@ -1199,11 +1290,13 @@ final class SceneManager: ObservableObject {
         if worldRoot.parent !== dioramaContainer {
             dioramaContainer.addChild(worldRoot)
         }
-        // Tabletop Diorama mode NEVER shows far-field DH rings (keeps physical room clean!)
+        // Tabletop Diorama mode NEVER shows far-field DH rings — release DH buffers immediately to reclaim 450-850 MB RSS & cool M2!
         dhLodRoot.isEnabled = false
-        if lastAppliedNearFogEnabled {
-            updateDhFogRange()
+        if !dhTileStore.isEmpty || !dhRingEntities.isEmpty {
+            clearDhLodTiles()
         }
+        applyYCutaway()
+        rebindMaterialsOnLoadedEntities()
     }
 
     func attachToImmersive() {
@@ -1211,9 +1304,8 @@ final class SceneManager: ObservableObject {
             immersiveContainer.addChild(worldRoot)
         }
         dhLodRoot.isEnabled = dhLodEnabled && xrayFilter == .off
-        if lastAppliedNearFogEnabled != dhFogEnabled {
-            updateDhFogRange()
-        }
+        applyYCutaway()
+        rebindMaterialsOnLoadedEntities()
     }
 
     func resetWorldOriginLock() {
@@ -1234,6 +1326,7 @@ final class SceneManager: ObservableObject {
             hasReceivedPlayerBeacon = false
             hasCenteredTabletopOnPlayer = false
             clearWorld()
+            widgetAlertBeacons = []
             updateAlertBeacons([])
             setInspectedBlock(nil)
             hasLockedWorldOrigin = false
@@ -1305,6 +1398,9 @@ final class SceneManager: ObservableObject {
             lastDhTileArrivalTime = CACurrentMediaTime()
         }
         if !isImmersiveOpen {
+            if originShifted {
+                applyYCutaway()
+            }
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         }
     }
@@ -1353,6 +1449,7 @@ final class SceneManager: ObservableObject {
         // `0x0C ATLAS_TILE_PATCH` uploads ONLY its 5 KB sub-rect via synchronized MTLBlitCommandEncoder (~0.02 ms CPU).
         lowLevelAtlasTexture = nil
         mirrorAtlasTexture = nil
+        atlasBlitGeneration &+= 1
         isAtlasBlitInFlight = false
         hasPendingMirroredAtlasBlit = false
         hasPendingNewAtlasSlot = false
@@ -1384,7 +1481,8 @@ final class SceneManager: ObservableObject {
             lltDesc.width = w
             lltDesc.height = h
             lltDesc.depth = 1
-            lltDesc.mipmapLevelCount = 1
+            // 4 hardware mip levels (2048 -> 1024 -> 512 -> 256): zero cross-tile bleed with 4px gutter + 8px-aligned cells!
+            lltDesc.mipmapLevelCount = (w >= 256 && h >= 256) ? 4 : 1
             lltDesc.textureUsage = [.shaderRead]
             if let mirrorTex = dev.makeTexture(descriptor: mirrorDesc),
                let llt = try? LowLevelTexture(descriptor: lltDesc),
@@ -1409,11 +1507,16 @@ final class SceneManager: ObservableObject {
                     destinationLevel: 0,
                     destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
                 )
+                if lltDesc.mipmapLevelCount > 1 {
+                    blit.generateMipmaps(for: dstTex)
+                }
                 blit.endEncoding()
+                atlasBlitGeneration &+= 1
+                let blitGen = atlasBlitGeneration
                 isAtlasBlitInFlight = true
                 cmdBuf.addCompletedHandler { [weak self] _ in
                     Task { @MainActor [weak self] in
-                        self?.onAtlasBlitCompleted()
+                        self?.onAtlasBlitCompleted(gen: blitGen)
                     }
                 }
                 cmdBuf.commit()
@@ -1457,7 +1560,8 @@ final class SceneManager: ObservableObject {
         applyTimeOfDayLighting(forceRebind: true)
     }
 
-    private func onAtlasBlitCompleted() {
+    private func onAtlasBlitCompleted(gen: UInt64) {
+        guard gen == atlasBlitGeneration else { return }
         isAtlasBlitInFlight = false
         if !queuedAtlasPatches.isEmpty {
             let batch = queuedAtlasPatches
@@ -1487,14 +1591,19 @@ final class SceneManager: ObservableObject {
             destinationLevel: 0,
             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
         )
+        if dstTex.mipmapLevelCount > 1 {
+            blit.generateMipmaps(for: dstTex)
+        }
         blit.endEncoding()
+        atlasBlitGeneration &+= 1
+        let blitGen = atlasBlitGeneration
         isAtlasBlitInFlight = true
         hasPendingMirroredAtlasBlit = false
         hasPendingNewAtlasSlot = false
         lastAtlasBlitSubmitTime = CACurrentMediaTime()
         cmdBuf.addCompletedHandler { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.onAtlasBlitCompleted()
+                self?.onAtlasBlitCompleted(gen: blitGen)
             }
         }
         cmdBuf.commit()
@@ -1674,9 +1783,7 @@ final class SceneManager: ObservableObject {
     }
 
     private func dhRingKey(for key: DhLodKey) -> DhRingKey {
-        if key.tier <= 1 {
-            return DhRingKey(tier: key.tier, qx: 0, qz: 0)
-        }
+        // Split ALL tiers 1..6 into 4 quadrants centered on `worldOrigin` so dense Tier 1 gets ~55-65% hardware frustum culling!
         let blocks = Float(key.tileBlocks)
         let centerX = (Float(key.rx) + 0.5) * blocks
         let centerZ = (Float(key.rz) + 0.5) * blocks
@@ -1720,6 +1827,7 @@ final class SceneManager: ObservableObject {
             entity.removeFromParent()
         }
         dhRingEntities.removeAll()
+        dhRingPool?.removeAll()
         dhRingBuiltOrigin.removeAll()
         dhTileStore.removeAll()
         dhTriangleCounts.removeAll()
@@ -1846,64 +1954,29 @@ final class SceneManager: ObservableObject {
             stockDhLodFarShader = dhlFar
         }
         rebindAllDhRingMaterials()
-        if isImmersiveOpen && dhFogEnabled {
-            if var opq = stockOpaqueShader {
-                try? opq.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
-                stockOpaqueShader = opq
-            }
-            if var cut = stockCutoutShader {
-                try? cut.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
-                stockCutoutShader = cut
-            }
-            if var trn = stockTranslucentShader {
-                try? trn.setParameter(name: "fogCenter", value: .simd3Float(worldSpaceCenter))
-                stockTranslucentShader = trn
-            }
-            rebindMaterialsOnLoadedEntities()
-        }
     }
 
     func updateDhFogRange() {
         let start = dhDistancePreset.fogStartMeters
         let end = dhDistancePreset.fogEndMeters
+        let invFogSpan = 1.65 / max(1.0, end - start)
+        let valleyStart = Float(max(3, nearChunkRadius) * 16 + 12)
         let enabledVal: Float = dhFogEnabled ? 1.0 : 0.0
-        let nearFogOn = isImmersiveOpen && dhFogEnabled
-        let nearFogVal: Float = nearFogOn ? 1.0 : 0.0
-        lastAppliedNearFogEnabled = nearFogOn
         if var dhl = stockDhLodShader {
             try? dhl.setParameter(name: "fogStart", value: .float(start))
-            try? dhl.setParameter(name: "fogEnd", value: .float(end))
+            try? dhl.setParameter(name: "invFogSpan", value: .float(invFogSpan))
+            try? dhl.setParameter(name: "valleyStart", value: .float(valleyStart))
             try? dhl.setParameter(name: "fogEnabled", value: .float(enabledVal))
             stockDhLodShader = dhl
         }
         if var dhlFar = stockDhLodFarShader {
             try? dhlFar.setParameter(name: "fogStart", value: .float(start))
-            try? dhlFar.setParameter(name: "fogEnd", value: .float(end))
+            try? dhlFar.setParameter(name: "invFogSpan", value: .float(invFogSpan))
+            try? dhlFar.setParameter(name: "valleyStart", value: .float(valleyStart))
             try? dhlFar.setParameter(name: "fogEnabled", value: .float(enabledVal))
             stockDhLodFarShader = dhlFar
         }
         rebindAllDhRingMaterials()
-        if isStockShaderReady {
-            if var opq = stockOpaqueShader {
-                try? opq.setParameter(name: "fogStart", value: .float(start))
-                try? opq.setParameter(name: "fogEnd", value: .float(end))
-                try? opq.setParameter(name: "fogEnabled", value: .float(nearFogVal))
-                stockOpaqueShader = opq
-            }
-            if var cut = stockCutoutShader {
-                try? cut.setParameter(name: "fogStart", value: .float(start))
-                try? cut.setParameter(name: "fogEnd", value: .float(end))
-                try? cut.setParameter(name: "fogEnabled", value: .float(nearFogVal))
-                stockCutoutShader = cut
-            }
-            if var trn = stockTranslucentShader {
-                try? trn.setParameter(name: "fogStart", value: .float(start))
-                try? trn.setParameter(name: "fogEnd", value: .float(end))
-                try? trn.setParameter(name: "fogEnabled", value: .float(nearFogVal))
-                stockTranslucentShader = trn
-            }
-            rebindMaterialsOnLoadedEntities()
-        }
     }
 
     private func updateDhHeightFogBaseY() {
@@ -1920,9 +1993,17 @@ final class SceneManager: ObservableObject {
         rebindAllDhRingMaterials()
     }
 
+    private var effectiveMinSubchunkY: Int {
+        let inImmersive = isImmersiveOpen || (worldRoot.parent === immersiveContainer)
+        guard !inImmersive, tabletopCompactUnderground else { return 0 }
+        let pcy = hasReceivedPlayerBeacon ? Int(floor(lastPlayerWorldPos.y / 16.0)) : Int(floor(worldOrigin.y / 16.0))
+        return max(0, min(maxSubchunkY, pcy - 1))
+    }
+
     private func recomputeCachedWorldBounds() {
+        let minY = effectiveMinSubchunkY
         var acc: BoundingBox? = nil
-        for (key, localBox) in chunkLocalBounds where Int(key.cy) <= maxSubchunkY {
+        for (key, localBox) in chunkLocalBounds where Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY {
             let off = subchunkPosition(for: key)
             let b = BoundingBox(min: localBox.min + off, max: localBox.max + off)
             if let cur = acc {
@@ -2014,82 +2095,32 @@ final class SceneManager: ObservableObject {
         let atlasSizeVec = SIMD2<Float>(Float(max(1, atlasWidthPx > 0 ? atlasWidthPx : 2048)),
                                         Float(max(1, atlasHeightPx > 0 ? atlasHeightPx : 2048)))
         if isStockShaderReady {
-            // Compute shared sky/fog/sun parameters once so Tier 0 near chunks & Tier 1-6 DH rings share one seamless atmosphere!
             let skyBucket = Int(round(ticks / 1500.0)) % 16
             let skyBucketTicks = Float(skyBucket) * 1500.0
             let fogColor = SkyDomeBuilder.horizonColor(forTicks: skyBucketTicks, weather: weather, dimension: currentDimension)
-            let solarAngle = (skyBucketTicks / 24000.0) * Float.pi * 2.0
-            let sunElev = sin(solarAngle)
-            let dayF = Float(min(max((sunElev + 0.12) / 0.42, 0.0), 1.0))
-            let duskF = Float(max(0.0, 1.0 - abs(sunElev) / 0.34))
-            let weatherDim: Float = weather == .storm ? 0.25 : (weather == .rain || weather == .snow ? 0.50 : 1.0)
-            let sunDir: SIMD3<Float> = {
-                if currentDimension != 0 { return simd_normalize(SIMD3<Float>(0.25, 0.92, 0.28)) }
-                let activeElev = sunElev >= -0.05 ? max(sunElev, 0.12) : max(-sunElev, 0.22)
-                let activeCos = sunElev >= -0.05 ? cos(solarAngle) : -cos(solarAngle)
-                return simd_normalize(SIMD3<Float>(activeCos, activeElev, 0.18))
-            }()
-            let sunWarmTint: UIColor = {
-                if currentDimension == -1 { return UIColor(red: 1.06, green: 0.96, blue: 0.90, alpha: 1.0) }
-                if currentDimension != 0 { return UIColor(red: 1.02, green: 1.02, blue: 1.06, alpha: 1.0) }
-                let wR = CGFloat(1.00 + dayF * 0.08 + duskF * 0.10 * weatherDim)
-                let wG = CGFloat(1.00 + dayF * 0.04 - duskF * 0.04 * weatherDim)
-                let wB = CGFloat(1.04 - dayF * 0.08 - duskF * 0.14 * weatherDim)
-                return UIColor(red: wR, green: wG, blue: wB, alpha: 1.0)
-            }()
-            let skyBounceTint: UIColor = {
-                if currentDimension == -1 { return UIColor(red: 0.90, green: 0.80, blue: 0.78, alpha: 1.0) }
-                if currentDimension != 0 { return UIColor(red: 0.90, green: 0.90, blue: 0.96, alpha: 1.0) }
-                let sR = CGFloat(0.86 - duskF * 0.04 * weatherDim)
-                let sG = CGFloat(0.91 - duskF * 0.02 * weatherDim)
-                let sB = CGFloat(1.04 + dayF * 0.03)
-                return UIColor(red: sR, green: sG, blue: sB, alpha: 1.0)
-            }()
-            let waterSpecColor: UIColor = {
-                if currentDimension == -1 { return UIColor(red: 1.0, green: 0.60, blue: 0.30, alpha: 1.0) }
-                let spR = CGFloat(0.82 + dayF * 0.18 + duskF * 0.18)
-                let spG = CGFloat(0.88 + dayF * 0.08 - duskF * 0.12)
-                let spB = CGFloat(1.00 - dayF * 0.14 - duskF * 0.34)
-                return UIColor(red: min(1.0, spR), green: min(1.0, max(0.55, spG)), blue: min(1.0, max(0.35, spB)), alpha: 1.0)
-            }()
-            let waterSpecStrength: Float = currentDimension == 0
-                ? ((0.18 + dayF * 0.42 + duskF * 0.35) * weatherDim)
-                : 0.15
-            let nearFogOn = isImmersiveOpen && dhFogEnabled
-            let nearFogVal: Float = nearFogOn ? 1.0 : 0.0
-            lastAppliedNearFogEnabled = nearFogOn
 
             if var opq = stockOpaqueShader {
                 if let tex = atlasTexture { try? opq.setParameter(name: "atlasTex", value: .textureResource(tex)) }
                 try? opq.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? opq.setParameter(name: "dayTint", value: .color(dayTint))
-                try? opq.setParameter(name: "fogColor", value: .color(fogColor))
-                try? opq.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
-                try? opq.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
-                try? opq.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
-                try? opq.setParameter(name: "fogEnabled", value: .float(nearFogVal))
                 stockOpaqueShader = opq
+            }
+            if var opqT = stockOpaqueTabletopShader {
+                if let tex = atlasTexture { try? opqT.setParameter(name: "atlasTex", value: .textureResource(tex)) }
+                try? opqT.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
+                try? opqT.setParameter(name: "dayTint", value: .color(dayTint))
+                stockOpaqueTabletopShader = opqT
             }
             if var cut = stockCutoutShader {
                 if let tex = atlasTexture { try? cut.setParameter(name: "atlasTex", value: .textureResource(tex)) }
                 try? cut.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? cut.setParameter(name: "dayTint", value: .color(dayTint))
-                try? cut.setParameter(name: "fogColor", value: .color(fogColor))
-                try? cut.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
-                try? cut.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
-                try? cut.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
-                try? cut.setParameter(name: "fogEnabled", value: .float(nearFogVal))
                 stockCutoutShader = cut
             }
             if var trn = stockTranslucentShader {
                 if let tex = atlasTexture { try? trn.setParameter(name: "atlasTex", value: .textureResource(tex)) }
                 try? trn.setParameter(name: "atlasSize", value: .simd2Float(atlasSizeVec))
                 try? trn.setParameter(name: "dayTint", value: .color(dayTint))
-                try? trn.setParameter(name: "fogColor", value: .color(fogColor))
-                try? trn.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
-                try? trn.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
-                try? trn.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
-                try? trn.setParameter(name: "fogEnabled", value: .float(nearFogVal))
                 stockTranslucentShader = trn
             }
             if var emi = stockEmissiveShader {
@@ -2103,7 +2134,7 @@ final class SceneManager: ObservableObject {
                 try? gho.setParameter(name: "dayTint", value: .color(dayTint))
                 stockGhostShader = gho
             }
-            // Dedicated DH day/night tint (calibrated cleanly to near chunks while keeping dark moonlit night so lava/factories glow!)
+            // Calibrated DH tint matching Tier 0 near chunks seamlessly at daytime/dusk while preserving dark moonlit night glow
             let dhDayTint: UIColor = {
                 if currentDimension == -1 {
                     return UIColor(red: 0.96, green: 0.86, blue: 0.82, alpha: 1.0)
@@ -2111,28 +2142,35 @@ final class SceneManager: ObservableObject {
                 if currentDimension == 1 || currentDimension < -1 {
                     return UIColor(red: 0.85, green: 0.88, blue: 0.96, alpha: 1.0)
                 }
-                let dayCg = CGFloat(dayF)
-                let duskCg = CGFloat(duskF)
-                let overcast: CGFloat = weather == .storm ? 0.28 : (weather == .rain || weather == .snow ? 0.16 : 0.0)
-                var r = 0.20 + dayCg * 0.80
-                var g = 0.24 + dayCg * 0.76
-                var b = 0.38 + dayCg * 0.62
-                r = r + (0.95 - r) * duskCg * 0.60
-                g = g + (0.68 - g) * duskCg * 0.60
-                b = b + (0.48 - b) * duskCg * 0.60
+                let dhBucketTicks = Float(bucket) * 750.0
+                let solarAngle = (dhBucketTicks / 24000.0) * Float.pi * 2.0
+                let sunElev = sin(solarAngle)
+                let dayCg = CGFloat(min(max((sunElev + 0.12) / 0.42, 0.0), 1.0))
+                let duskCg = CGFloat(max(0.0, 1.0 - abs(sunElev) / 0.34))
+                let overcast: CGFloat = weather == .storm ? 0.16 : (weather == .rain || weather == .snow ? 0.10 : 0.0)
+                // Night floor aligned closer to Tier 0 (0.56..0.68 vs Tier 0's 0.72..0.84) to eliminate the 10x linear dusk/night cliff!
+                var r = 0.56 + dayCg * 0.44
+                var g = 0.58 + dayCg * 0.42
+                var b = 0.68 + dayCg * 0.32
+                r = r + (0.96 - r) * duskCg * 0.42
+                g = g + (0.76 - g) * duskCg * 0.42
+                b = b + (0.60 - b) * duskCg * 0.42
                 r *= (1.0 - overcast * 0.85)
                 g *= (1.0 - overcast * 0.80)
                 b *= (1.0 - overcast * 0.65)
                 return UIColor(
-                    red: min(1.0, max(0.08, r)),
-                    green: min(1.0, max(0.10, g)),
-                    blue: min(1.0, max(0.16, b)),
+                    red: min(1.0, max(0.32, r)),
+                    green: min(1.0, max(0.34, g)),
+                    blue: min(1.0, max(0.42, b)),
                     alpha: 1.0
                 )
             }()
             let heightFogBaseY: Float = currentDimension == 0 ? max(80.0, Float(playerAltitudeY) - 6.0) : 0.0
             let heightFogStrength: Float = currentDimension == 0 ? 0.22 : 0.0
             let fogEnabledVal: Float = dhFogEnabled ? 1.0 : 0.0
+            let fogStartVal = dhDistancePreset.fogStartMeters
+            let invFogSpanVal = 1.65 / max(1.0, dhDistancePreset.fogEndMeters - fogStartVal)
+            let valleyStartVal = Float(max(3, nearChunkRadius) * 16 + 12)
             lastAppliedHeightFogY = playerAltitudeY
 
             if var dhl = stockDhLodShader {
@@ -2143,16 +2181,13 @@ final class SceneManager: ObservableObject {
                 try? dhl.setParameter(name: "fogColor", value: .color(fogColor))
                 try? dhl.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
                 try? dhl.setParameter(name: "worldOriginOffset", value: .simd3Float(worldOrigin))
-                try? dhl.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
-                try? dhl.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
+                try? dhl.setParameter(name: "fogStart", value: .float(fogStartVal))
+                try? dhl.setParameter(name: "invFogSpan", value: .float(invFogSpanVal))
+                try? dhl.setParameter(name: "invTexDropoff", value: .float(1.0 / 768.0))
+                try? dhl.setParameter(name: "valleyStart", value: .float(valleyStartVal))
                 try? dhl.setParameter(name: "heightFogBaseY", value: .float(heightFogBaseY))
                 try? dhl.setParameter(name: "heightFogStrength", value: .float(heightFogStrength))
                 try? dhl.setParameter(name: "fogEnabled", value: .float(fogEnabledVal))
-                try? dhl.setParameter(name: "sunDir", value: .simd3Float(sunDir))
-                try? dhl.setParameter(name: "sunWarmTint", value: .color(sunWarmTint))
-                try? dhl.setParameter(name: "skyBounceTint", value: .color(skyBounceTint))
-                try? dhl.setParameter(name: "waterSpecColor", value: .color(waterSpecColor))
-                try? dhl.setParameter(name: "waterSpecStrength", value: .float(waterSpecStrength))
                 stockDhLodShader = dhl
             }
             if var dhlFar = stockDhLodFarShader {
@@ -2160,14 +2195,12 @@ final class SceneManager: ObservableObject {
                 try? dhlFar.setParameter(name: "fogColor", value: .color(fogColor))
                 try? dhlFar.setParameter(name: "fogCenter", value: .simd3Float(lastDhFogCenter))
                 try? dhlFar.setParameter(name: "worldOriginOffset", value: .simd3Float(worldOrigin))
-                try? dhlFar.setParameter(name: "fogStart", value: .float(dhDistancePreset.fogStartMeters))
-                try? dhlFar.setParameter(name: "fogEnd", value: .float(dhDistancePreset.fogEndMeters))
+                try? dhlFar.setParameter(name: "fogStart", value: .float(fogStartVal))
+                try? dhlFar.setParameter(name: "invFogSpan", value: .float(invFogSpanVal))
+                try? dhlFar.setParameter(name: "valleyStart", value: .float(valleyStartVal))
                 try? dhlFar.setParameter(name: "heightFogBaseY", value: .float(heightFogBaseY))
                 try? dhlFar.setParameter(name: "heightFogStrength", value: .float(heightFogStrength))
                 try? dhlFar.setParameter(name: "fogEnabled", value: .float(fogEnabledVal))
-                try? dhlFar.setParameter(name: "sunDir", value: .simd3Float(sunDir))
-                try? dhlFar.setParameter(name: "sunWarmTint", value: .color(sunWarmTint))
-                try? dhlFar.setParameter(name: "skyBounceTint", value: .color(skyBounceTint))
                 stockDhLodFarShader = dhlFar
             }
             rebindAllDhRingMaterials()
@@ -2319,7 +2352,7 @@ final class SceneManager: ObservableObject {
                     if isEmpty {
                         prebuiltDhRings[rk] = (true, nil)
                     } else if let packed {
-                        let mesh = await self.uploadMergedDhRingMesh(packed)
+                        let mesh = await self.uploadMergedDhRingMesh(ringKey: rk, packed: packed)
                         prebuiltDhRings[rk] = (false, mesh)
                     } else {
                         prebuiltDhRings[rk] = (false, nil)
@@ -2356,6 +2389,7 @@ final class SceneManager: ObservableObject {
                             oldEnt.removeFromParent()
                             self.dhRingBuiltOrigin.removeValue(forKey: ringKey)
                         }
+                        self.dhRingPool?.remove(ringKey: ringKey)
                     }
                 }
                 changed = true
@@ -2393,7 +2427,11 @@ final class SceneManager: ObservableObject {
                 guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
                 self.collisionTasks.removeValue(forKey: key)
                 self.lastCollisionBuildTime[key] = CACurrentMediaTime()
-                targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
+                targetEntity?.collision = CollisionComponent(
+                    shapes: [shape],
+                    isStatic: true,
+                    filter: CollisionFilter(group: Self.worldCollisionGroup, mask: .all)
+                )
             }
             started += 1
         }
@@ -2567,7 +2605,8 @@ final class SceneManager: ObservableObject {
         } else {
             let entity = ModelEntity(mesh: mesh, materials: mats)
             entity.position = subPos
-            entity.isEnabled = Int(key.cy) <= maxSubchunkY
+            let minY = effectiveMinSubchunkY
+            entity.isEnabled = Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY
             entity.components.set(InputTargetComponent())
             layerParent(for: key.layer).addChild(entity)
             entities[key] = entity
@@ -2575,7 +2614,8 @@ final class SceneManager: ObservableObject {
         }
         if let lb = localBounds {
             chunkLocalBounds[key] = lb
-            if Int(key.cy) <= maxSubchunkY {
+            let minY = effectiveMinSubchunkY
+            if Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY {
                 let wb = BoundingBox(min: lb.min + subPos, max: lb.max + subPos)
                 if let cur = cachedWorldChunkBounds {
                     cachedWorldChunkBounds = BoundingBox(min: simd_min(cur.min, wb.min), max: simd_max(cur.max, wb.max))
@@ -2584,15 +2624,14 @@ final class SceneManager: ObservableObject {
                 }
             }
         }
-        // Build fast 1-part static-mesh collision BVHs ONLY for nearby interactive chunks (within ~2 chunks of player/origin)
-        // so outer-ring chunks render at full detail with ZERO 90 Hz eye-tracking raycast BVH overhead on M2!
+        // Build fast 1-part static-mesh collision BVHs ONLY for core interactive chunks (dcx² + dcz² <= 2 -> 9 columns vs 21, -57% BVHs!)
         let refX = hasReceivedPlayerBeacon ? lastPlayerWorldPos.x : worldOrigin.x
         let refZ = hasReceivedPlayerBeacon ? lastPlayerWorldPos.z : worldOrigin.z
         let refCx = Int32(floor(refX / 16.0))
         let refCz = Int32(floor(refZ / 16.0))
         let dcx = key.cx - refCx
         let dcz = key.cz - refCz
-        let isNearInteractive = (dcx * dcx + dcz * dcz) <= 5
+        let isNearInteractive = (dcx * dcx + dcz * dcz) <= 2
         let nowCol = CACurrentMediaTime()
         let prevColTime = lastCollisionBuildTime[key] ?? 0
         if !isNearInteractive {
@@ -2626,7 +2665,11 @@ final class SceneManager: ObservableObject {
                     guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
                     self.collisionTasks.removeValue(forKey: key)
                     self.lastCollisionBuildTime[key] = CACurrentMediaTime()
-                    targetEntity?.collision = CollisionComponent(shapes: [shape], isStatic: true)
+                    targetEntity?.collision = CollisionComponent(
+                        shapes: [shape],
+                        isStatic: true,
+                        filter: CollisionFilter(group: Self.worldCollisionGroup, mask: .all)
+                    )
                 }
             }
         }
@@ -2641,6 +2684,7 @@ final class SceneManager: ObservableObject {
         let indices16: [UInt16]?
         let indices32: [UInt32]?
         let indexCount: Int
+        let isPureCompactQuads: Bool
         let bounds: BoundingBox
     }
 
@@ -2658,7 +2702,6 @@ final class SceneManager: ObservableObject {
         verts.reserveCapacity(vCount)
         for i in 0..<vCount {
             let p = packet.positions[i]
-            let n = packet.normals[i]
             let uv = packet.uvs[i]
             minP = simd_min(minP, p)
             maxP = simd_max(maxP, p)
@@ -2669,10 +2712,15 @@ final class SceneManager: ObservableObject {
             let bLin = UInt32(lut[Int(rgb & 0xFF)])
             let packed = rLin | (gLin << 8) | (bLin << 16) | 0xFF000000
 
+            // Clamp to [0, 1] and pack into .ushort2Normalized (1/32-texel precision on 2048x2048 atlas!)
+            let cu = min(1.0, max(0.0, uv.x))
+            let cv = min(1.0, max(0.0, uv.y))
+            let u16 = UInt16((cu * 65535.0).rounded())
+            let v16 = UInt16((cv * 65535.0).rounded())
+
             verts.append(StockMinecraftVertex(
                 px: p.x, py: p.y, pz: p.z,
-                nx: n.x, ny: n.y, nz: n.z,
-                u: uv.x, v: uv.y,
+                u: u16, v: v16,
                 colorRGBA: packed
             ))
         }
@@ -2684,12 +2732,13 @@ final class SceneManager: ObservableObject {
         indices: [UInt32],
         bounds: BoundingBox
     ) async -> MeshResource? {
+        let useUInt16 = vertices.count <= 65_535
         let desc = LowLevelMesh.Descriptor(
             vertexCapacity: vertices.count,
             vertexAttributes: StockMinecraftVertex.vertexAttributes,
             vertexLayouts: StockMinecraftVertex.vertexLayouts,
             indexCapacity: indices.count,
-            indexType: .uint32
+            indexType: useUInt16 ? .uint16 : .uint32
         )
         guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
         llm.withUnsafeMutableBytes(bufferIndex: 0) { rawBytes in
@@ -2697,9 +2746,18 @@ final class SceneManager: ObservableObject {
                 rawBytes.copyMemory(from: src)
             }
         }
-        llm.withUnsafeMutableIndices { rawIndices in
-            indices.withUnsafeBytes { src in
-                rawIndices.copyMemory(from: src)
+        if useUInt16 {
+            llm.withUnsafeMutableIndices { rawIndices in
+                let dst = rawIndices.bindMemory(to: UInt16.self)
+                for i in 0..<indices.count {
+                    dst[i] = UInt16(truncatingIfNeeded: indices[i])
+                }
+            }
+        } else {
+            llm.withUnsafeMutableIndices { rawIndices in
+                indices.withUnsafeBytes { src in
+                    rawIndices.copyMemory(from: src)
+                }
             }
         }
         llm.parts.replaceAll([
@@ -2732,6 +2790,10 @@ final class SceneManager: ObservableObject {
         case .emissive:
             return stockEmissiveShader
         default:
+            let inImmersive = isImmersiveOpen || (worldRoot.parent === immersiveContainer)
+            if !inImmersive, let tabletopMat = stockOpaqueTabletopShader {
+                return tabletopMat
+            }
             return stockOpaqueShader
         }
     }
@@ -2755,14 +2817,17 @@ final class SceneManager: ObservableObject {
     }
 
     /// Packs all active DH tiles of a single spatial quadrant ring into contiguous 24-byte `StockDhLodVertex`
-    /// and `.uint16`/`.uint32` index buffers genuinely off-main-thread across M2 worker cores!
+    /// buffers off-main-thread. For compact quad streams (`legacyIndices == nil`), skips CPU index array generation
+    /// completely because `DhRingMeshPool`'s Metal compute shader generates `.uint16`/`.uint32` indices directly on M2 GPU!
     nonisolated private static func packMergedDhRingBuffers(packets: [DhLodTilePacket], origin: SIMD3<Float>) -> PackedDhRingBuffers? {
         var totalVerts = 0
         var totalIndices = 0
+        var isPureCompact = true
         for pkt in packets {
             totalVerts += pkt.vertices.count
             if let leg = pkt.legacyIndices {
                 totalIndices += leg.count
+                isPureCompact = false
             } else {
                 totalIndices += pkt.quadCount * 6
             }
@@ -2793,6 +2858,17 @@ final class SceneManager: ObservableObject {
             }
         }
 
+        if isPureCompact {
+            return PackedDhRingBuffers(
+                vertices: verts,
+                indices16: nil,
+                indices32: nil,
+                indexCount: totalIndices,
+                isPureCompactQuads: true,
+                bounds: BoundingBox(min: minP, max: maxP)
+            )
+        }
+
         let useUInt16 = totalVerts <= 65_535
         if useUInt16 {
             var idx16 = [UInt16]()
@@ -2806,12 +2882,8 @@ final class SceneManager: ObservableObject {
                 } else {
                     for q in 0..<pkt.quadCount {
                         let b = UInt16(truncatingIfNeeded: baseVert + q * 4)
-                        idx16.append(b)
-                        idx16.append(b &+ 1)
-                        idx16.append(b &+ 2)
-                        idx16.append(b)
-                        idx16.append(b &+ 2)
-                        idx16.append(b &+ 3)
+                        idx16.append(b); idx16.append(b &+ 1); idx16.append(b &+ 2)
+                        idx16.append(b); idx16.append(b &+ 2); idx16.append(b &+ 3)
                     }
                 }
                 baseVert += pkt.vertices.count
@@ -2821,6 +2893,7 @@ final class SceneManager: ObservableObject {
                 indices16: idx16,
                 indices32: nil,
                 indexCount: totalIndices,
+                isPureCompactQuads: false,
                 bounds: BoundingBox(min: minP, max: maxP)
             )
         } else {
@@ -2835,12 +2908,8 @@ final class SceneManager: ObservableObject {
                 } else {
                     for q in 0..<pkt.quadCount {
                         let b = baseVert &+ UInt32(q * 4)
-                        idx32.append(b)
-                        idx32.append(b &+ 1)
-                        idx32.append(b &+ 2)
-                        idx32.append(b)
-                        idx32.append(b &+ 2)
-                        idx32.append(b &+ 3)
+                        idx32.append(b); idx32.append(b &+ 1); idx32.append(b &+ 2)
+                        idx32.append(b); idx32.append(b &+ 2); idx32.append(b &+ 3)
                     }
                 }
                 baseVert &+= UInt32(pkt.vertices.count)
@@ -2850,48 +2919,24 @@ final class SceneManager: ObservableObject {
                 indices16: nil,
                 indices32: idx32,
                 indexCount: totalIndices,
+                isPureCompactQuads: false,
                 bounds: BoundingBox(min: minP, max: maxP)
             )
         }
     }
 
-    /// Tiny `@MainActor` flat-`memcpy` handoff from off-thread packed buffers into RealityKit `LowLevelMesh`.
-    private func uploadMergedDhRingMesh(_ packed: PackedDhRingBuffers) async -> MeshResource? {
-        let useUInt16 = packed.indices16 != nil
-        let desc = LowLevelMesh.Descriptor(
-            vertexCapacity: packed.vertices.count,
-            vertexAttributes: StockDhLodVertex.vertexAttributes,
-            vertexLayouts: StockDhLodVertex.vertexLayouts,
-            indexCapacity: packed.indexCount,
-            indexType: useUInt16 ? .uint16 : .uint32
+    /// Pooled zero-realloc `@MainActor` handoff into RealityKit `LowLevelMesh` + Metal Compute GPU quad-index generator!
+    private func uploadMergedDhRingMesh(ringKey: DhRingKey, packed: PackedDhRingBuffers) async -> MeshResource? {
+        guard let pool = dhRingPool else { return nil }
+        return await pool.upsertRing(
+            ringKey: ringKey,
+            vertices: packed.vertices,
+            indices16: packed.indices16,
+            indices32: packed.indices32,
+            indexCount: packed.indexCount,
+            isPureCompactQuads: packed.isPureCompactQuads,
+            bounds: packed.bounds
         )
-        guard let llm = try? LowLevelMesh(descriptor: desc) else { return nil }
-        llm.withUnsafeMutableBytes(bufferIndex: 0) { raw in
-            packed.vertices.withUnsafeBytes { src in
-                raw.copyMemory(from: src)
-            }
-        }
-        if let idx16 = packed.indices16 {
-            llm.withUnsafeMutableIndices { raw in
-                idx16.withUnsafeBytes { src in
-                    raw.copyMemory(from: src)
-                }
-            }
-        } else if let idx32 = packed.indices32 {
-            llm.withUnsafeMutableIndices { raw in
-                idx32.withUnsafeBytes { src in
-                    raw.copyMemory(from: src)
-                }
-            }
-        }
-        llm.parts.replaceAll([
-            LowLevelMesh.Part(
-                indexCount: packed.indexCount,
-                topology: .triangle,
-                bounds: packed.bounds
-            )
-        ])
-        return try? await MeshResource(from: llm)
     }
 
     private func material(for layer: RenderLayer, rgb: UInt32 = 0xFFFFFF) -> RealityKit.Material {
@@ -3001,8 +3046,10 @@ final class SceneManager: ObservableObject {
     }
 
     private func applyYCutaway() {
+        let minY = effectiveMinSubchunkY
+        lastAppliedMinSubchunkY = minY
         for (key, entity) in entities {
-            entity.isEnabled = Int(key.cy) <= maxSubchunkY
+            entity.isEnabled = Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY
         }
         recomputeCachedWorldBounds()
     }

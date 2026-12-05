@@ -8,10 +8,10 @@
 def Xform "Root"
 {
     # --------------------------------------------------------------------------
-    # 1. StockOpaque: Pure unlit stock Minecraft 1.7.10 solid block shader
-    #    - Exact GL_NEAREST texel-center UV snapping + filtertype = "closest"
-    #    - Hardware per-vertex 4-corner smooth AO & RGB via ND_geomcolor_color3
-    #    - NO opacity input -> guaranteed solid depth writes & zero specular shine
+    # 1. StockOpaque: Ultra-lean unlit Minecraft 1.7.10 solid block shader (1:1 Space)
+    #    - Direct hardware TexCoord (no floor() SnappedUV -> preserves hardware mip derivatives!)
+    #    - filtertype = "closest" for crisp 1:1 pixel art; hardware 4-corner AO via ND_geomcolor_color3
+    #    - NO opacity input -> guaranteed solid depth writes & Apple M2 TBDR Early-Z / HSR
     # --------------------------------------------------------------------------
     def Material "StockOpaque"
     {
@@ -24,11 +24,6 @@ def Xform "Root"
         )
         color3f inputs:dayTint = (1, 1, 1)
         float2 inputs:atlasSize = (2048, 2048)
-        color3f inputs:fogColor = (0.58, 0.76, 0.96)
-        float3 inputs:fogCenter = (0, 0, 0)
-        float inputs:fogStart = 240.0
-        float inputs:fogEnd = 880.0
-        float inputs:fogEnabled = 0.0
         token outputs:mtlx:surface.connect = </Root/StockOpaque/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -39,43 +34,12 @@ def Xform "Root"
             float2 outputs:out
         }
 
-        def Shader "ScaleUV"
-        {
-            uniform token info:id = "ND_multiply_vector2"
-            float2 inputs:in1.connect = </Root/StockOpaque/TexCoord.outputs:out>
-            float2 inputs:in2.connect = </Root/StockOpaque.inputs:atlasSize>
-            float2 outputs:out
-        }
-
-        def Shader "FloorUV"
-        {
-            uniform token info:id = "ND_floor_vector2"
-            float2 inputs:in.connect = </Root/StockOpaque/ScaleUV.outputs:out>
-            float2 outputs:out
-        }
-
-        def Shader "CenterUV"
-        {
-            uniform token info:id = "ND_add_vector2"
-            float2 inputs:in1.connect = </Root/StockOpaque/FloorUV.outputs:out>
-            float2 inputs:in2 = (0.5, 0.5)
-            float2 outputs:out
-        }
-
-        def Shader "SnappedUV"
-        {
-            uniform token info:id = "ND_divide_vector2"
-            float2 inputs:in1.connect = </Root/StockOpaque/CenterUV.outputs:out>
-            float2 inputs:in2.connect = </Root/StockOpaque.inputs:atlasSize>
-            float2 outputs:out
-        }
-
         def Shader "AtlasImage"
         {
             uniform token info:id = "ND_image_color4"
             asset inputs:file.connect = </Root/StockOpaque.inputs:atlasTex>
             string inputs:filtertype = "closest"
-            float2 inputs:texcoord.connect = </Root/StockOpaque/SnappedUV.outputs:out>
+            float2 inputs:texcoord.connect = </Root/StockOpaque/TexCoord.outputs:out>
             string inputs:uaddressmode = "clamp"
             string inputs:vaddressmode = "clamp"
             color4f outputs:out
@@ -122,164 +86,84 @@ def Xform "Root"
             color3f outputs:out
         }
 
-        # Matched Near-to-DH Horizontal Exp^2 Atmospheric Fog (active in 1:1 Space; fogEnabled=0 in Tabletop)
-        def Shader "WorldPos"
+        def Shader "UnlitSurface"
         {
-            uniform token info:id = "ND_position_vector3"
-            string inputs:space = "world"
-            float3 outputs:out
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            color3f inputs:color.connect = </Root/StockOpaque/MulDay.outputs:out>
+            token outputs:out
+        }
+    }
+
+    # --------------------------------------------------------------------------
+    # 1b. StockOpaqueTabletop: Shimmer-free mipmapped opaque shader for Tabletop Diorama
+    #     - filtertype = "linear" engages hardware 4-level trilinear mipmaps (40x40 4px-gutter atlas)
+    #     - Eliminates miniature VR aliasing & L1/L2 texture cache thrashing in Dual-4K Tabletop!
+    # --------------------------------------------------------------------------
+    def Material "StockOpaqueTabletop"
+    {
+        asset inputs:atlasTex = @@
+        color3f inputs:dayTint = (1, 1, 1)
+        float2 inputs:atlasSize = (2048, 2048)
+        token outputs:mtlx:surface.connect = </Root/StockOpaqueTabletop/UnlitSurface.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "TexCoord"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            int inputs:index = 0
+            float2 outputs:out
         }
 
-        def Shader "DeltaPos"
+        def Shader "AtlasImage"
         {
-            uniform token info:id = "ND_subtract_vector3"
-            float3 inputs:in1.connect = </Root/StockOpaque/WorldPos.outputs:out>
-            float3 inputs:in2.connect = </Root/StockOpaque.inputs:fogCenter>
-            float3 outputs:out
+            uniform token info:id = "ND_image_color4"
+            asset inputs:file.connect = </Root/StockOpaqueTabletop.inputs:atlasTex>
+            string inputs:filtertype = "linear"
+            float2 inputs:texcoord.connect = </Root/StockOpaqueTabletop/TexCoord.outputs:out>
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            color4f outputs:out
         }
 
-        def Shader "SplitDelta"
+        def Shader "SplitRGBA"
         {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockOpaque/DeltaPos.outputs:out>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
+            uniform token info:id = "ND_separate4_color4"
+            color4f inputs:in.connect = </Root/StockOpaqueTabletop/AtlasImage.outputs:out>
+            float outputs:outa
+            float outputs:outb
+            float outputs:outg
+            float outputs:outr
         }
 
-        def Shader "DxSq"
+        def Shader "TexRGB"
         {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockOpaque/SplitDelta.outputs:outx>
-            float inputs:in2.connect = </Root/StockOpaque/SplitDelta.outputs:outx>
-            float outputs:out
+            uniform token info:id = "ND_combine3_color3"
+            float inputs:in1.connect = </Root/StockOpaqueTabletop/SplitRGBA.outputs:outr>
+            float inputs:in2.connect = </Root/StockOpaqueTabletop/SplitRGBA.outputs:outg>
+            float inputs:in3.connect = </Root/StockOpaqueTabletop/SplitRGBA.outputs:outb>
+            color3f outputs:out
         }
 
-        def Shader "DzSq"
+        def Shader "VertexColor"
         {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockOpaque/SplitDelta.outputs:outz>
-            float inputs:in2.connect = </Root/StockOpaque/SplitDelta.outputs:outz>
-            float outputs:out
+            uniform token info:id = "ND_geomcolor_color3"
+            color3f outputs:out
         }
 
-        def Shader "HorizDistSq"
+        def Shader "MulVertex"
         {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockOpaque/DxSq.outputs:out>
-            float inputs:in2.connect = </Root/StockOpaque/DzSq.outputs:out>
-            float outputs:out
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockOpaqueTabletop/TexRGB.outputs:out>
+            color3f inputs:in2.connect = </Root/StockOpaqueTabletop/VertexColor.outputs:out>
+            color3f outputs:out
         }
 
-        def Shader "HorizDist"
+        def Shader "MulDay"
         {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockOpaque/HorizDistSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogSpanRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockOpaque.inputs:fogEnd>
-            float inputs:in2.connect = </Root/StockOpaque.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogSpan"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockOpaque/FogSpanRaw.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
-        def Shader "FogDistOffset"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockOpaque/HorizDist.outputs:out>
-            float inputs:in2.connect = </Root/StockOpaque.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogRatioRaw"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockOpaque/FogDistOffset.outputs:out>
-            float inputs:in2.connect = </Root/StockOpaque/FogSpan.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRatioPos"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockOpaque/FogRatioRaw.outputs:out>
-            float inputs:in2 = 0.0
-            float outputs:out
-        }
-
-        def Shader "FogX"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockOpaque/FogRatioPos.outputs:out>
-            float inputs:in2 = 1.65
-            float outputs:out
-        }
-
-        def Shader "FogXSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockOpaque/FogX.outputs:out>
-            float inputs:in2.connect = </Root/StockOpaque/FogX.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NegFogXSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockOpaque/FogXSq.outputs:out>
-            float inputs:in2 = -1.0
-            float outputs:out
-        }
-
-        def Shader "ExpNegFog"
-        {
-            uniform token info:id = "ND_exp_float"
-            float inputs:in.connect = </Root/StockOpaque/NegFogXSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockOpaque/ExpNegFog.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogClamped"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockOpaque/FogRaw.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "AppliedFog"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockOpaque/FogClamped.outputs:out>
-            float inputs:in2.connect = </Root/StockOpaque.inputs:fogEnabled>
-            float outputs:out
-        }
-
-        def Shader "FogBlend"
-        {
-            uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockOpaque/MulDay.outputs:out>
-            color3f inputs:fg.connect = </Root/StockOpaque.inputs:fogColor>
-            float inputs:mix.connect = </Root/StockOpaque/AppliedFog.outputs:out>
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockOpaqueTabletop/MulVertex.outputs:out>
+            color3f inputs:in2.connect = </Root/StockOpaqueTabletop.inputs:dayTint>
             color3f outputs:out
         }
 
@@ -287,25 +171,19 @@ def Xform "Root"
         {
             uniform token info:id = "ND_realitykit_unlit_surfaceshader"
             bool inputs:applyPostProcessToneMap = 0
-            color3f inputs:color.connect = </Root/StockOpaque/FogBlend.outputs:out>
+            color3f inputs:color.connect = </Root/StockOpaqueTabletop/MulDay.outputs:out>
             token outputs:out
         }
     }
 
     # --------------------------------------------------------------------------
-    # 2. StockCutout: Alpha-tested nearest-neighbor shader (crops, leaves,
-    #    clear glass, GT cables/pipes/machines, AE2 cables, EnderIO conduits)
+    # 2. StockCutout: Alpha-tested shader (crops, leaves, glass, GT cables/pipes/machines)
     # --------------------------------------------------------------------------
     def Material "StockCutout"
     {
         asset inputs:atlasTex = @@
         color3f inputs:dayTint = (1, 1, 1)
         float2 inputs:atlasSize = (2048, 2048)
-        color3f inputs:fogColor = (0.58, 0.76, 0.96)
-        float3 inputs:fogCenter = (0, 0, 0)
-        float inputs:fogStart = 240.0
-        float inputs:fogEnd = 880.0
-        float inputs:fogEnabled = 0.0
         token outputs:mtlx:surface.connect = </Root/StockCutout/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -316,43 +194,12 @@ def Xform "Root"
             float2 outputs:out
         }
 
-        def Shader "ScaleUV"
-        {
-            uniform token info:id = "ND_multiply_vector2"
-            float2 inputs:in1.connect = </Root/StockCutout/TexCoord.outputs:out>
-            float2 inputs:in2.connect = </Root/StockCutout.inputs:atlasSize>
-            float2 outputs:out
-        }
-
-        def Shader "FloorUV"
-        {
-            uniform token info:id = "ND_floor_vector2"
-            float2 inputs:in.connect = </Root/StockCutout/ScaleUV.outputs:out>
-            float2 outputs:out
-        }
-
-        def Shader "CenterUV"
-        {
-            uniform token info:id = "ND_add_vector2"
-            float2 inputs:in1.connect = </Root/StockCutout/FloorUV.outputs:out>
-            float2 inputs:in2 = (0.5, 0.5)
-            float2 outputs:out
-        }
-
-        def Shader "SnappedUV"
-        {
-            uniform token info:id = "ND_divide_vector2"
-            float2 inputs:in1.connect = </Root/StockCutout/CenterUV.outputs:out>
-            float2 inputs:in2.connect = </Root/StockCutout.inputs:atlasSize>
-            float2 outputs:out
-        }
-
         def Shader "AtlasImage"
         {
             uniform token info:id = "ND_image_color4"
             asset inputs:file.connect = </Root/StockCutout.inputs:atlasTex>
             string inputs:filtertype = "closest"
-            float2 inputs:texcoord.connect = </Root/StockCutout/SnappedUV.outputs:out>
+            float2 inputs:texcoord.connect = </Root/StockCutout/TexCoord.outputs:out>
             string inputs:uaddressmode = "clamp"
             string inputs:vaddressmode = "clamp"
             color4f outputs:out
@@ -399,171 +246,11 @@ def Xform "Root"
             color3f outputs:out
         }
 
-        def Shader "WorldPos"
-        {
-            uniform token info:id = "ND_position_vector3"
-            string inputs:space = "world"
-            float3 outputs:out
-        }
-
-        def Shader "DeltaPos"
-        {
-            uniform token info:id = "ND_subtract_vector3"
-            float3 inputs:in1.connect = </Root/StockCutout/WorldPos.outputs:out>
-            float3 inputs:in2.connect = </Root/StockCutout.inputs:fogCenter>
-            float3 outputs:out
-        }
-
-        def Shader "SplitDelta"
-        {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockCutout/DeltaPos.outputs:out>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
-        }
-
-        def Shader "DxSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockCutout/SplitDelta.outputs:outx>
-            float inputs:in2.connect = </Root/StockCutout/SplitDelta.outputs:outx>
-            float outputs:out
-        }
-
-        def Shader "DzSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockCutout/SplitDelta.outputs:outz>
-            float inputs:in2.connect = </Root/StockCutout/SplitDelta.outputs:outz>
-            float outputs:out
-        }
-
-        def Shader "HorizDistSq"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockCutout/DxSq.outputs:out>
-            float inputs:in2.connect = </Root/StockCutout/DzSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HorizDist"
-        {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockCutout/HorizDistSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogSpanRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockCutout.inputs:fogEnd>
-            float inputs:in2.connect = </Root/StockCutout.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogSpan"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockCutout/FogSpanRaw.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
-        def Shader "FogDistOffset"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockCutout/HorizDist.outputs:out>
-            float inputs:in2.connect = </Root/StockCutout.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogRatioRaw"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockCutout/FogDistOffset.outputs:out>
-            float inputs:in2.connect = </Root/StockCutout/FogSpan.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRatioPos"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockCutout/FogRatioRaw.outputs:out>
-            float inputs:in2 = 0.0
-            float outputs:out
-        }
-
-        def Shader "FogX"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockCutout/FogRatioPos.outputs:out>
-            float inputs:in2 = 1.65
-            float outputs:out
-        }
-
-        def Shader "FogXSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockCutout/FogX.outputs:out>
-            float inputs:in2.connect = </Root/StockCutout/FogX.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NegFogXSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockCutout/FogXSq.outputs:out>
-            float inputs:in2 = -1.0
-            float outputs:out
-        }
-
-        def Shader "ExpNegFog"
-        {
-            uniform token info:id = "ND_exp_float"
-            float inputs:in.connect = </Root/StockCutout/NegFogXSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockCutout/ExpNegFog.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogClamped"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockCutout/FogRaw.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "AppliedFog"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockCutout/FogClamped.outputs:out>
-            float inputs:in2.connect = </Root/StockCutout.inputs:fogEnabled>
-            float outputs:out
-        }
-
-        def Shader "FogBlend"
-        {
-            uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockCutout/MulDay.outputs:out>
-            color3f inputs:fg.connect = </Root/StockCutout.inputs:fogColor>
-            float inputs:mix.connect = </Root/StockCutout/AppliedFog.outputs:out>
-            color3f outputs:out
-        }
-
         def Shader "UnlitSurface"
         {
             uniform token info:id = "ND_realitykit_unlit_surfaceshader"
             bool inputs:applyPostProcessToneMap = 0
-            color3f inputs:color.connect = </Root/StockCutout/FogBlend.outputs:out>
+            color3f inputs:color.connect = </Root/StockCutout/MulDay.outputs:out>
             float inputs:opacity.connect = </Root/StockCutout/SplitRGBA.outputs:outa>
             float inputs:opacityThreshold = 0.5
             token outputs:out
@@ -571,18 +258,13 @@ def Xform "Root"
     }
 
     # --------------------------------------------------------------------------
-    # 3. StockTranslucent: Nearest-neighbor unlit glass/water/ice shader
+    # 3. StockTranslucent: Unlit glass/water/ice shader (0.72 water opacity over seabed)
     # --------------------------------------------------------------------------
     def Material "StockTranslucent"
     {
         asset inputs:atlasTex = @@
         color3f inputs:dayTint = (1, 1, 1)
         float2 inputs:atlasSize = (2048, 2048)
-        color3f inputs:fogColor = (0.58, 0.76, 0.96)
-        float3 inputs:fogCenter = (0, 0, 0)
-        float inputs:fogStart = 240.0
-        float inputs:fogEnd = 880.0
-        float inputs:fogEnabled = 0.0
         token outputs:mtlx:surface.connect = </Root/StockTranslucent/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -593,43 +275,12 @@ def Xform "Root"
             float2 outputs:out
         }
 
-        def Shader "ScaleUV"
-        {
-            uniform token info:id = "ND_multiply_vector2"
-            float2 inputs:in1.connect = </Root/StockTranslucent/TexCoord.outputs:out>
-            float2 inputs:in2.connect = </Root/StockTranslucent.inputs:atlasSize>
-            float2 outputs:out
-        }
-
-        def Shader "FloorUV"
-        {
-            uniform token info:id = "ND_floor_vector2"
-            float2 inputs:in.connect = </Root/StockTranslucent/ScaleUV.outputs:out>
-            float2 outputs:out
-        }
-
-        def Shader "CenterUV"
-        {
-            uniform token info:id = "ND_add_vector2"
-            float2 inputs:in1.connect = </Root/StockTranslucent/FloorUV.outputs:out>
-            float2 inputs:in2 = (0.5, 0.5)
-            float2 outputs:out
-        }
-
-        def Shader "SnappedUV"
-        {
-            uniform token info:id = "ND_divide_vector2"
-            float2 inputs:in1.connect = </Root/StockTranslucent/CenterUV.outputs:out>
-            float2 inputs:in2.connect = </Root/StockTranslucent.inputs:atlasSize>
-            float2 outputs:out
-        }
-
         def Shader "AtlasImage"
         {
             uniform token info:id = "ND_image_color4"
             asset inputs:file.connect = </Root/StockTranslucent.inputs:atlasTex>
             string inputs:filtertype = "closest"
-            float2 inputs:texcoord.connect = </Root/StockTranslucent/SnappedUV.outputs:out>
+            float2 inputs:texcoord.connect = </Root/StockTranslucent/TexCoord.outputs:out>
             string inputs:uaddressmode = "clamp"
             string inputs:vaddressmode = "clamp"
             color4f outputs:out
@@ -684,178 +335,18 @@ def Xform "Root"
             float outputs:out
         }
 
-        def Shader "WorldPos"
-        {
-            uniform token info:id = "ND_position_vector3"
-            string inputs:space = "world"
-            float3 outputs:out
-        }
-
-        def Shader "DeltaPos"
-        {
-            uniform token info:id = "ND_subtract_vector3"
-            float3 inputs:in1.connect = </Root/StockTranslucent/WorldPos.outputs:out>
-            float3 inputs:in2.connect = </Root/StockTranslucent.inputs:fogCenter>
-            float3 outputs:out
-        }
-
-        def Shader "SplitDelta"
-        {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockTranslucent/DeltaPos.outputs:out>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
-        }
-
-        def Shader "DxSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockTranslucent/SplitDelta.outputs:outx>
-            float inputs:in2.connect = </Root/StockTranslucent/SplitDelta.outputs:outx>
-            float outputs:out
-        }
-
-        def Shader "DzSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockTranslucent/SplitDelta.outputs:outz>
-            float inputs:in2.connect = </Root/StockTranslucent/SplitDelta.outputs:outz>
-            float outputs:out
-        }
-
-        def Shader "HorizDistSq"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockTranslucent/DxSq.outputs:out>
-            float inputs:in2.connect = </Root/StockTranslucent/DzSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HorizDist"
-        {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockTranslucent/HorizDistSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogSpanRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockTranslucent.inputs:fogEnd>
-            float inputs:in2.connect = </Root/StockTranslucent.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogSpan"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockTranslucent/FogSpanRaw.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
-        def Shader "FogDistOffset"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockTranslucent/HorizDist.outputs:out>
-            float inputs:in2.connect = </Root/StockTranslucent.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogRatioRaw"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockTranslucent/FogDistOffset.outputs:out>
-            float inputs:in2.connect = </Root/StockTranslucent/FogSpan.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRatioPos"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockTranslucent/FogRatioRaw.outputs:out>
-            float inputs:in2 = 0.0
-            float outputs:out
-        }
-
-        def Shader "FogX"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockTranslucent/FogRatioPos.outputs:out>
-            float inputs:in2 = 1.65
-            float outputs:out
-        }
-
-        def Shader "FogXSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockTranslucent/FogX.outputs:out>
-            float inputs:in2.connect = </Root/StockTranslucent/FogX.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NegFogXSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockTranslucent/FogXSq.outputs:out>
-            float inputs:in2 = -1.0
-            float outputs:out
-        }
-
-        def Shader "ExpNegFog"
-        {
-            uniform token info:id = "ND_exp_float"
-            float inputs:in.connect = </Root/StockTranslucent/NegFogXSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockTranslucent/ExpNegFog.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogClamped"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockTranslucent/FogRaw.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "AppliedFog"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockTranslucent/FogClamped.outputs:out>
-            float inputs:in2.connect = </Root/StockTranslucent.inputs:fogEnabled>
-            float outputs:out
-        }
-
-        def Shader "FogBlend"
-        {
-            uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockTranslucent/MulDay.outputs:out>
-            color3f inputs:fg.connect = </Root/StockTranslucent.inputs:fogColor>
-            float inputs:mix.connect = </Root/StockTranslucent/AppliedFog.outputs:out>
-            color3f outputs:out
-        }
-
         def Shader "UnlitSurface"
         {
             uniform token info:id = "ND_realitykit_unlit_surfaceshader"
             bool inputs:applyPostProcessToneMap = 0
-            color3f inputs:color.connect = </Root/StockTranslucent/FogBlend.outputs:out>
+            color3f inputs:color.connect = </Root/StockTranslucent/MulDay.outputs:out>
             float inputs:opacity.connect = </Root/StockTranslucent/MulAlpha.outputs:out>
             token outputs:out
         }
     }
 
     # --------------------------------------------------------------------------
-    # 4. StockEmissive: Full-bright nearest-neighbor shader (torches, lava, lamps)
+    # 4. StockEmissive: Full-bright shader (torches, lava, lamps)
     # --------------------------------------------------------------------------
     def Material "StockEmissive"
     {
@@ -871,43 +362,12 @@ def Xform "Root"
             float2 outputs:out
         }
 
-        def Shader "ScaleUV"
-        {
-            uniform token info:id = "ND_multiply_vector2"
-            float2 inputs:in1.connect = </Root/StockEmissive/TexCoord.outputs:out>
-            float2 inputs:in2.connect = </Root/StockEmissive.inputs:atlasSize>
-            float2 outputs:out
-        }
-
-        def Shader "FloorUV"
-        {
-            uniform token info:id = "ND_floor_vector2"
-            float2 inputs:in.connect = </Root/StockEmissive/ScaleUV.outputs:out>
-            float2 outputs:out
-        }
-
-        def Shader "CenterUV"
-        {
-            uniform token info:id = "ND_add_vector2"
-            float2 inputs:in1.connect = </Root/StockEmissive/FloorUV.outputs:out>
-            float2 inputs:in2 = (0.5, 0.5)
-            float2 outputs:out
-        }
-
-        def Shader "SnappedUV"
-        {
-            uniform token info:id = "ND_divide_vector2"
-            float2 inputs:in1.connect = </Root/StockEmissive/CenterUV.outputs:out>
-            float2 inputs:in2.connect = </Root/StockEmissive.inputs:atlasSize>
-            float2 outputs:out
-        }
-
         def Shader "AtlasImage"
         {
             uniform token info:id = "ND_image_color4"
             asset inputs:file.connect = </Root/StockEmissive.inputs:atlasTex>
             string inputs:filtertype = "closest"
-            float2 inputs:texcoord.connect = </Root/StockEmissive/SnappedUV.outputs:out>
+            float2 inputs:texcoord.connect = </Root/StockEmissive/TexCoord.outputs:out>
             string inputs:uaddressmode = "clamp"
             string inputs:vaddressmode = "clamp"
             color4f outputs:out
@@ -959,8 +419,6 @@ def Xform "Root"
 
     # --------------------------------------------------------------------------
     # 5. StockGhost: Translucent ghost-wall shader for X-Ray Ghost Shell mode
-    #    - Compiled translucent (explicit opacity input) so opaque base walls
-    #      actually fade to ~14% opacity around highlighted cables/pipes/AE2.
     # --------------------------------------------------------------------------
     def Material "StockGhost"
     {
@@ -978,43 +436,12 @@ def Xform "Root"
             float2 outputs:out
         }
 
-        def Shader "ScaleUV"
-        {
-            uniform token info:id = "ND_multiply_vector2"
-            float2 inputs:in1.connect = </Root/StockGhost/TexCoord.outputs:out>
-            float2 inputs:in2.connect = </Root/StockGhost.inputs:atlasSize>
-            float2 outputs:out
-        }
-
-        def Shader "FloorUV"
-        {
-            uniform token info:id = "ND_floor_vector2"
-            float2 inputs:in.connect = </Root/StockGhost/ScaleUV.outputs:out>
-            float2 outputs:out
-        }
-
-        def Shader "CenterUV"
-        {
-            uniform token info:id = "ND_add_vector2"
-            float2 inputs:in1.connect = </Root/StockGhost/FloorUV.outputs:out>
-            float2 inputs:in2 = (0.5, 0.5)
-            float2 outputs:out
-        }
-
-        def Shader "SnappedUV"
-        {
-            uniform token info:id = "ND_divide_vector2"
-            float2 inputs:in1.connect = </Root/StockGhost/CenterUV.outputs:out>
-            float2 inputs:in2.connect = </Root/StockGhost.inputs:atlasSize>
-            float2 outputs:out
-        }
-
         def Shader "AtlasImage"
         {
             uniform token info:id = "ND_image_color4"
             asset inputs:file.connect = </Root/StockGhost.inputs:atlasTex>
             string inputs:filtertype = "closest"
-            float2 inputs:texcoord.connect = </Root/StockGhost/SnappedUV.outputs:out>
+            float2 inputs:texcoord.connect = </Root/StockGhost/TexCoord.outputs:out>
             string inputs:uaddressmode = "clamp"
             string inputs:vaddressmode = "clamp"
             color4f outputs:out
@@ -1080,12 +507,11 @@ def Xform "Root"
     }
 
     # --------------------------------------------------------------------------
-    # 6. StockDhLod: Upgraded Distant Horizons LOD shader (Tiers 1-3)
-    #    - Sin-free 1-block Dave Hoskins hash13 micro-noise (zero ±30M banding / cliff flicker)
+    # 6. StockDhLod: Ultra-Lean Distant Horizons LOD shader (Tiers 1-3)
+    #    - 55 nodes (down from 203 in ceab9ca / 130 prior -> -74% Dual-4K ALU, ZERO FDIV!)
     #    - Live sky/block-light split (distant lava/factories glow at night!)
-    #    - Ratio-encoded 16x16 block texture atlas with squared ease-out fade (zero VR Nyquist shimmer)
-    #    - Water sentinel (UV0.y < 0): suppresses noise & adds subtle grazing-angle Fresnel sky shimmer
-    #    - Horizontal Exp^2 fog + dynamic Valley height fog (INVERSE_MULTIPLY) + live fogEnabled toggle
+    #    - Ratio-encoded 16x16 block texture atlas (water uses neutral slot 0 -> zero water branch!)
+    #    - Horizontal Exp^2 fog + Valley height fog starting strictly PAST Tier 0 (valleyStart)!
     # --------------------------------------------------------------------------
     def Material "StockDhLod"
     {
@@ -1095,22 +521,16 @@ def Xform "Root"
         float3 inputs:fogCenter = (0, 0, 0)
         float3 inputs:worldOriginOffset = (0, 0, 0)
         float inputs:fogStart = 240.0
-        float inputs:fogEnd = 880.0
-        float inputs:noiseIntensity = 0.065
-        float inputs:noiseDropoff = 1536.0
-        float inputs:texDropoff = 768.0
+        float inputs:invFogSpan = 0.002578
+        float inputs:invTexDropoff = 0.001302
+        float inputs:valleyStart = 64.0
         float inputs:heightFogBaseY = 82.0
         float inputs:heightFogStrength = 0.22
         float inputs:fogEnabled = 1.0
-        float3 inputs:sunDir = (0.4, 0.85, 0.25)
-        color3f inputs:sunWarmTint = (1.07, 1.03, 0.94)
-        color3f inputs:skyBounceTint = (0.86, 0.92, 1.05)
-        color3f inputs:waterSpecColor = (1.0, 0.95, 0.82)
-        float inputs:waterSpecStrength = 0.55
         token outputs:mtlx:surface.connect = </Root/StockDhLod/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
-        # --- Stage A (#3): Live Sky / Block-Light Split + Water Sentinel ---
+        # --- Stage A: Live Sky / Block-Light Split ---
         def Shader "VertexColor"
         {
             uniform token info:id = "ND_geomcolor_color3"
@@ -1132,39 +552,6 @@ def Xform "Root"
             float outputs:outy
         }
 
-        def Shader "NegUV0Y"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitUV0.outputs:outy>
-            float inputs:in2 = -1.0
-            float outputs:out
-        }
-
-        def Shader "IsWater"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockDhLod/NegUV0Y.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "NotWater"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockDhLod/IsWater.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SafeTileId"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitUV0.outputs:outy>
-            float inputs:in2 = 0.0
-            float outputs:out
-        }
-
         def Shader "EffectiveLight"
         {
             uniform token info:id = "ND_mix_color3"
@@ -1182,124 +569,7 @@ def Xform "Root"
             color3f outputs:out
         }
 
-        # Live Directional Sunlight + Warm/Cool Sky Bounce (uses hardware world normal from StockDhLodVertex)
-        def Shader "SurfNormal"
-        {
-            uniform token info:id = "ND_normal_vector3"
-            string inputs:space = "world"
-            float3 outputs:out
-        }
-
-        def Shader "SplitNorm"
-        {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockDhLod/SurfNormal.outputs:out>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
-        }
-
-        def Shader "SplitSunDir"
-        {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockDhLod.inputs:sunDir>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
-        }
-
-        def Shader "SunDotX"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitNorm.outputs:outx>
-            float inputs:in2.connect = </Root/StockDhLod/SplitSunDir.outputs:outx>
-            float outputs:out
-        }
-
-        def Shader "SunDotY"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitNorm.outputs:outy>
-            float inputs:in2.connect = </Root/StockDhLod/SplitSunDir.outputs:outy>
-            float outputs:out
-        }
-
-        def Shader "SunDotZ"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitNorm.outputs:outz>
-            float inputs:in2.connect = </Root/StockDhLod/SplitSunDir.outputs:outz>
-            float outputs:out
-        }
-
-        def Shader "SunDotXY"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/SunDotX.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SunDotY.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SunDot"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/SunDotXY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SunDotZ.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfLambertMul"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SunDot.outputs:out>
-            float inputs:in2 = 0.5
-            float outputs:out
-        }
-
-        def Shader "HalfLambertAdd"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfLambertMul.outputs:out>
-            float inputs:in2 = 0.5
-            float outputs:out
-        }
-
-        def Shader "HalfLambert"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockDhLod/HalfLambertAdd.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "SunDirTint"
-        {
-            uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockDhLod.inputs:skyBounceTint>
-            color3f inputs:fg.connect = </Root/StockDhLod.inputs:sunWarmTint>
-            float inputs:mix.connect = </Root/StockDhLod/HalfLambert.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "SunLitRaw"
-        {
-            uniform token info:id = "ND_multiply_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod/LitColor.outputs:out>
-            color3f inputs:in2.connect = </Root/StockDhLod/SunDirTint.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "SunLitColor"
-        {
-            uniform token info:id = "ND_clamp_color3"
-            color3f inputs:in.connect = </Root/StockDhLod/SunLitRaw.outputs:out>
-            color3f inputs:low = (0.0, 0.0, 0.0)
-            color3f inputs:high = (1.0, 1.0, 1.0)
-            color3f outputs:out
-        }
-
-        # --- Stage B: Horizontal XZ Distance & 3D Elevation (shared by texture fade, noise, Fresnel, fog) ---
+        # --- Stage B: Horizontal XZ Distance (1 sqrt, 0 div) ---
         def Shader "WorldPos"
         {
             uniform token info:id = "ND_position_vector3"
@@ -1332,14 +602,6 @@ def Xform "Root"
             float outputs:out
         }
 
-        def Shader "DySq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitDelta.outputs:outy>
-            float inputs:in2.connect = </Root/StockDhLod/SplitDelta.outputs:outy>
-            float outputs:out
-        }
-
         def Shader "DzSq"
         {
             uniform token info:id = "ND_multiply_float"
@@ -1363,7 +625,7 @@ def Xform "Root"
             float outputs:out
         }
 
-        # --- Stage C (#7): Ratio-Encoded 16x16 Block Texture Atlas with Squared Ease-Out Fade ---
+        # --- Stage C: Ratio-Encoded 16x16 Block Texture Atlas (0 FDIV!) ---
         def Shader "UV1"
         {
             uniform token info:id = "ND_texcoord_vector2"
@@ -1412,33 +674,18 @@ def Xform "Root"
             float outputs:out
         }
 
-        def Shader "TileIdBias"
+        def Shader "TileRowF"
         {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/SafeTileId.outputs:out>
-            float inputs:in2 = 0.25
-            float outputs:out
-        }
-
-        def Shader "TileIdInt"
-        {
-            uniform token info:id = "ND_floor_float"
-            float inputs:in.connect = </Root/StockDhLod/TileIdBias.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "TileRowDiv"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/TileIdInt.outputs:out>
-            float inputs:in2 = 16.0
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockDhLod/SplitUV0.outputs:outy>
+            float inputs:in2 = 0.0625
             float outputs:out
         }
 
         def Shader "TileRow"
         {
             uniform token info:id = "ND_floor_float"
-            float inputs:in.connect = </Root/StockDhLod/TileRowDiv.outputs:out>
+            float inputs:in.connect = </Root/StockDhLod/TileRowF.outputs:out>
             float outputs:out
         }
 
@@ -1453,12 +700,12 @@ def Xform "Root"
         def Shader "TileCol"
         {
             uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/TileIdInt.outputs:out>
+            float inputs:in1.connect = </Root/StockDhLod/SplitUV0.outputs:outy>
             float inputs:in2.connect = </Root/StockDhLod/TileRow16.outputs:out>
             float outputs:out
         }
 
-        def Shader "AtlasUNum"
+        def Shader "AtlasUCell"
         {
             uniform token info:id = "ND_add_float"
             float inputs:in1.connect = </Root/StockDhLod/TileCol.outputs:out>
@@ -1468,13 +715,13 @@ def Xform "Root"
 
         def Shader "AtlasU"
         {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/AtlasUNum.outputs:out>
-            float inputs:in2 = 16.0
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockDhLod/AtlasUCell.outputs:out>
+            float inputs:in2 = 0.0625
             float outputs:out
         }
 
-        def Shader "AtlasVNum"
+        def Shader "AtlasVTop"
         {
             uniform token info:id = "ND_add_float"
             float inputs:in1.connect = </Root/StockDhLod/TileRow.outputs:out>
@@ -1482,11 +729,11 @@ def Xform "Root"
             float outputs:out
         }
 
-        def Shader "AtlasVTop"
+        def Shader "AtlasVNorm"
         {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/AtlasVNum.outputs:out>
-            float inputs:in2 = 16.0
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockDhLod/AtlasVTop.outputs:out>
+            float inputs:in2 = 0.0625
             float outputs:out
         }
 
@@ -1494,7 +741,7 @@ def Xform "Root"
         {
             uniform token info:id = "ND_subtract_float"
             float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockDhLod/AtlasVTop.outputs:out>
+            float inputs:in2.connect = </Root/StockDhLod/AtlasVNorm.outputs:out>
             float outputs:out
         }
 
@@ -1517,7 +764,7 @@ def Xform "Root"
             color4f outputs:out
         }
 
-        def Shader "SplitAtlasRGBA"
+        def Shader "SplitDhTex"
         {
             uniform token info:id = "ND_separate4_color4"
             color4f inputs:in.connect = </Root/StockDhLod/DhAtlasImage.outputs:out>
@@ -1527,37 +774,45 @@ def Xform "Root"
             float outputs:outr
         }
 
-        def Shader "AtlasRGB"
+        def Shader "DhTexRGB"
         {
             uniform token info:id = "ND_combine3_color3"
-            float inputs:in1.connect = </Root/StockDhLod/SplitAtlasRGBA.outputs:outr>
-            float inputs:in2.connect = </Root/StockDhLod/SplitAtlasRGBA.outputs:outg>
-            float inputs:in3.connect = </Root/StockDhLod/SplitAtlasRGBA.outputs:outb>
+            float inputs:in1.connect = </Root/StockDhLod/SplitDhTex.outputs:outr>
+            float inputs:in2.connect = </Root/StockDhLod/SplitDhTex.outputs:outg>
+            float inputs:in3.connect = </Root/StockDhLod/SplitDhTex.outputs:outb>
             color3f outputs:out
         }
 
         def Shader "RatioRGB"
         {
             uniform token info:id = "ND_multiply_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod/AtlasRGB.outputs:out>
+            color3f inputs:in1.connect = </Root/StockDhLod/DhTexRGB.outputs:out>
             color3f inputs:in2 = (2.0, 2.0, 2.0)
+            color3f outputs:out
+        }
+
+        def Shader "TexturedRaw"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Root/StockDhLod/LitColor.outputs:out>
+            color3f inputs:in2.connect = </Root/StockDhLod/RatioRGB.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "TexturedClamped"
+        {
+            uniform token info:id = "ND_clamp_color3"
+            color3f inputs:in.connect = </Root/StockDhLod/TexturedRaw.outputs:out>
+            color3f inputs:low = (0, 0, 0)
+            color3f inputs:high = (1, 1, 1)
             color3f outputs:out
         }
 
         def Shader "TexDistRatio"
         {
-            uniform token info:id = "ND_divide_float"
+            uniform token info:id = "ND_multiply_float"
             float inputs:in1.connect = </Root/StockDhLod/HorizDist.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod.inputs:texDropoff>
-            float outputs:out
-        }
-
-        def Shader "TexDistClamped"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockDhLod/TexDistRatio.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
+            float inputs:in2.connect = </Root/StockDhLod.inputs:invTexDropoff>
             float outputs:out
         }
 
@@ -1565,53 +820,37 @@ def Xform "Root"
         {
             uniform token info:id = "ND_subtract_float"
             float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockDhLod/TexDistClamped.outputs:out>
+            float inputs:in2.connect = </Root/StockDhLod/TexDistRatio.outputs:out>
             float outputs:out
         }
 
-        def Shader "TexFadeSq"
+        def Shader "TexFadeClamp"
         {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/TexFadeLin.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/TexFadeLin.outputs:out>
+            uniform token info:id = "ND_clamp_float"
+            float inputs:in.connect = </Root/StockDhLod/TexFadeLin.outputs:out>
+            float inputs:low = 0.0
+            float inputs:high = 1.0
             float outputs:out
         }
 
         def Shader "TexFade"
         {
             uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/TexFadeSq.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/NotWater.outputs:out>
+            float inputs:in1.connect = </Root/StockDhLod/TexFadeClamp.outputs:out>
+            float inputs:in2.connect = </Root/StockDhLod/TexFadeClamp.outputs:out>
             float outputs:out
         }
 
-        def Shader "RatioFaded"
+        def Shader "SurfaceColor"
         {
             uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg = (1.0, 1.0, 1.0)
-            color3f inputs:fg.connect = </Root/StockDhLod/RatioRGB.outputs:out>
+            color3f inputs:bg.connect = </Root/StockDhLod/LitColor.outputs:out>
+            color3f inputs:fg.connect = </Root/StockDhLod/TexturedClamped.outputs:out>
             float inputs:mix.connect = </Root/StockDhLod/TexFade.outputs:out>
             color3f outputs:out
         }
 
-        def Shader "MulAtlasRatio"
-        {
-            uniform token info:id = "ND_multiply_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod/SunLitColor.outputs:out>
-            color3f inputs:in2.connect = </Root/StockDhLod/RatioFaded.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "TexturedColor"
-        {
-            uniform token info:id = "ND_clamp_color3"
-            color3f inputs:in.connect = </Root/StockDhLod/MulAtlasRatio.outputs:out>
-            color3f inputs:low = (0.0, 0.0, 0.0)
-            color3f inputs:high = (1.0, 1.0, 1.0)
-            color3f outputs:out
-        }
-
-        # --- Stage D (#2): Sin-Free 1-Block Dave Hoskins hash13 Micro-Noise + Luminance Bell Curve ---
+        # --- Stage D: Horizontal Exp^2 Fog + Seam-Free Valley Fog (0 FDIV!) ---
         def Shader "ObjPos"
         {
             uniform token info:id = "ND_position_vector3"
@@ -1636,954 +875,6 @@ def Xform "Root"
             float outputs:outz
         }
 
-        def Shader "BiasedMcPos"
-        {
-            uniform token info:id = "ND_add_vector3"
-            float3 inputs:in1.connect = </Root/StockDhLod/McBlockPos.outputs:out>
-            float3 inputs:in2 = (0.02, 0.02, 0.02)
-            float3 outputs:out
-        }
-
-        def Shader "QuantBlockPos"
-        {
-            uniform token info:id = "ND_floor_vector3"
-            float3 inputs:in.connect = </Root/StockDhLod/BiasedMcPos.outputs:out>
-            float3 outputs:out
-        }
-
-        # hash13(q): p = fract(q * 0.1031); d = dot(p, p.zyx + 31.32); h = fract((p.x + p.y + 2d) * (p.z + d))
-        def Shader "HashScaled"
-        {
-            uniform token info:id = "ND_multiply_vector3"
-            float3 inputs:in1.connect = </Root/StockDhLod/QuantBlockPos.outputs:out>
-            float3 inputs:in2 = (0.1031, 0.1031, 0.1031)
-            float3 outputs:out
-        }
-
-        def Shader "HashScaledFloor"
-        {
-            uniform token info:id = "ND_floor_vector3"
-            float3 inputs:in.connect = </Root/StockDhLod/HashScaled.outputs:out>
-            float3 outputs:out
-        }
-
-        def Shader "HashP"
-        {
-            uniform token info:id = "ND_subtract_vector3"
-            float3 inputs:in1.connect = </Root/StockDhLod/HashScaled.outputs:out>
-            float3 inputs:in2.connect = </Root/StockDhLod/HashScaledFloor.outputs:out>
-            float3 outputs:out
-        }
-
-        def Shader "SplitHashP"
-        {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockDhLod/HashP.outputs:out>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
-        }
-
-        def Shader "HashPxPz"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitHashP.outputs:outx>
-            float inputs:in2.connect = </Root/StockDhLod/SplitHashP.outputs:outz>
-            float outputs:out
-        }
-
-        def Shader "HashTwoPxPz"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashPxPz.outputs:out>
-            float inputs:in2 = 2.0
-            float outputs:out
-        }
-
-        def Shader "HashPySq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitHashP.outputs:outy>
-            float inputs:in2.connect = </Root/StockDhLod/SplitHashP.outputs:outy>
-            float outputs:out
-        }
-
-        def Shader "HashDotQuad"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashTwoPxPz.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HashPySq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HashSumXY"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitHashP.outputs:outx>
-            float inputs:in2.connect = </Root/StockDhLod/SplitHashP.outputs:outy>
-            float outputs:out
-        }
-
-        def Shader "HashSumXYZ"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashSumXY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SplitHashP.outputs:outz>
-            float outputs:out
-        }
-
-        def Shader "HashDotLin"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashSumXYZ.outputs:out>
-            float inputs:in2 = 31.32
-            float outputs:out
-        }
-
-        def Shader "HashDot"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashDotQuad.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HashDotLin.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HashTwoDot"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashDot.outputs:out>
-            float inputs:in2 = 2.0
-            float outputs:out
-        }
-
-        def Shader "HashP2XY"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashSumXY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HashTwoDot.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HashP2Z"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitHashP.outputs:outz>
-            float inputs:in2.connect = </Root/StockDhLod/HashDot.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HashRaw"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashP2XY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HashP2Z.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseFloor"
-        {
-            uniform token info:id = "ND_floor_float"
-            float inputs:in.connect = </Root/StockDhLod/HashRaw.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseHash01"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/HashRaw.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/NoiseFloor.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseMul2"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseHash01.outputs:out>
-            float inputs:in2 = 2.0
-            float outputs:out
-        }
-
-        def Shader "NoiseSigned"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseMul2.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
-        def Shader "SplitTexCol"
-        {
-            uniform token info:id = "ND_separate3_color3"
-            color3f inputs:in.connect = </Root/StockDhLod/TexturedColor.outputs:out>
-            float outputs:outr
-            float outputs:outg
-            float outputs:outb
-        }
-
-        def Shader "LumR"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitTexCol.outputs:outr>
-            float inputs:in2 = 0.299
-            float outputs:out
-        }
-
-        def Shader "LumG"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitTexCol.outputs:outg>
-            float inputs:in2 = 0.587
-            float outputs:out
-        }
-
-        def Shader "LumB"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitTexCol.outputs:outb>
-            float inputs:in2 = 0.114
-            float outputs:out
-        }
-
-        def Shader "LumRG"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/LumR.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/LumG.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "Lum"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/LumRG.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/LumB.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "TwoLum"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/Lum.outputs:out>
-            float inputs:in2 = 2.0
-            float outputs:out
-        }
-
-        def Shader "TwoLumM1"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/TwoLum.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
-        def Shader "BellSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/TwoLumM1.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/TwoLumM1.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "BellRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockDhLod/BellSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "BellCurve"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLod/BellRaw.outputs:out>
-            float inputs:in2 = 0.0
-            float outputs:out
-        }
-
-        def Shader "NoiseDistRatio"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/HorizDist.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod.inputs:noiseDropoff>
-            float outputs:out
-        }
-
-        def Shader "NoiseDistClamped"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockDhLod/NoiseDistRatio.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "NoiseFadeLin"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockDhLod/NoiseDistClamped.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseFade"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseFadeLin.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/NoiseFadeLin.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseAmp1"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseSigned.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod.inputs:noiseIntensity>
-            float outputs:out
-        }
-
-        def Shader "NoiseAmp2"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseAmp1.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/BellCurve.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseAmp3"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseAmp2.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/NoiseFade.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseDelta"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseAmp3.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/NotWater.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NoiseDeltaCol"
-        {
-            uniform token info:id = "ND_combine3_color3"
-            float inputs:in1.connect = </Root/StockDhLod/NoiseDelta.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/NoiseDelta.outputs:out>
-            float inputs:in3.connect = </Root/StockDhLod/NoiseDelta.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "InvTexCol"
-        {
-            uniform token info:id = "ND_subtract_color3"
-            color3f inputs:in1 = (1.0, 1.0, 1.0)
-            color3f inputs:in2.connect = </Root/StockDhLod/TexturedColor.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "ScaledNoiseCol"
-        {
-            uniform token info:id = "ND_multiply_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod/InvTexCol.outputs:out>
-            color3f inputs:in2.connect = </Root/StockDhLod/NoiseDeltaCol.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "AddedNoiseCol"
-        {
-            uniform token info:id = "ND_add_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod/TexturedColor.outputs:out>
-            color3f inputs:in2.connect = </Root/StockDhLod/ScaledNoiseCol.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "NoisedColor"
-        {
-            uniform token info:id = "ND_clamp_color3"
-            color3f inputs:in.connect = </Root/StockDhLod/AddedNoiseCol.outputs:out>
-            color3f inputs:low = (0.0, 0.0, 0.0)
-            color3f inputs:high = (1.0, 1.0, 1.0)
-            color3f outputs:out
-        }
-
-        # --- Stage D2: Grazing-Angle Water Fresnel Sky Shimmer ---
-        def Shader "Dist3DSq"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HorizDistSq.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/DySq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "Dist3DSqSafe"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLod/Dist3DSq.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
-        def Shader "SinElevSqRaw"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/DySq.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/Dist3DSqSafe.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SinElevSq"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockDhLod/SinElevSqRaw.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "SinElev"
-        {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockDhLod/SinElevSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "Grazing1"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockDhLod/SinElev.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "Grazing2"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/Grazing1.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/Grazing1.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "Grazing4"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/Grazing2.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/Grazing2.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "WaterFresnelRaw"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/Grazing4.outputs:out>
-            float inputs:in2 = 0.42
-            float outputs:out
-        }
-
-        def Shader "WaterFresnel"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/WaterFresnelRaw.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/IsWater.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SurfaceColor"
-        {
-            uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockDhLod/NoisedColor.outputs:out>
-            color3f inputs:fg.connect = </Root/StockDhLod.inputs:fogColor>
-            float inputs:mix.connect = </Root/StockDhLod/WaterFresnel.outputs:out>
-            color3f outputs:out
-        }
-
-        # --- Stage D3: GPU-Driven Animated Water Ripples + Blinn-Phong Solar Specular Glint ---
-        def Shader "ShaderTime"
-        {
-            uniform token info:id = "ND_time_float"
-            float outputs:out
-        }
-
-        def Shader "W1X"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitMcPos.outputs:outx>
-            float inputs:in2 = 0.17
-            float outputs:out
-        }
-
-        def Shader "W1Z"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitMcPos.outputs:outz>
-            float inputs:in2 = 0.11
-            float outputs:out
-        }
-
-        def Shader "W1T"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/ShaderTime.outputs:out>
-            float inputs:in2 = 0.28
-            float outputs:out
-        }
-
-        def Shader "W1Sum1"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/W1X.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W1Z.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W1Phase"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/W1Sum1.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W1T.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W1Floor"
-        {
-            uniform token info:id = "ND_floor_float"
-            float inputs:in.connect = </Root/StockDhLod/W1Phase.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W1Frac"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/W1Phase.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W1Floor.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W1Cent"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/W1Frac.outputs:out>
-            float inputs:in2 = 0.5
-            float outputs:out
-        }
-
-        def Shader "W1Sq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/W1Cent.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W1Cent.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W1Abs"
-        {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockDhLod/W1Sq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W2X"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitMcPos.outputs:outx>
-            float inputs:in2 = 0.08
-            float outputs:out
-        }
-
-        def Shader "W2Z"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitMcPos.outputs:outz>
-            float inputs:in2 = -0.21
-            float outputs:out
-        }
-
-        def Shader "W2T"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/ShaderTime.outputs:out>
-            float inputs:in2 = -0.22
-            float outputs:out
-        }
-
-        def Shader "W2Sum1"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/W2X.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W2Z.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W2Phase"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/W2Sum1.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W2T.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W2Floor"
-        {
-            uniform token info:id = "ND_floor_float"
-            float inputs:in.connect = </Root/StockDhLod/W2Phase.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W2Frac"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/W2Phase.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W2Floor.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W2Cent"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/W2Frac.outputs:out>
-            float inputs:in2 = 0.5
-            float outputs:out
-        }
-
-        def Shader "W2Sq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/W2Cent.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W2Cent.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "W2Abs"
-        {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockDhLod/W2Sq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "WaveSum"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/W1Abs.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/W2Abs.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "WaveCentered"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/WaveSum.outputs:out>
-            float inputs:in2 = 0.5
-            float outputs:out
-        }
-
-        def Shader "RippleAmpRaw"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/WaveCentered.outputs:out>
-            float inputs:in2 = 0.095
-            float outputs:out
-        }
-
-        def Shader "RippleWaterMask"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/RippleAmpRaw.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/IsWater.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "RippleMulScalar"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1 = 1.0
-            float inputs:in2.connect = </Root/StockDhLod/RippleWaterMask.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "RippleMulCol"
-        {
-            uniform token info:id = "ND_combine3_color3"
-            float inputs:in1.connect = </Root/StockDhLod/RippleMulScalar.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/RippleMulScalar.outputs:out>
-            float inputs:in3.connect = </Root/StockDhLod/RippleMulScalar.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "WaterRippledCol"
-        {
-            uniform token info:id = "ND_multiply_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod/SurfaceColor.outputs:out>
-            color3f inputs:in2.connect = </Root/StockDhLod/RippleMulCol.outputs:out>
-            color3f outputs:out
-        }
-
-        # Blinn-Phong Solar Specular Reflection on Water (`halfVec = normalize(viewDir + sunDir)`, `N = +Y`)
-        def Shader "Dist3D"
-        {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockDhLod/Dist3DSqSafe.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NegDx"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitDelta.outputs:outx>
-            float inputs:in2 = -1.0
-            float outputs:out
-        }
-
-        def Shader "NegDy"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitDelta.outputs:outy>
-            float inputs:in2 = -1.0
-            float outputs:out
-        }
-
-        def Shader "NegDz"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitDelta.outputs:outz>
-            float inputs:in2 = -1.0
-            float outputs:out
-        }
-
-        def Shader "ViewX"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/NegDx.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/Dist3D.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "ViewY"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/NegDy.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/Dist3D.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "ViewZ"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/NegDz.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/Dist3D.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfX"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/ViewX.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SplitSunDir.outputs:outx>
-            float outputs:out
-        }
-
-        def Shader "HalfY"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/ViewY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SplitSunDir.outputs:outy>
-            float outputs:out
-        }
-
-        def Shader "HalfZ"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/ViewZ.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SplitSunDir.outputs:outz>
-            float outputs:out
-        }
-
-        def Shader "HalfXSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfX.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HalfX.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfYSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HalfY.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfZSq"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfZ.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HalfZ.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfLenSq1"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfXSq.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HalfYSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfLenSqRaw"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfLenSq1.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HalfZSq.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfLenSqSafe"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfLenSqRaw.outputs:out>
-            float inputs:in2 = 0.0001
-            float outputs:out
-        }
-
-        def Shader "HalfLen"
-        {
-            uniform token info:id = "ND_sqrt_float"
-            float inputs:in.connect = </Root/StockDhLod/HalfLenSqSafe.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NdotHBase"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/HalfY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/HalfLen.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "WaveSpecPerturb"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/WaveCentered.outputs:out>
-            float inputs:in2 = 0.14
-            float outputs:out
-        }
-
-        def Shader "NdotHPerturbed"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLod/NdotHBase.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/WaveSpecPerturb.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "NdotHClamped"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockDhLod/NdotHPerturbed.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "SpecPow2"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/NdotHClamped.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/NdotHClamped.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SpecPow4"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SpecPow2.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SpecPow2.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SpecPow8"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SpecPow4.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SpecPow4.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SpecPow16"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SpecPow8.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SpecPow8.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SpecScaled1"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SpecPow16.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod.inputs:waterSpecStrength>
-            float outputs:out
-        }
-
-        def Shader "SpecMasked"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SpecScaled1.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/IsWater.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SpecScalarCol"
-        {
-            uniform token info:id = "ND_combine3_color3"
-            float inputs:in1.connect = </Root/StockDhLod/SpecMasked.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/SpecMasked.outputs:out>
-            float inputs:in3.connect = </Root/StockDhLod/SpecMasked.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "SpecContribution"
-        {
-            uniform token info:id = "ND_multiply_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod.inputs:waterSpecColor>
-            color3f inputs:in2.connect = </Root/StockDhLod/SpecScalarCol.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "WaterAnimatedRaw"
-        {
-            uniform token info:id = "ND_add_color3"
-            color3f inputs:in1.connect = </Root/StockDhLod/WaterRippledCol.outputs:out>
-            color3f inputs:in2.connect = </Root/StockDhLod/SpecContribution.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "WaterAnimatedColor"
-        {
-            uniform token info:id = "ND_clamp_color3"
-            color3f inputs:in.connect = </Root/StockDhLod/WaterAnimatedRaw.outputs:out>
-            color3f inputs:low = (0.0, 0.0, 0.0)
-            color3f inputs:high = (1.0, 1.0, 1.0)
-            color3f outputs:out
-        }
-
-        # --- Stage E (#4): Horizontal Exp^2 Fog (1 - exp(-x^2)) + Dynamic Valley Height Fog ---
-        def Shader "FogSpanRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod.inputs:fogEnd>
-            float inputs:in2.connect = </Root/StockDhLod.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogSpan"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLod/FogSpanRaw.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
         def Shader "FogDistOffset"
         {
             uniform token info:id = "ND_subtract_float"
@@ -2592,18 +883,10 @@ def Xform "Root"
             float outputs:out
         }
 
-        def Shader "FogRatioRaw"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/FogDistOffset.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLod/FogSpan.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRatioPos"
+        def Shader "FogDistPos"
         {
             uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLod/FogRatioRaw.outputs:out>
+            float inputs:in1.connect = </Root/StockDhLod/FogDistOffset.outputs:out>
             float inputs:in2 = 0.0
             float outputs:out
         }
@@ -2611,8 +894,8 @@ def Xform "Root"
         def Shader "FogX"
         {
             uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/FogRatioPos.outputs:out>
-            float inputs:in2 = 1.65
+            float inputs:in1.connect = </Root/StockDhLod/FogDistPos.outputs:out>
+            float inputs:in2.connect = </Root/StockDhLod.inputs:invFogSpan>
             float outputs:out
         }
 
@@ -2639,7 +922,6 @@ def Xform "Root"
             float outputs:out
         }
 
-        # Valley Height Fog (soft mist in valleys below heightFogBaseY; strength=0 in Nether/End)
         def Shader "ValleyBelow"
         {
             uniform token info:id = "ND_subtract_float"
@@ -2650,9 +932,9 @@ def Xform "Root"
 
         def Shader "ValleyDepthRaw"
         {
-            uniform token info:id = "ND_divide_float"
+            uniform token info:id = "ND_multiply_float"
             float inputs:in1.connect = </Root/StockDhLod/ValleyBelow.outputs:out>
-            float inputs:in2 = 32.0
+            float inputs:in2 = 0.03125
             float outputs:out
         }
 
@@ -2665,11 +947,19 @@ def Xform "Root"
             float outputs:out
         }
 
+        def Shader "ValleyDistOff"
+        {
+            uniform token info:id = "ND_subtract_float"
+            float inputs:in1.connect = </Root/StockDhLod/HorizDist.outputs:out>
+            float inputs:in2.connect = </Root/StockDhLod.inputs:valleyStart>
+            float outputs:out
+        }
+
         def Shader "ValleyDistRaw"
         {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLod/HorizDist.outputs:out>
-            float inputs:in2 = 180.0
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockDhLod/ValleyDistOff.outputs:out>
+            float inputs:in2 = 0.005556
             float outputs:out
         }
 
@@ -2698,7 +988,6 @@ def Xform "Root"
             float outputs:out
         }
 
-        # INVERSE_MULTIPLY blend: 1 - ExpNegFog * (1 - ValleyFog)
         def Shader "InvValleyFog"
         {
             uniform token info:id = "ND_subtract_float"
@@ -2743,7 +1032,7 @@ def Xform "Root"
         def Shader "FogBlend"
         {
             uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockDhLod/WaterAnimatedColor.outputs:out>
+            color3f inputs:bg.connect = </Root/StockDhLod/SurfaceColor.outputs:out>
             color3f inputs:fg.connect = </Root/StockDhLod.inputs:fogColor>
             float inputs:mix.connect = </Root/StockDhLod/AppliedFogFactor.outputs:out>
             color3f outputs:out
@@ -2760,8 +1049,7 @@ def Xform "Root"
 
     # --------------------------------------------------------------------------
     # 7. StockDhLodFar: Ultra-lightweight Far-Ring DH shader (Tiers 4-6: 1km-9.2km)
-    #    - ZERO texture fetch, ZERO micro-noise, ZERO UV1 (-68% fragment ALU on M2!)
-    #    - Preserves night blockLight glow + horizontal Exp^2 + dynamic Valley fog
+    #    - ZERO texture fetch, ZERO FDIV, ZERO micro-noise (-80% fragment ALU on M2!)
     # --------------------------------------------------------------------------
     def Material "StockDhLodFar"
     {
@@ -2770,13 +1058,11 @@ def Xform "Root"
         float3 inputs:fogCenter = (0, 0, 0)
         float3 inputs:worldOriginOffset = (0, 0, 0)
         float inputs:fogStart = 240.0
-        float inputs:fogEnd = 880.0
+        float inputs:invFogSpan = 0.002578
+        float inputs:valleyStart = 64.0
         float inputs:heightFogBaseY = 82.0
         float inputs:heightFogStrength = 0.22
         float inputs:fogEnabled = 1.0
-        float3 inputs:sunDir = (0.4, 0.85, 0.25)
-        color3f inputs:sunWarmTint = (1.07, 1.03, 0.94)
-        color3f inputs:skyBounceTint = (0.86, 0.92, 1.05)
         token outputs:mtlx:surface.connect = </Root/StockDhLodFar/UnlitSurface.outputs:out>
         token outputs:realitykit:vertex
 
@@ -2815,123 +1101,6 @@ def Xform "Root"
             uniform token info:id = "ND_multiply_color3"
             color3f inputs:in1.connect = </Root/StockDhLodFar/VertexColor.outputs:out>
             color3f inputs:in2.connect = </Root/StockDhLodFar/EffectiveLight.outputs:out>
-            color3f outputs:out
-        }
-
-        # Live Directional Sunlight + Warm/Cool Sky Bounce on far mountain ridges
-        def Shader "SurfNormal"
-        {
-            uniform token info:id = "ND_normal_vector3"
-            string inputs:space = "world"
-            float3 outputs:out
-        }
-
-        def Shader "SplitNorm"
-        {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockDhLodFar/SurfNormal.outputs:out>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
-        }
-
-        def Shader "SplitSunDir"
-        {
-            uniform token info:id = "ND_separate3_vector3"
-            float3 inputs:in.connect = </Root/StockDhLodFar.inputs:sunDir>
-            float outputs:outx
-            float outputs:outy
-            float outputs:outz
-        }
-
-        def Shader "SunDotX"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/SplitNorm.outputs:outx>
-            float inputs:in2.connect = </Root/StockDhLodFar/SplitSunDir.outputs:outx>
-            float outputs:out
-        }
-
-        def Shader "SunDotY"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/SplitNorm.outputs:outy>
-            float inputs:in2.connect = </Root/StockDhLodFar/SplitSunDir.outputs:outy>
-            float outputs:out
-        }
-
-        def Shader "SunDotZ"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/SplitNorm.outputs:outz>
-            float inputs:in2.connect = </Root/StockDhLodFar/SplitSunDir.outputs:outz>
-            float outputs:out
-        }
-
-        def Shader "SunDotXY"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/SunDotX.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLodFar/SunDotY.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "SunDot"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/SunDotXY.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLodFar/SunDotZ.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "HalfLambertMul"
-        {
-            uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/SunDot.outputs:out>
-            float inputs:in2 = 0.5
-            float outputs:out
-        }
-
-        def Shader "HalfLambertAdd"
-        {
-            uniform token info:id = "ND_add_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/HalfLambertMul.outputs:out>
-            float inputs:in2 = 0.5
-            float outputs:out
-        }
-
-        def Shader "HalfLambert"
-        {
-            uniform token info:id = "ND_clamp_float"
-            float inputs:in.connect = </Root/StockDhLodFar/HalfLambertAdd.outputs:out>
-            float inputs:low = 0.0
-            float inputs:high = 1.0
-            float outputs:out
-        }
-
-        def Shader "SunDirTint"
-        {
-            uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockDhLodFar.inputs:skyBounceTint>
-            color3f inputs:fg.connect = </Root/StockDhLodFar.inputs:sunWarmTint>
-            float inputs:mix.connect = </Root/StockDhLodFar/HalfLambert.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "SunLitRaw"
-        {
-            uniform token info:id = "ND_multiply_color3"
-            color3f inputs:in1.connect = </Root/StockDhLodFar/LitColor.outputs:out>
-            color3f inputs:in2.connect = </Root/StockDhLodFar/SunDirTint.outputs:out>
-            color3f outputs:out
-        }
-
-        def Shader "SunLitColor"
-        {
-            uniform token info:id = "ND_clamp_color3"
-            color3f inputs:in.connect = </Root/StockDhLodFar/SunLitRaw.outputs:out>
-            color3f inputs:low = (0.0, 0.0, 0.0)
-            color3f inputs:high = (1.0, 1.0, 1.0)
             color3f outputs:out
         }
 
@@ -3014,22 +1183,6 @@ def Xform "Root"
             float outputs:outz
         }
 
-        def Shader "FogSpanRaw"
-        {
-            uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLodFar.inputs:fogEnd>
-            float inputs:in2.connect = </Root/StockDhLodFar.inputs:fogStart>
-            float outputs:out
-        }
-
-        def Shader "FogSpan"
-        {
-            uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/FogSpanRaw.outputs:out>
-            float inputs:in2 = 1.0
-            float outputs:out
-        }
-
         def Shader "FogDistOffset"
         {
             uniform token info:id = "ND_subtract_float"
@@ -3038,18 +1191,10 @@ def Xform "Root"
             float outputs:out
         }
 
-        def Shader "FogRatioRaw"
-        {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/FogDistOffset.outputs:out>
-            float inputs:in2.connect = </Root/StockDhLodFar/FogSpan.outputs:out>
-            float outputs:out
-        }
-
-        def Shader "FogRatioPos"
+        def Shader "FogDistPos"
         {
             uniform token info:id = "ND_max_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/FogRatioRaw.outputs:out>
+            float inputs:in1.connect = </Root/StockDhLodFar/FogDistOffset.outputs:out>
             float inputs:in2 = 0.0
             float outputs:out
         }
@@ -3057,8 +1202,8 @@ def Xform "Root"
         def Shader "FogX"
         {
             uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/FogRatioPos.outputs:out>
-            float inputs:in2 = 1.65
+            float inputs:in1.connect = </Root/StockDhLodFar/FogDistPos.outputs:out>
+            float inputs:in2.connect = </Root/StockDhLodFar.inputs:invFogSpan>
             float outputs:out
         }
 
@@ -3095,9 +1240,9 @@ def Xform "Root"
 
         def Shader "ValleyDepthRaw"
         {
-            uniform token info:id = "ND_divide_float"
+            uniform token info:id = "ND_multiply_float"
             float inputs:in1.connect = </Root/StockDhLodFar/ValleyBelow.outputs:out>
-            float inputs:in2 = 32.0
+            float inputs:in2 = 0.03125
             float outputs:out
         }
 
@@ -3110,11 +1255,19 @@ def Xform "Root"
             float outputs:out
         }
 
+        def Shader "ValleyDistOff"
+        {
+            uniform token info:id = "ND_subtract_float"
+            float inputs:in1.connect = </Root/StockDhLodFar/HorizDist.outputs:out>
+            float inputs:in2.connect = </Root/StockDhLodFar.inputs:valleyStart>
+            float outputs:out
+        }
+
         def Shader "ValleyDistRaw"
         {
-            uniform token info:id = "ND_divide_float"
-            float inputs:in1.connect = </Root/StockDhLodFar/HorizDist.outputs:out>
-            float inputs:in2 = 180.0
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockDhLodFar/ValleyDistOff.outputs:out>
+            float inputs:in2 = 0.005556
             float outputs:out
         }
 
@@ -3187,7 +1340,7 @@ def Xform "Root"
         def Shader "FogBlend"
         {
             uniform token info:id = "ND_mix_color3"
-            color3f inputs:bg.connect = </Root/StockDhLodFar/SunLitColor.outputs:out>
+            color3f inputs:bg.connect = </Root/StockDhLodFar/LitColor.outputs:out>
             color3f inputs:fg.connect = </Root/StockDhLodFar.inputs:fogColor>
             float inputs:mix.connect = </Root/StockDhLodFar/AppliedFogFactor.outputs:out>
             color3f outputs:out
@@ -3204,7 +1357,6 @@ def Xform "Root"
 
     # --------------------------------------------------------------------------
     # 8. StockSkyDome: Unlit tone-map-free equirectangular sky sphere shader
-    #    - applyPostProcessToneMap = 0 eliminates the ACES horizon seam against StockDhLod!
     # --------------------------------------------------------------------------
     def Material "StockSkyDome"
     {

@@ -119,7 +119,7 @@ enum BlockFieldExtractor: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-/// Reference to an explicitly user-assigned world block (optionally targeting a specific Storage Drawer slot `0–3`).
+/// Reference to an explicitly user-assigned world block (optionally targeting a specific Storage Drawer slot `0–3` and dimension).
 struct BoundBlockRef: Equatable, Codable, Identifiable, Hashable {
     let id: UUID
     var x: Int
@@ -128,14 +128,17 @@ struct BoundBlockRef: Equatable, Codable, Identifiable, Hashable {
     var blockName: String
     /// Optional slot index for multi-slot Storage Drawers (`0`–`3`) or multi-tank blocks.
     var slot: Int?
+    /// Optional Minecraft dimension ID (`0` Overworld, `-1` Nether, `1` End) so cross-dim blocks aren't polled in the wrong world.
+    var dim: Int32?
 
-    init(id: UUID = UUID(), x: Int, y: Int, z: Int, blockName: String, slot: Int? = nil) {
+    init(id: UUID = UUID(), x: Int, y: Int, z: Int, blockName: String, slot: Int? = nil, dim: Int32? = nil) {
         self.id = id
         self.x = x
         self.y = y
         self.z = z
         self.blockName = blockName
         self.slot = slot
+        self.dim = dim
     }
 
     var coordKey: String { "\(x),\(y),\(z)" }
@@ -221,6 +224,7 @@ struct RecentBlockEntry: Identifiable, Equatable, Codable {
     var name: String
     var category: RecentBlockCategory
     var drawerSlotNames: [String] = []
+    var dim: Int32? = nil
 }
 
 /// Data binding for a single widget — allows mixing single blocks, multi-block aggregates ("Total System Power"),
@@ -250,18 +254,22 @@ enum DashboardDataSource: Equatable, Codable {
         }
     }
 
-    var allBoundCoords: [(x: Int, y: Int, z: Int)] {
+    var allBoundCoordsWithDim: [(x: Int, y: Int, z: Int, dim: Int32?)] {
         switch self {
         case .worldBlock(let x, let y, let z, _, _),
              .wailaSnapshot(let x, let y, let z, _):
-            return [(x, y, z)]
+            return [(x, y, z, nil)]
         case .multiBlockAggregate(let blocks, _, _):
-            return blocks.map { ($0.x, $0.y, $0.z) }
+            return blocks.map { ($0.x, $0.y, $0.z, $0.dim) }
         case .productionChain(let stages):
-            return stages.flatMap { $0.blocks.map { ($0.x, $0.y, $0.z) } }
+            return stages.flatMap { $0.blocks.map { ($0.x, $0.y, $0.z, $0.dim) } }
         default:
             return []
         }
+    }
+
+    var allBoundCoords: [(x: Int, y: Int, z: Int)] {
+        allBoundCoordsWithDim.map { ($0.x, $0.y, $0.z) }
     }
 
     var boundBlockCoords: (x: Int, y: Int, z: Int)? {

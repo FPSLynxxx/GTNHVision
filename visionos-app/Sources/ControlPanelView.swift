@@ -123,6 +123,7 @@ struct ControlPanelView: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.isImmersiveOpen ? Color.orange : Color.indigo)
+                .disabled(sceneManager.isTransitioningSpace)
                 .hoverEffect(.highlight)
 
                 if sceneManager.isImmersiveOpen {
@@ -147,8 +148,14 @@ struct ControlPanelView: View {
                     .help("Toggle real-world Mixed Reality Passthrough vs. Minecraft Sky Dome")
                 }
 
+                let alertsOpen = !wm.areAllHidden && (wm.primaryWindow(kind: .alerts)?.isVisibleInSpace ?? false)
                 Button {
-                    wm.toggle(.alerts)
+                    if wm.areAllHidden {
+                        wm.toggleHideAll()
+                        _ = wm.open(.alerts)
+                    } else {
+                        wm.toggle(.alerts)
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: sceneManager.alertBeacons.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
@@ -161,8 +168,9 @@ struct ControlPanelView: View {
                     .padding(.horizontal, 10)
                     .frame(minWidth: 50, minHeight: 46)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
+                .tint(alertsOpen ? Color.orange.opacity(0.32) : Color.gray.opacity(0.24))
                 .hoverEffect(.highlight)
             }
         }
@@ -175,23 +183,29 @@ struct ControlPanelView: View {
                     .font(.caption.bold())
                     .foregroundStyle(Color.secondary)
                 Spacer()
+                let wailaOpen = !wm.areAllHidden && (wm.primaryWindow(kind: .waila)?.isVisibleInSpace ?? false)
                 Button {
-                    wm.toggle(.waila)
+                    if wm.areAllHidden {
+                        wm.toggleHideAll()
+                        _ = wm.open(.waila)
+                    } else {
+                        wm.toggle(.waila)
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "cube.transparent")
-                        Text("Spawn WAILA")
+                        Text(wailaOpen ? "Hide WAILA" : "Spawn WAILA")
                             .font(.caption.bold())
                             .lineLimit(1)
                             .fixedSize()
                     }
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(wailaOpen ? Color.black : Color.white)
                     .padding(.horizontal, 10)
                     .frame(minHeight: 34)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .tint(Color.cyan)
+                .tint(wailaOpen ? Color.cyan : Color.gray.opacity(0.35))
                 .hoverEffect(.highlight)
             }
 
@@ -361,6 +375,20 @@ struct ControlPanelView: View {
                     .foregroundStyle(Color.secondary)
                 Spacer()
                 Button {
+                    sceneManager.liveEnvSync.toggle()
+                } label: {
+                    Text(sceneManager.liveEnvSync ? "Live Sync: On" : "Live Sync: Off")
+                        .font(.caption.bold())
+                        .foregroundStyle(sceneManager.liveEnvSync ? Color.black : Color.white)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(sceneManager.liveEnvSync ? Color.green : Color.gray.opacity(0.35))
+                .hoverEffect(.highlight)
+
+                Button {
                     if sceneManager.isImmersiveOpen {
                         sceneManager.immersiveShadowsEnabled.toggle()
                     } else {
@@ -370,8 +398,8 @@ struct ControlPanelView: View {
                     Text(shadowsOn ? "Shadows: On" : "Shadows: Off")
                         .font(.caption.bold())
                         .foregroundStyle(Color.white)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 40)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
@@ -381,7 +409,8 @@ struct ControlPanelView: View {
 
             HStack(spacing: 8) {
                 ForEach(TimeOfDay.allCases) { tod in
-                    let active = !sceneManager.liveEnvSync && sceneManager.timeOfDay == tod
+                    let targetTicks: Float = (tod == .day ? 6000 : (tod == .sunset ? 12600 : 18000))
+                    let active = !sceneManager.liveEnvSync && abs(sceneManager.manualTimeTicks - targetTicks) < 900
                     Button {
                         sceneManager.selectTimePreset(tod)
                     } label: {
@@ -514,12 +543,12 @@ struct ControlPanelView: View {
                     } label: {
                         Text("Player")
                             .font(.caption.bold())
-                            .foregroundStyle(!sceneManager.hdAnchorToBase ? Color.black : Color.white)
+                            .foregroundStyle(!sceneManager.isBaseAnchorActiveForCurrentDim ? Color.black : Color.white)
                             .frame(maxWidth: .infinity, minHeight: 36)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
-                    .tint(!sceneManager.hdAnchorToBase ? Color.cyan : Color.gray.opacity(0.32))
+                    .tint(!sceneManager.isBaseAnchorActiveForCurrentDim ? Color.cyan : Color.gray.opacity(0.32))
                     .hoverEffect(.highlight)
 
                     Button {
@@ -576,9 +605,7 @@ struct ControlPanelView: View {
                             .font(.caption.bold())
                             .foregroundStyle(Color.white)
                         Spacer()
-                        Text("\(sceneManager.dhDistancePreset.rangeDescription) · \(sceneManager.activeDhTileCount) tiles · \(sceneManager.activeDhTriangles / 1000)k tris")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(sceneManager.dhLodEnabled ? Color.cyan : Color.secondary)
+                        ControlDhStatsLabel()
                     }
 
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
@@ -609,33 +636,55 @@ struct ControlPanelView: View {
                     }
 
                     if sceneManager.dhDistancePreset != .off {
-                        HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 6) {
                             Text("LOD Detail Quality")
                                 .font(.caption2.bold())
                                 .foregroundStyle(Color.secondary)
-                            Spacer()
-                            ForEach(DhQualityPreset.allCases) { q in
-                                let active = sceneManager.dhQualityPreset == q
-                                Button {
-                                    sceneManager.dhQualityPreset = q
-                                    bridge.sendCameraFocus(
-                                        dim: sceneManager.currentDimension,
-                                        x: 0, y: 8, z: 0,
-                                        immersive: true,
-                                        nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                                        dhFlags: sceneManager.activeDhWireFlags(immersive: true)
-                                    )
-                                } label: {
-                                    Text(q.shortLabel)
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(active ? Color.black : Color.white)
-                                        .padding(.horizontal, 10)
-                                        .frame(minHeight: 34)
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                                ForEach(DhQualityPreset.allCases) { q in
+                                    let active = sceneManager.dhQualityPreset == q
+                                    let activeTint: Color = q.isThermalWarningTier ? Color.orange : Color.mint
+                                    Button {
+                                        sceneManager.dhQualityPreset = q
+                                        bridge.sendCameraFocus(
+                                            dim: sceneManager.currentDimension,
+                                            x: 0, y: 8, z: 0,
+                                            immersive: true,
+                                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                                            dhFlags: sceneManager.activeDhWireFlags(immersive: true)
+                                        )
+                                    } label: {
+                                        Text(q.shortLabel)
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(active ? Color.black : Color.white)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
+                                            .frame(maxWidth: .infinity, minHeight: 36)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .buttonBorderShape(.capsule)
+                                    .tint(active ? activeTint : Color.gray.opacity(0.32))
+                                    .hoverEffect(.highlight)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .buttonBorderShape(.capsule)
-                                .tint(active ? Color.mint : Color.gray.opacity(0.32))
-                                .hoverEffect(.highlight)
+                            }
+
+                            if sceneManager.dhQualityPreset.isThermalWarningTier {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "flame.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.orange)
+                                    Text("Uncapped 8×8 T6 pushes 6M+ tris at 9.2 km and may cause Apple Vision Pro thermal throttling (36–60 fps). Recommended: Max (16×16).")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+                                )
                             }
                         }
 
@@ -728,6 +777,32 @@ struct ControlPanelView: View {
                 }
             }
 
+            if !sceneManager.isImmersiveOpen {
+                HStack(spacing: 8) {
+                    Text("Tabletop Underground")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    Button {
+                        sceneManager.tabletopCompactUnderground.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: sceneManager.tabletopCompactUnderground ? "mountain.2.fill" : "arrow.down.to.line.compact")
+                            Text(sceneManager.tabletopCompactUnderground ? "Surface Only" : "Full Caves")
+                                .font(.caption2.bold())
+                        }
+                        .foregroundStyle(sceneManager.tabletopCompactUnderground ? Color.black : Color.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.tabletopCompactUnderground ? Color.mint : Color.gray.opacity(0.35))
+                    .hoverEffect(.highlight)
+                    .help("Hide deep empty bedrock/cave slabs below the player in Tabletop mode")
+                }
+            }
+
             if sceneManager.isMixedTabletopMode {
                 Button {
                     if let reset = sceneManager.onResetMixedTabletop {
@@ -750,7 +825,7 @@ struct ControlPanelView: View {
 
     private var footerRow: some View {
         HStack {
-            Text("\(sceneManager.activeEntitiesCount) meshes · \(sceneManager.activeTriangles / 1000)k tris")
+            ControlMeshStatsLabel()
             Spacer()
             Text(String(format: "%.1f TPS · %.0f ms", bridge.tpsDisplay, bridge.msptDisplay))
                 .foregroundStyle(bridge.tpsDisplay < 16.0 ? Color.orange : Color.green)
@@ -766,10 +841,6 @@ struct ControlPanelView: View {
             defer { sceneManager.isTransitioningSpace = false }
             if sceneManager.isImmersiveOpen {
                 sceneManager.isIntentionalImmersiveDismiss = true
-                if !sceneManager.isTabletopOpen {
-                    sceneManager.isTabletopOpen = true
-                    openWindow(id: "TabletopVolume")
-                }
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
                 sceneManager.attachToDiorama()
@@ -777,6 +848,9 @@ struct ControlPanelView: View {
                     dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
                     immersive: false, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: false
                 )
+                if !sceneManager.isTabletopOpen {
+                    openWindow(id: "TabletopVolume")
+                }
             } else {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {
@@ -793,13 +867,50 @@ struct ControlPanelView: View {
     }
 }
 
-/// Isolated 1 Hz perf readout so `PerfProfiler` ticks never re-render the full 900-line `ControlPanelView` ScrollView!
+/// Isolated 1 Hz perf readout so `PerfProfiler` ticks never re-render the full `ControlPanelView` ScrollView!
 private struct ControlPerfBadgeView: View {
     @EnvironmentObject private var profiler: PerfProfiler
 
     var body: some View {
-        Text(String(format: "%.0f fps · %.0f MB", profiler.fps, profiler.rssMB))
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(Color.secondary)
+        HStack(spacing: 6) {
+            Text(String(format: "%.0f fps · %.0f MB", profiler.fps, profiler.rssMB))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(Color.secondary)
+            if profiler.thermalState != "nominal" {
+                Text(profiler.thermalState.uppercased())
+                    .font(.caption2.bold())
+                    .foregroundStyle(Color.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (profiler.thermalState == "fair" ? Color.yellow : Color.orange),
+                        in: Capsule()
+                    )
+            }
+        }
+    }
+}
+
+/// Isolated 1 Hz DH tile/triangle label (driven by `PerfProfiler` 1 Hz tick so non-`@Published` counters stay live!).
+private struct ControlDhStatsLabel: View {
+    @EnvironmentObject private var profiler: PerfProfiler
+    @EnvironmentObject private var sceneManager: SceneManager
+
+    var body: some View {
+        let _ = profiler.fps
+        Text("\(sceneManager.dhDistancePreset.rangeDescription) · \(sceneManager.activeDhTileCount) tiles · \(sceneManager.activeDhTriangles / 1000)k tris")
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(sceneManager.dhLodEnabled ? Color.cyan : Color.secondary)
+    }
+}
+
+/// Isolated 1 Hz near-mesh/triangle label (driven by `PerfProfiler` 1 Hz tick so non-`@Published` counters stay live!).
+private struct ControlMeshStatsLabel: View {
+    @EnvironmentObject private var profiler: PerfProfiler
+    @EnvironmentObject private var sceneManager: SceneManager
+
+    var body: some View {
+        let _ = profiler.fps
+        Text("\(sceneManager.activeEntitiesCount) meshes · \(sceneManager.activeTriangles / 1000)k tris")
     }
 }

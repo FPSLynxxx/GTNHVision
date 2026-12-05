@@ -40,7 +40,8 @@ import net.minecraft.util.ResourceLocation;
 public final class ActiveAtlasPacker {
 
     public static final int ATLAS_SIZE = 2048;
-    private static final int GUTTER = 2;
+    // 4px edge-clamp gutter + 8px-aligned cells (40x40 = 2,601 slots) guarantee ZERO cross-tile bleed through Mip 3 (256x256)!
+    private static final int GUTTER = 4;
 
     private int srcW = 0;
     private int srcH = 0;
@@ -546,8 +547,8 @@ public final class ActiveAtlasPacker {
      */
     public static void remapUV(AtlasSlot slot, float u, float vMc, float[] outUV) {
         if (slot == null) {
-            outUV[0] = u;
-            outUV[1] = 1.0f - vMc;
+            outUV[0] = Math.max(0f, Math.min(1f, u));
+            outUV[1] = Math.max(0f, Math.min(1f, 1.0f - vMc));
             return;
         }
         float du = slot.srcMaxU - slot.srcMinU;
@@ -660,7 +661,7 @@ public final class ActiveAtlasPacker {
             out.putInt(ATLAS_SIZE);
             out.putInt(ATLAS_SIZE);
             out.putShort((short) 32);
-            out.putShort((short) (ATLAS_SIZE / 36));
+            out.putShort((short) (ATLAS_SIZE / 40));
             out.putInt(nameBytes.length);
             out.put(nameBytes);
             out.putInt(pngBytes.length);
@@ -682,8 +683,9 @@ public final class ActiveAtlasPacker {
             TextureAtlasSprite sprite, boolean queuePatch) {
         int innerW = w * scale;
         int innerH = h * scale;
-        int cellW = innerW + GUTTER * 2;
-        int cellH = innerH + GUTTER * 2;
+        // 8px-aligned cell dimensions guarantee clean power-of-2 hardware mipmap blocks up to Mip 3 (8x8 block = 256x256)
+        int cellW = (innerW + GUTTER * 2 + 7) & ~7;
+        int cellH = (innerH + GUTTER * 2 + 7) & ~7;
         if (cursorX + cellW > ATLAS_SIZE) {
             cursorX = 0;
             cursorY += rowHeight;

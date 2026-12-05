@@ -41,6 +41,7 @@ struct DioramaView: View {
 
     var body: some View {
         RealityView { content, attachments in
+            // Note: WMStore.init already guarantees `.tabletop` mode + open stage before first render; `.onAppear` re-validates after 1:1 transitions!
             sceneManager.attachToDiorama()
             sceneManager.applyDioramaTransform()
 
@@ -51,7 +52,7 @@ struct DioramaView: View {
             content.add(windowRig.workspaceRoot)
 
             windowRig.statusBarRoot.removeFromParent()
-            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.36, 0.14)
+            windowRig.statusBarRoot.position = SIMD3<Float>(0, 0.44, 0.10)
             content.add(windowRig.statusBarRoot)
 
             windowRig.sync(
@@ -59,7 +60,7 @@ struct DioramaView: View {
                 attachments: attachments,
                 sceneManager: sceneManager,
                 isImmersive: false,
-                orbitHandlePosition: SIMD3<Float>(0, -0.26, 0.10),
+                orbitHandlePosition: SIMD3<Float>(0, -0.36, 0.26),
                 force: true
             )
 
@@ -115,7 +116,7 @@ struct DioramaView: View {
                 }
             }
         } update: { _, attachments in
-            if !sceneManager.isImmersiveOpen {
+            if !sceneManager.isImmersiveOpen && !sceneManager.isTransitioningSpace {
                 sceneManager.attachToDiorama()
             }
             if let sun = rs.tabletopSun {
@@ -126,7 +127,7 @@ struct DioramaView: View {
                 attachments: attachments,
                 sceneManager: sceneManager,
                 isImmersive: false,
-                orbitHandlePosition: SIMD3<Float>(0, -0.26, 0.10)
+                orbitHandlePosition: SIMD3<Float>(0, -0.36, 0.26)
             )
         } attachments: {
             ForEach(wm.visibleWindows) { win in
@@ -144,13 +145,13 @@ struct DioramaView: View {
             sceneManager.isTabletopOpen = true
             sceneManager.isMixedTabletopMode = true
             sceneManager.dioramaContainer.isEnabled = true
+            wm.ensureTabletopStageActive()
             sceneManager.attachToDiorama()
             sceneManager.applyDioramaTransform()
             sceneManager.onToggleTabletopFullScale = nil
             sceneManager.onResetMixedTabletop = {
                 sceneManager.resetDioramaView()
             }
-            wm.setActiveMode(.tabletop)
             wm.onRecenterWorkspace = {
                 wm.resetWorkspaceAnchor(for: .tabletop)
             }
@@ -167,6 +168,10 @@ struct DioramaView: View {
                 if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
                     sceneManager.isControlHubOpenRequested = true
                     openWindow(id: "ControlHub")
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
+                    }
                 }
             }
             wm.onEnterImmersiveFromTabletop = {
@@ -175,24 +180,32 @@ struct DioramaView: View {
             if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
                 sceneManager.isControlHubOpenRequested = true
                 openWindow(id: "ControlHub")
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
+                }
             }
             bridge.onInspectResult = { result in
                 wm.applyLiveWailaUpdate(result)
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
-                let hasOpenDash = wm.visibleWindows.contains { $0.kind == .dashboards } || sceneManager.isCompanionWindowOpen
+                let hasOpenDash = wm.visibleWindows.contains { $0.kind == .dashboards }
+                    || sceneManager.isCompanionWindowOpen
+                    || dashboardStore.hasActiveAlertBeaconRules
                 if hasOpenDash {
                     dashboardStore.recordTelemetry(tick, alertCount: sceneManager.alertBeacons.count)
-                    let assigned = dashboardStore.allAssignedBlockCoords
+                    let assigned = dashboardStore.allAssignedBlockCoordsForPoll(currentDim: sceneManager.currentDimension)
                     if !assigned.isEmpty {
                         bridge.sendWidgetPoll(coords: assigned)
                     }
+                    dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
                 }
                 wm.pollNextLiveWaila(using: bridge)
             }
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
+                sceneManager.updateWidgetAlertBeacons(dashboardStore.triggeredWidgetBeacons)
             }
             bridge.onSelfTestRequested = {
                 OnDeviceSelfTest.run(
@@ -204,6 +217,7 @@ struct DioramaView: View {
             }
             bridge.onValidateResult = { result in
                 wm.applyLiveWailaUpdate(result)
+                dashboardStore.recordBlockInspect(result)
             }
             bridge.onConnected = {
                 wm.validateLockedWindows(using: bridge)
@@ -214,6 +228,7 @@ struct DioramaView: View {
                     nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
                     dhEnabled: false
                 )
+                sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
             }
             if bridge.isConnected {
                 wm.validateLockedWindows(using: bridge)
@@ -417,24 +432,15 @@ struct DioramaView: View {
                                 (isFault ? Color.red : Color.orange).opacity(alertPulse ? 0.95 : 0.20),
                                 lineWidth: alertPulse ? 2.5 : 1.0
                             )
-                            .scaleEffect(alertPulse ? 1.05 : 1.0)
+                            .scaleEffect(1.0)
                     )
                     .hoverEffect(.highlight)
                     .help("Pause Follow, zoom 3D Desk Radar directly to \(topAlert.label), and inspect its live WAILA")
-                    .onAppear {
-                        alertPulse = false
-                        withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
-                            alertPulse = true
-                        }
-                    }
-                    .onDisappear {
-                        alertPulse = false
-                    }
                 }
 
                 Button {
                     if sceneManager.companionFollowPlayer {
-                        sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
+                        sceneManager.companionFollowPlayer = false
                     } else {
                         sceneManager.companionFollowPlayer = true
                         sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
@@ -498,6 +504,26 @@ struct DioramaView: View {
                 .help("Automatically peel roofs & surface terrain above your player Y")
 
                 Button {
+                    sceneManager.tabletopCompactUnderground.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: sceneManager.tabletopCompactUnderground ? "square.split.bottomrightquarter" : "cube.fill")
+                        Text(sceneManager.tabletopCompactUnderground ? "Surface" : "Full Caves")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 40)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(sceneManager.tabletopCompactUnderground ? Color.gray.opacity(0.32) : Color.orange)
+                .hoverEffect(.highlight)
+                .help("Toggle Compact Underground (clean surface cutaway) vs Full Underground caves")
+
+                Button {
                     sceneManager.companionDeskTiltEnabled.toggle()
                 } label: {
                     HStack(spacing: 4) {
@@ -557,6 +583,10 @@ struct DioramaView: View {
                     } else if !sceneManager.isControlHubOpenRequested {
                         sceneManager.isControlHubOpenRequested = true
                         openWindow(id: "ControlHub")
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.5))
+                            if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
+                        }
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -591,6 +621,7 @@ struct DioramaView: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(Color.indigo)
+                .disabled(sceneManager.isTransitioningSpace)
                 .hoverEffect(.highlight)
             }
             .padding(.horizontal, 10)

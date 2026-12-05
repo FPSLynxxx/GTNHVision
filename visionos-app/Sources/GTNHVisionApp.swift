@@ -21,7 +21,7 @@ struct GTNHVisionApp: App {
                 .environmentObject(dashboardStore)
         }
         .windowStyle(.volumetric)
-        .defaultSize(width: 1.35, height: 0.95, depth: 0.90, in: .meters)
+        .defaultSize(width: 1.64, height: 1.08, depth: 1.00, in: .meters)
 
         // 2. Native visionOS (XROS) 2D Main Settings & Control Hub (`WindowGroup(id: "ControlHub")`):
         //    Uses authentic visionOS system glass, leading + bottom ornaments, and room-scale placement.

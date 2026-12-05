@@ -16,6 +16,7 @@ struct ClientPerfSnapshot: Codable, Equatable {
     let mode: String
     let xrayFilter: String
     let maxY: Int
+    let thermalState: String
 }
 
 @MainActor
@@ -24,6 +25,7 @@ final class PerfProfiler: ObservableObject {
     @Published var avgFrameMs: Double = 0
     @Published var p95FrameMs: Double = 0
     @Published var rssMB: Double = 0
+    @Published var thermalState: String = "nominal"
 
     private var frameSamplesMs: [Double] = []
     private var lastPublishTime: TimeInterval = 0
@@ -100,11 +102,13 @@ final class PerfProfiler: ObservableObject {
         frameSamplesMs.removeAll(keepingCapacity: true)
 
         let memMB = Self.currentRssMB()
+        let therm = Self.currentThermalStateString()
 
         if abs(fps - computedFps) >= 0.2 { fps = computedFps }
         if abs(avgFrameMs - avgMs) >= 0.1 { avgFrameMs = avgMs }
         if abs(p95FrameMs - p95Ms) >= 0.1 { p95FrameMs = p95Ms }
         if abs(rssMB - memMB) >= 0.5 { rssMB = memMB }
+        if thermalState != therm { thermalState = therm }
 
         let snap = ClientPerfSnapshot(
             timestampMs: Int64(Date().timeIntervalSince1970 * 1000.0),
@@ -118,9 +122,20 @@ final class PerfProfiler: ObservableObject {
             pendingMeshes: pendingMeshes,
             mode: isImmersive ? "immersive" : "diorama",
             xrayFilter: xrayFilter,
-            maxY: maxY
+            maxY: maxY,
+            thermalState: therm
         )
         onSnapshot?(snap)
+    }
+
+    private static func currentThermalStateString() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
     }
 
     private static func currentRssMB() -> Double {

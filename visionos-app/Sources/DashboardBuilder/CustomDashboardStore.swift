@@ -26,6 +26,7 @@ final class CustomDashboardStore: ObservableObject {
     private let maxBlockSnapshots = 64
     private let ephemeral: Bool
     private var lastObservedDimension: Int32? = nil
+    private var wailaThumbPollCursor: Int = 0
 
     init(ephemeral: Bool = false) {
         self.ephemeral = ephemeral
@@ -45,6 +46,58 @@ final class CustomDashboardStore: ObservableObject {
     func clearLiveCaches() {
         polledBlockMetrics.removeAll()
         blockSnapshots.removeAll()
+        rateSamples.removeAll()
+        triggeredWidgetBeacons.removeAll()
+    }
+
+    var hasActiveAlertBeaconRules: Bool {
+        dashboards.contains { dash in
+            dash.widgets.contains { $0.threshold?.spawn3DBeacon == true }
+        }
+    }
+
+    /// Dimension-filtered poll list so Overworld coordinates are never polled while the player is in the Nether/End.
+    func allAssignedBlockCoordsForPoll(currentDim: Int32) -> [(x: Int, y: Int, z: Int, dim: Int32?)] {
+        var seen = Set<String>()
+        var out: [(x: Int, y: Int, z: Int, dim: Int32?)] = []
+        for dash in dashboards {
+            for widget in dash.widgets {
+                for c in widget.source.allBoundCoordsWithDim {
+                    if let d = c.dim, d != currentDim { continue }
+                    let k = "\(c.x),\(c.y),\(c.z)"
+                    if seen.insert(k).inserted {
+                        out.append(c)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Gently refreshes `.wailaSnapshot` dashboard thumbnails round-robin so cached WAILA PNGs stay live and never spin forever!
+    func pollNextWailaThumbnail(using bridge: BridgeClient, currentDim: Int32) {
+        guard bridge.isConnected else { return }
+        var targets: [(x: Int, y: Int, z: Int, name: String)] = []
+        var seen = Set<String>()
+        for dash in dashboards {
+            for w in dash.widgets {
+                if case .wailaSnapshot(let x, let y, let z, let blockName) = w.source {
+                    let k = "\(x),\(y),\(z)"
+                    if seen.insert(k).inserted {
+                        targets.append((x, y, z, blockName))
+                    }
+                }
+            }
+        }
+        guard !targets.isEmpty else { return }
+        let t = targets[wailaThumbPollCursor % targets.count]
+        wailaThumbPollCursor &+= 1
+        bridge.sendValidateRequest(
+            validateId: "dash_waila_\(t.x),\(t.y),\(t.z)",
+            x: t.x, y: t.y, z: t.z,
+            expectedName: t.name,
+            liveRefresh: true
+        )
     }
 
     var activeDashboard: CustomDashboardSpec? {
@@ -111,12 +164,15 @@ final class CustomDashboardStore: ObservableObject {
         let now = Date()
         for m in metrics {
             polledBlockMetrics[m.coordKey] = m
-            // Update Recent Blocks metadata if this block is already in the tray (e.g., drawer slot names!)
+            // Update Recent Blocks metadata if this block is already in the tray (e.g., drawer slot names indexed by slot 0..3!)
             if let rIdx = recentInspectedBlocks.firstIndex(where: { $0.id == m.coordKey }) {
                 if let slots = m.drawerSlots, !slots.isEmpty {
-                    recentInspectedBlocks[rIdx].drawerSlotNames = slots.map {
-                        $0.itemName.isEmpty ? "Slot \($0.slot)" : $0.itemName
+                    let maxSlot = slots.map(\.slot).max() ?? 0
+                    var mapped = Array(repeating: "", count: max(slots.count, maxSlot + 1))
+                    for s in slots where s.slot >= 0 && s.slot < mapped.count {
+                        mapped[s.slot] = s.itemName.isEmpty ? "Slot \(s.slot)" : s.itemName
                     }
+                    recentInspectedBlocks[rIdx].drawerSlotNames = mapped
                     recentInspectedBlocks[rIdx].category = .item
                 } else if (m.fluidCapacity ?? 0) > 0 {
                     recentInspectedBlocks[rIdx].category = .fluid
@@ -165,10 +221,23 @@ final class CustomDashboardStore: ObservableObject {
 
         // Remember in Recent Inspected Blocks Tray (up to 16 entries, newest first)
         let cat = Self.inferCategory(from: result, polled: polledBlockMetrics[key])
-        let slotNames = polledBlockMetrics[key]?.drawerSlots?.map { $0.itemName.isEmpty ? "Slot \($0.slot)" : $0.itemName } ?? []
+        let slotNames: [String] = {
+            guard let slots = polledBlockMetrics[key]?.drawerSlots, !slots.isEmpty else { return [] }
+            let maxSlot = slots.map(\.slot).max() ?? 0
+            var mapped = Array(repeating: "", count: max(slots.count, maxSlot + 1))
+            for s in slots where s.slot >= 0 && s.slot < mapped.count {
+                mapped[s.slot] = s.itemName.isEmpty ? "Slot \(s.slot)" : s.itemName
+            }
+            return mapped
+        }()
         recentInspectedBlocks.removeAll { $0.id == key }
         recentInspectedBlocks.insert(
-            RecentBlockEntry(x: result.x, y: result.y, z: result.z, name: result.name, category: cat, drawerSlotNames: slotNames),
+            RecentBlockEntry(
+                x: result.x, y: result.y, z: result.z,
+                name: result.name, category: cat,
+                drawerSlotNames: slotNames,
+                dim: lastObservedDimension
+            ),
             at: 0
         )
         if recentInspectedBlocks.count > 16 {
@@ -299,74 +368,98 @@ final class CustomDashboardStore: ObservableObject {
             let snap = blockSnapshots[key]
             let displayName = (m?.name.isEmpty == false ? m!.name : nil) ?? snap?.name ?? blockName
 
+            func applySingleBlockAnalytics(
+                primary: String,
+                secondary: String,
+                pct: Double?,
+                defaultColor: Color,
+                unit: String,
+                explicitRatePerSec: Double? = nil
+            ) -> DashboardWidgetReading {
+                let alarm = pct.flatMap { p in widget.threshold.flatMap { Self.evaluateThreshold(percent: p, rule: $0) } }
+                let col: Color = alarm == .critical ? Color.red : (alarm == .warn ? Color.orange : defaultColor)
+                let (rateText, runwayText) = unit.isEmpty
+                    ? (nil, nil)
+                    : computeRateAndRunway(widgetId: widget.id, unit: unit, explicitRatePerSec: explicitRatePerSec)
+                return DashboardWidgetReading(
+                    primaryText: widget.kind == .runway ? (runwayText ?? primary) : primary,
+                    secondaryText: secondary,
+                    progressRatio: pct.map { min(max($0 / 100.0, 0.0), 1.0) },
+                    accentColor: col,
+                    history: hist,
+                    boundCoords: (x, y, z),
+                    rateText: rateText,
+                    runwayText: runwayText,
+                    alarmSeverity: alarm
+                )
+            }
+
             switch field {
             case .energyCharge:
                 if let pct = m?.euPercent, let st = m?.euStored, let cap = m?.euCapacity {
                     let col: Color = pct < 15 ? Color.red : (pct < 40 ? Color.orange : widget.accent.color)
-                    return DashboardWidgetReading(
-                        primaryText: String(format: "%.1f%%", pct),
-                        secondaryText: "\(st) / \(cap)",
-                        progressRatio: min(max(pct / 100.0, 0.0), 1.0),
-                        accentColor: col,
-                        history: hist,
-                        boundCoords: (x, y, z)
+                    return applySingleBlockAnalytics(
+                        primary: String(format: "%.1f%%", pct),
+                        secondary: "\(st) / \(cap)",
+                        pct: pct,
+                        defaultColor: col,
+                        unit: "EU",
+                        explicitRatePerSec: m?.euRateNum.map { $0 * 20.0 }
                     )
                 }
-                return DashboardWidgetReading(
-                    primaryText: "—",
-                    secondaryText: "\(displayName) (\(x), \(y), \(z))",
-                    progressRatio: 0.0,
-                    accentColor: Color.secondary,
-                    history: hist,
-                    boundCoords: (x, y, z)
+                let stHint = (m?.status.isEmpty == false && m!.status != "Idle" && m!.status != "Running")
+                    ? m!.status : "\(displayName) (\(x), \(y), \(z))"
+                return applySingleBlockAnalytics(
+                    primary: "—",
+                    secondary: stHint,
+                    pct: nil,
+                    defaultColor: Color.secondary,
+                    unit: ""
                 )
 
             case .energyRate:
                 let rate = (m?.euRate?.isEmpty == false ? m!.euRate! : nil) ?? snap?.euText ?? "0 EU/t"
                 let col: Color = rate.hasPrefix("-") ? Color.orange : widget.accent.color
-                return DashboardWidgetReading(
-                    primaryText: rate,
-                    secondaryText: displayName,
-                    progressRatio: nil,
-                    accentColor: col,
-                    history: hist,
-                    boundCoords: (x, y, z)
+                return applySingleBlockAnalytics(
+                    primary: rate,
+                    secondary: displayName,
+                    pct: nil,
+                    defaultColor: col,
+                    unit: ""
                 )
 
             case .fluidLevel:
                 if let pct = m?.fluidPercent, let st = m?.fluidStored, let cap = m?.fluidCapacity, cap > 0 {
                     let fn = (m?.fluidName?.isEmpty == false) ? m!.fluidName! : "Empty"
                     let col: Color = pct < 12 ? Color.red : (pct < 35 ? Color.orange : widget.accent.color)
-                    return DashboardWidgetReading(
-                        primaryText: String(format: "%.1f%%", pct),
-                        secondaryText: "\(Self.formatCompactLiters(st)) / \(Self.formatCompactLiters(cap)) \(fn)",
-                        progressRatio: min(max(pct / 100.0, 0.0), 1.0),
-                        accentColor: col,
-                        history: hist,
-                        boundCoords: (x, y, z)
+                    return applySingleBlockAnalytics(
+                        primary: String(format: "%.1f%%", pct),
+                        secondary: "\(Self.formatCompactLiters(st)) / \(Self.formatCompactLiters(cap)) \(fn)",
+                        pct: pct,
+                        defaultColor: col,
+                        unit: "L"
                     )
                 }
-                return DashboardWidgetReading(
-                    primaryText: "—",
-                    secondaryText: "\(displayName) (\(x), \(y), \(z))",
-                    progressRatio: 0.0,
-                    accentColor: Color.secondary,
-                    history: hist,
-                    boundCoords: (x, y, z)
+                return applySingleBlockAnalytics(
+                    primary: "—",
+                    secondary: "\(displayName) (\(x), \(y), \(z))",
+                    pct: nil,
+                    defaultColor: Color.secondary,
+                    unit: ""
                 )
 
             case .machineProgress:
-                let prog = Double(m?.progress ?? snap?.progress ?? 0.0)
+                let snapProg: Float? = (snap?.progress ?? -1) >= 0 ? snap?.progress : nil
+                let prog = max(0.0, min(1.0, Double(m?.progress ?? snapProg ?? 0.0)))
                 let pText = (m?.progressText?.isEmpty == false ? m!.progressText! : nil)
                     ?? (snap?.progressText.isEmpty == false ? snap!.progressText : nil)
                     ?? String(format: "%.0f%%", prog * 100.0)
-                return DashboardWidgetReading(
-                    primaryText: pText,
-                    secondaryText: displayName,
-                    progressRatio: min(max(prog, 0.0), 1.0),
-                    accentColor: widget.accent.color,
-                    history: hist,
-                    boundCoords: (x, y, z)
+                return applySingleBlockAnalytics(
+                    primary: pText,
+                    secondary: displayName,
+                    pct: prog * 100.0,
+                    defaultColor: widget.accent.color,
+                    unit: ""
                 )
 
             case .machineStatus:
@@ -375,36 +468,33 @@ final class CustomDashboardStore: ObservableObject {
                 let col: Color = (low.contains("fail") || low.contains("error") || low.contains("incomplete") || low.contains("muffler"))
                     ? Color.red
                     : (low.contains("maint") ? Color.orange : (low.contains("run") ? Color.green : Color.secondary))
-                return DashboardWidgetReading(
-                    primaryText: st,
-                    secondaryText: displayName,
-                    progressRatio: nil,
-                    accentColor: col,
-                    history: hist,
-                    boundCoords: (x, y, z)
+                return applySingleBlockAnalytics(
+                    primary: st,
+                    secondary: displayName,
+                    pct: nil,
+                    defaultColor: col,
+                    unit: ""
                 )
 
             case .storageCount:
                 if let cnt = m?.itemCount {
                     let cap = m?.itemCapacity ?? 0
-                    let ratio: Double? = cap > 0 ? min(max(Double(cnt) / Double(cap), 0.0), 1.0) : nil
+                    let pctVal: Double? = cap > 0 ? min(max((Double(cnt) / Double(cap)) * 100.0, 0.0), 100.0) : nil
                     let itemLbl = (m?.itemName?.isEmpty == false) ? m!.itemName! : displayName
-                    return DashboardWidgetReading(
-                        primaryText: "\(cnt)",
-                        secondaryText: cap > 0 ? "\(itemLbl) (max \(cap))" : itemLbl,
-                        progressRatio: ratio,
-                        accentColor: widget.accent.color,
-                        history: hist,
-                        boundCoords: (x, y, z)
+                    return applySingleBlockAnalytics(
+                        primary: "\(cnt)",
+                        secondary: cap > 0 ? "\(itemLbl) (max \(cap))" : itemLbl,
+                        pct: pctVal,
+                        defaultColor: widget.accent.color,
+                        unit: "items"
                     )
                 }
-                return DashboardWidgetReading(
-                    primaryText: "—",
-                    secondaryText: displayName,
-                    progressRatio: nil,
-                    accentColor: Color.secondary,
-                    history: hist,
-                    boundCoords: (x, y, z)
+                return applySingleBlockAnalytics(
+                    primary: "—",
+                    secondary: displayName,
+                    pct: nil,
+                    defaultColor: Color.secondary,
+                    unit: ""
                 )
             }
 
@@ -448,10 +538,11 @@ final class CustomDashboardStore: ObservableObject {
         case .wailaSnapshot(let x, let y, let z, let blockName):
             let key = "\(x),\(y),\(z)"
             let snap = blockSnapshots[key]
+            let validProg: Double? = snap.flatMap { $0.progress >= 0 ? min(max(Double($0.progress), 0.0), 1.0) : nil }
             return DashboardWidgetReading(
                 primaryText: snap?.name ?? blockName,
                 secondaryText: snap?.status ?? "(\(x), \(y), \(z))",
-                progressRatio: snap.map { Double($0.progress) },
+                progressRatio: validProg,
                 accentColor: widget.accent.color,
                 history: hist,
                 boundCoords: (x, y, z),
@@ -539,20 +630,28 @@ final class CustomDashboardStore: ObservableObject {
         }
 
         let pct: Double? = {
-            if capTotal > 0 { return min(max((storedTotal / capTotal) * 100.0, 0), 100) }
             if !values.isEmpty && (field == .energyCharge || field == .fluidLevel || field == .machineProgress) {
                 switch op {
-                case .sum, .average: return values.reduce(0, +) / Double(values.count)
-                case .min: return values.min()
-                case .max: return values.max()
+                case .sum:
+                    if capTotal > 0 { return min(max((storedTotal / capTotal) * 100.0, 0), 100) }
+                    return values.reduce(0, +) / Double(values.count)
+                case .average:
+                    return values.reduce(0, +) / Double(values.count)
+                case .min:
+                    return values.min()
+                case .max:
+                    return values.max()
                 }
             }
+            if capTotal > 0 { return min(max((storedTotal / capTotal) * 100.0, 0), 100) }
             return nil
         }()
 
         let alarm = pct.flatMap { p in widget.threshold.flatMap { Self.evaluateThreshold(percent: p, rule: $0) } }
         let color: Color = alarm == .critical ? Color.red : (alarm == .warn ? Color.orange : widget.accent.color)
-        let (rateText, runwayText) = computeRateAndRunway(widgetId: widget.id, unit: sampleUnit, explicitRatePerSec: field == .energyCharge ? rateTotal * 20.0 : nil)
+        let (rateText, runwayText) = (field == .energyRate || field == .machineStatus || field == .machineProgress)
+            ? (nil, nil)
+            : computeRateAndRunway(widgetId: widget.id, unit: sampleUnit, explicitRatePerSec: field == .energyCharge ? rateTotal * 20.0 : nil)
 
         let primary: String
         let secondary: String
@@ -576,8 +675,10 @@ final class CustomDashboardStore: ObservableObject {
         case .fluidLevel:
             primary = pct.map { String(format: "%.1f%%", $0) } ?? "—"
             let fn = labelHint.isEmpty ? "Fluid" : labelHint
+            let safeStored = storedTotal.isFinite ? Int64(clamping: Int64(min(max(storedTotal, 0), Double(Int64.max - 1024)))) : 0
+            let safeCap = capTotal.isFinite ? Int64(clamping: Int64(min(max(capTotal, 0), Double(Int64.max - 1024)))) : 0
             secondary = capTotal > 0
-                ? "\(Self.formatCompactLiters(Int64(storedTotal))) / \(Self.formatCompactLiters(Int64(capTotal))) \(fn)"
+                ? "\(Self.formatCompactLiters(safeStored)) / \(Self.formatCompactLiters(safeCap)) \(fn)"
                 : "\(blocks.count) tanks"
         case .storageCount:
             let aggVal: Double = {
@@ -636,25 +737,45 @@ final class CustomDashboardStore: ObservableObject {
             case .machineStatus:
                 return nil
             }
-        case .multiBlockAggregate(let blocks, let field, _):
+        case .multiBlockAggregate(let blocks, let field, let op):
             var st: Double = 0, cap: Double = 0
+            var pcts: [Double] = []
             for b in blocks {
                 guard let m = polledBlockMetrics[b.coordKey] else { continue }
                 switch field {
-                case .energyCharge: st += (m.euStoredNum ?? 0); cap += (m.euCapacityNum ?? 0)
-                case .energyRate: st += (m.euRateNum ?? 0)
-                case .fluidLevel: st += Double(m.fluidStored ?? 0); cap += Double(m.fluidCapacity ?? 0)
+                case .energyCharge:
+                    st += (m.euStoredNum ?? 0); cap += (m.euCapacityNum ?? 0)
+                    if let p = m.euPercent { pcts.append(p) }
+                case .energyRate:
+                    st += (m.euRateNum ?? 0)
+                case .fluidLevel:
+                    st += Double(m.fluidStored ?? 0); cap += Double(m.fluidCapacity ?? 0)
+                    if let p = m.fluidPercent { pcts.append(p) }
                 case .storageCount:
                     if let s = b.slot, let ds = m.drawerSlots?.first(where: { $0.slot == s }) {
                         st += Double(ds.itemCount); cap += Double(ds.itemCapacity)
+                        if ds.itemCapacity > 0 { pcts.append((Double(ds.itemCount) / Double(ds.itemCapacity)) * 100.0) }
                     } else {
                         st += Double(m.itemCount ?? 0); cap += Double(m.itemCapacity ?? 0)
+                        if let c = m.itemCapacity, c > 0 { pcts.append((Double(m.itemCount ?? 0) / Double(c)) * 100.0) }
                     }
-                case .machineProgress: st += Double(m.progress ?? 0) * 100.0; cap += 100.0
+                case .machineProgress:
+                    let p = max(0.0, Double(m.progress ?? 0)) * 100.0
+                    st += p; cap += 100.0; pcts.append(p)
                 case .machineStatus: break
                 }
             }
-            let pct = cap > 0 ? min(max((st / cap) * 100.0, 0), 100) : nil
+            let pct: Double? = {
+                if !pcts.isEmpty {
+                    switch op {
+                    case .sum: return cap > 0 ? min(max((st / cap) * 100.0, 0), 100) : pcts.reduce(0, +) / Double(pcts.count)
+                    case .average: return pcts.reduce(0, +) / Double(pcts.count)
+                    case .min: return pcts.min()
+                    case .max: return pcts.max()
+                    }
+                }
+                return cap > 0 ? min(max((st / cap) * 100.0, 0), 100) : nil
+            }()
             return (pct ?? st, st, cap, pct)
         default:
             return nil
@@ -705,6 +826,9 @@ final class CustomDashboardStore: ObservableObject {
     private static func formatCompactNumber(_ v: Double) -> String {
         let a = abs(v)
         let s = v < 0 ? "-" : ""
+        if a >= 1e18 { return String(format: "%@%.2fE", s, a / 1e18) }
+        if a >= 1e15 { return String(format: "%@%.2fP", s, a / 1e15) }
+        if a >= 1e12 { return String(format: "%@%.2fT", s, a / 1e12) }
         if a >= 1_000_000_000 { return String(format: "%@%.2fG", s, a / 1_000_000_000) }
         if a >= 1_000_000 { return String(format: "%@%.2fM", s, a / 1_000_000) }
         if a >= 1_000 { return String(format: "%@%.1fk", s, a / 1_000) }
@@ -720,7 +844,7 @@ final class CustomDashboardStore: ObservableObject {
 
     private static func formatCompactLiters(_ liters: Int64) -> String {
         let d = Double(liters)
-        if d >= 1_000_000_000 { return String(format: "%.2fB L", d / 1_000_000_000) }
+        if d >= 1_000_000_000 { return String(format: "%.2fG L", d / 1_000_000_000) }
         if d >= 1_000_000 { return String(format: "%.2fM L", d / 1_000_000) }
         if d >= 1_000 { return String(format: "%.1fk L", d / 1_000) }
         return "\(liters) L"
@@ -759,6 +883,7 @@ final class CustomDashboardStore: ObservableObject {
         if let removed = dashboards.first(where: { $0.id == id }) {
             for w in removed.widgets {
                 histories.removeValue(forKey: w.id)
+                rateSamples.removeValue(forKey: w.id)
             }
         }
         dashboards.removeAll { $0.id == id }
@@ -780,6 +905,7 @@ final class CustomDashboardStore: ObservableObject {
         let old = dashboards[dIdx].widgets[wIdx]
         if old.source != widget.source || old.kind != widget.kind {
             histories.removeValue(forKey: widget.id)
+            rateSamples.removeValue(forKey: widget.id)
         }
         dashboards[dIdx].widgets[wIdx] = widget
         save()
@@ -789,6 +915,7 @@ final class CustomDashboardStore: ObservableObject {
         guard let dIdx = dashboards.firstIndex(where: { $0.id == dashboardId }) else { return }
         dashboards[dIdx].widgets.removeAll { $0.id == widgetId }
         histories.removeValue(forKey: widgetId)
+        rateSamples.removeValue(forKey: widgetId)
         save()
     }
 

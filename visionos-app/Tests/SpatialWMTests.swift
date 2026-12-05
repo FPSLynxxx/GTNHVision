@@ -27,7 +27,7 @@ final class SpatialWMTests: XCTestCase {
 
         store.minimize(id: waila.id)
         XCTAssertTrue(store.window(id: waila.id)?.isMinimized == true)
-        XCTAssertTrue(store.visibleWindows.isEmpty)
+        XCTAssertFalse(store.visibleWindows.contains { $0.id == waila.id })
 
         store.restore(id: waila.id)
         XCTAssertFalse(store.window(id: waila.id)?.isMinimized == true)
@@ -41,13 +41,13 @@ final class SpatialWMTests: XCTestCase {
         XCTAssertTrue(store.redo())
         XCTAssertEqual(store.window(id: waila.id)?.displayTitle, "EBF Monitor")
 
-        // Unlimited pop-out windows & general duplication
+        // Unlimited pop-out windows & general duplication (tabletop is open by default + waila + pop1 + pop2 + dup = 5)
         let pop1 = store.popOut(kind: .alerts, title: "Alert Feed A")
         let pop2 = store.popOut(kind: .alerts, title: "Alert Feed B")
         XCTAssertNotEqual(pop1.id, pop2.id)
         let dup = store.duplicateWindow(id: pop1.id)
         XCTAssertNotNil(dup)
-        XCTAssertEqual(store.openWindows.count, 4)
+        XCTAssertEqual(store.openWindows.count, 5)
 
         // Z-order focusing
         store.focus(id: waila.id)
@@ -58,7 +58,7 @@ final class SpatialWMTests: XCTestCase {
         store.hideAll()
         XCTAssertTrue(store.visibleWindows.isEmpty)
         store.showAll()
-        XCTAssertEqual(store.visibleWindows.count, 4)
+        XCTAssertEqual(store.visibleWindows.count, 5)
     }
 
     func testDuplicateAndLockWailaLiveAutoUpdatesAndPngCache() {
@@ -92,6 +92,7 @@ final class SpatialWMTests: XCTestCase {
 
     func testMagneticSnapAdjustmentAvoidOverlapWhileDockedAndSubtreeMove() {
         let store = WMStore(ephemeral: true)
+        store.close(.tabletop)
         let root = store.popOut(kind: .waila, title: "Root", near: SIMD3<Float>(0, 0.10, 0))
         let child = store.popOut(kind: .alerts, title: "Child", near: SIMD3<Float>(0.80, 0.10, 0))
 
@@ -334,11 +335,75 @@ final class SpatialWMTests: XCTestCase {
         XCTAssertEqual(dashStore.triggeredWidgetBeacons.count, 1)
         XCTAssertEqual(dashStore.triggeredWidgetBeacons.first?.label, "Diesel Fuel Tank")
         // Option A Tabletop stage lives inside SpatialWM: open by default in Tabletop, auto-hidden in 1:1 Space!
+        let store = WMStore(ephemeral: true)
         XCTAssertTrue(store.window(id: WMWindowKind.tabletop.id)?.isOpen == true)
         XCTAssertTrue(store.visibleWindows.contains { $0.kind == .tabletop })
         store.setActiveMode(.immersive)
         XCTAssertFalse(store.visibleWindows.contains { $0.kind == .tabletop })
         store.setActiveMode(.tabletop)
         XCTAssertTrue(store.visibleWindows.contains { $0.kind == .tabletop })
+    }
+
+    func testWave123TabletopNonOverlappingDefaultsCompactUndergroundAndQualityTiers() {
+        // 1. 4-tier DH quality presets with thermal warning strictly on uncapped Extreme 8x8
+        XCTAssertEqual(DhQualityPreset.allCases.count, 4)
+        XCTAssertFalse(DhQualityPreset.fast.isThermalWarningTier)
+        XCTAssertFalse(DhQualityPreset.ultra.isThermalWarningTier)
+        XCTAssertFalse(DhQualityPreset.maxCapped.isThermalWarningTier)
+        XCTAssertTrue(DhQualityPreset.extreme8x8.isThermalWarningTier)
+
+        // 2. Tabletop default spawn positions stay inside TabletopVolume and never overlap
+        let store = WMStore(ephemeral: true)
+        store.ensureTabletopStageActive()
+        XCTAssertNil(store.duplicateWindow(id: WMWindowKind.tabletop.id), ".tabletop must never be duplicated")
+
+        let waila = store.open(.waila)
+        let alerts = store.open(.alerts)
+        let env = store.open(.environment)
+        let dash = store.open(.dashboards)
+        let opened = [waila.id, alerts.id, env.id, dash.id].compactMap { store.window(id: $0) }
+        XCTAssertEqual(opened.count, 4)
+        for w in opened {
+            let absPos = WMLayoutEngine.defaultTabletopAnchor + w.position
+            let half = w.halfSizeMeters(globalScale: store.globalUIScale)
+            XCTAssertLessThanOrEqual(abs(absPos.x) + half.x, WMLayoutEngine.tabletopVolumeHalfExtents.x + 0.05)
+            XCTAssertLessThanOrEqual(abs(absPos.y) + half.y, WMLayoutEngine.tabletopVolumeHalfExtents.y + 0.05)
+        }
+        for i in 0..<opened.count {
+            for j in (i + 1)..<opened.count {
+                let a = opened[i]
+                let b = opened[j]
+                let boxA = WMLayoutEngine.PanelBox(id: a.id, center: a.position, halfW: a.widthMeters() * 0.5, halfH: a.heightMeters() * 0.5)
+                let boxB = WMLayoutEngine.PanelBox(id: b.id, center: b.position, halfW: b.widthMeters() * 0.5, halfH: b.heightMeters() * 0.5)
+                XCTAssertFalse(WMLayoutEngine.boxesOverlap(boxA, boxB, marginX: 0.0, marginY: 0.0), "\(a.kind) overlapped \(b.kind)")
+            }
+        }
+
+        // 3. Tabletop compact underground defaults to true
+        let sm = SceneManager()
+        XCTAssertTrue(sm.tabletopCompactUnderground)
+
+        // 4. Single worldBlock supports threshold alarms & dim-filtered polling
+        let dashStore = CustomDashboardStore(ephemeral: true)
+        let custom = dashStore.createBlankDashboard(title: "Steam Tank Check")
+        let tankRef = BoundBlockRef(x: -244, y: 67, z: 143, blockName: "Iron Tank Wall", slot: nil, dim: 0)
+        let netherRef = BoundBlockRef(x: 12, y: 40, z: 12, blockName: "Lava Tank", slot: nil, dim: -1)
+        dashStore.addWidget(to: custom.id, widget: DashboardWidget(
+            kind: .progressBar,
+            label: "Steam Tank",
+            accent: .cyan,
+            source: .worldBlock(x: -244, y: 67, z: 143, blockName: "Iron Tank Wall", field: .fluidLevel),
+            threshold: DashboardThresholdRule(comparator: .below, thresholdPercent: 60.0, severity: .warn, spawn3DBeacon: true)
+        ))
+        dashStore.addWidget(to: custom.id, widget: DashboardWidget(
+            kind: .metricText,
+            label: "Nether Lava",
+            accent: .amber,
+            source: .multiBlockAggregate(blocks: [tankRef, netherRef], field: .fluidLevel, op: .sum)
+        ))
+        XCTAssertTrue(dashStore.hasActiveAlertBeaconRules)
+        let overworldPolls = dashStore.allAssignedBlockCoordsForPoll(currentDim: 0)
+        XCTAssertEqual(overworldPolls.count, 1)
+        XCTAssertEqual(overworldPolls.first?.x, -244)
     }
 }

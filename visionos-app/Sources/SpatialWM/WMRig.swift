@@ -52,7 +52,9 @@ final class WMRig {
 
     // Real-time anti-occlusion depth-clearance state (1:1 Space: pulls windows smoothly in front of walls/machines
     // while preserving exact apparent angular size — ZERO Early-Z penalty on the 3D Minecraft world!)
-    private var occlusionCheckAccum: Float = 0.05
+    private var occlusionCheckAccum: Float = 0.08
+    private var lastOcclusionHeadPos: SIMD3<Float> = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+    private var lastOcclusionLayoutVersion: Int = -1
     private var targetOcclusionFactor: [String: Float] = [:]
     private var currentOcclusionFactor: [String: Float] = [:]
 
@@ -85,8 +87,14 @@ final class WMRig {
     private static let resizeMesh = MeshResource.generateBox(size: SIMD3<Float>(1, 0.36, 0.36), cornerRadius: 0.16)
     private static let tetherRodMesh = MeshResource.generateCylinder(height: 1.0, radius: 0.5)
     private static let tetherDotMesh = MeshResource.generateSphere(radius: 0.5)
-    private static let grabCollision = CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(1.18, 3.2, 3.0))])
-    private static let resizeCollision = CollisionComponent(shapes: [.generateSphere(radius: 2.0)])
+    private static let grabCollision = CollisionComponent(
+        shapes: [.generateBox(size: SIMD3<Float>(1.18, 3.2, 3.0))],
+        filter: CollisionFilter(group: SceneManager.uiCollisionGroup, mask: .all)
+    )
+    private static let resizeCollision = CollisionComponent(
+        shapes: [.generateSphere(radius: 2.0)],
+        filter: CollisionFilter(group: SceneManager.uiCollisionGroup, mask: .all)
+    )
 
     private let grabMat: UnlitMaterial = {
         var m = UnlitMaterial(color: UIColor(red: 0.88, green: 0.92, blue: 1.0, alpha: 1.0))
@@ -255,7 +263,9 @@ final class WMRig {
         }
 
         let needsTabletopPinTrack = !isImmersive && store.hasWorldPinnedWindows
-        if !force && !needsTabletopPinTrack && lastSyncedVersion == store.layoutVersion
+        let tabletopShouldRender = !isImmersive && !store.areAllHidden && (store.windows.first(where: { $0.kind == .tabletop })?.isVisibleInSpace ?? false)
+        let tabletopDetached = tabletopShouldRender && (sceneManager.dioramaContainer.parent !== tabletopOffsetCompensator || !sceneManager.dioramaContainer.isEnabled)
+        if !force && !needsTabletopPinTrack && !tabletopDetached && lastSyncedVersion == store.layoutVersion
             && store.draggingWindowId == nil && store.resizingWindowId == nil {
             let missingAttachment = store.visibleWindows.contains {
                 windowAttachments[$0.id] == nil && attachments.entity(for: $0.id) != nil
@@ -328,10 +338,7 @@ final class WMRig {
             if let att = attachments.entity(for: win.id) {
                 if att.parent !== node { node.addChild(att) }
                 if win.kind == .tabletop && !isStatusBar {
-                    // Option A Floating Holographic Stage: sleek bottom control bar sits cleanly IN FRONT of the
-                    // miniature world so terrain never occludes the grab/action bar!
-                    let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
-                    att.position = SIMD3<Float>(0, -hh + barH * 0.5, 0.16)
+                    att.position = SIMD3<Float>(0, -0.265, 0.260)
                 } else {
                     att.position = .zero
                 }
@@ -356,10 +363,8 @@ final class WMRig {
                 if sceneManager.dioramaContainer.parent !== tabletopOffsetCompensator {
                     tabletopOffsetCompensator.addChild(sceneManager.dioramaContainer)
                 }
-                let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
                 let stageScale = Float(effScale)
-                // Keep 3D miniature world cleanly behind the floating UI arc plane so it never clips nearby windows
-                tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, -0.14)
+                tabletopStageHost.position = SIMD3<Float>(0, 0.06, -0.04)
                 tabletopStageHost.scale = SIMD3<Float>(repeating: stageScale)
                 tabletopStageHost.isEnabled = showHologram
                 sceneManager.dioramaContainer.isEnabled = showHologram
@@ -490,12 +495,11 @@ final class WMRig {
                 let curH = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter
                 windowAttachments[win.id]?.scale = SIMD3<Float>(s, s, 1.0)
                 if win.kind == .tabletop {
-                    let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
-                    windowAttachments[win.id]?.position = SIMD3<Float>(0, -curH * 0.5 + barH * 0.5, 0.16)
-                    tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, -0.14)
+                    windowAttachments[win.id]?.position = SIMD3<Float>(0, -0.265, 0.260)
+                    tabletopStageHost.position = SIMD3<Float>(0, 0.06, -0.04)
                     tabletopStageHost.scale = SIMD3<Float>(repeating: s)
                 }
-                positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, enabled: true)
+                positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, isTabletop: win.kind == .tabletop, enabled: true)
             }
         }
         updateSnapPreview(store.liveSnapPreview)
@@ -608,8 +612,12 @@ final class WMRig {
             // Detects any Minecraft wall/block/machine between your eyes and a spatial window and glides the window
             // forward along the eye ray with matching perspective scale so it is NEVER occluded and NEVER changes apparent size!
             occlusionCheckAccum += clampedDt
-            if occlusionCheckAccum >= 0.05, let scene = workspaceRoot.scene {
+            let headMoved = simd_distance(headPos, lastOcclusionHeadPos) > 0.015
+            let layoutChanged = store.layoutVersion != lastOcclusionLayoutVersion
+            if occlusionCheckAccum >= 0.08, (headMoved || layoutChanged), let scene = workspaceRoot.scene {
                 occlusionCheckAccum = 0
+                lastOcclusionHeadPos = headPos
+                lastOcclusionLayoutVersion = store.layoutVersion
                 for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
                     if store.draggingWindowId == win.id || store.resizingWindowId == win.id {
                         targetOcclusionFactor[win.id] = 1.0
@@ -638,9 +646,13 @@ final class WMRig {
 
                     var minBlockingDist = fullDist
                     for pt in targets {
-                        let hits = scene.raycast(from: headPos, to: pt, query: .all, mask: .all, relativeTo: nil)
-                        for hit in hits {
-                            if isOwnUiOrHelperEntity(hit.entity) { continue }
+                        if let hit = scene.raycast(
+                            from: headPos,
+                            to: pt,
+                            query: .nearest,
+                            mask: SceneManager.worldCollisionGroup,
+                            relativeTo: nil
+                        ).first {
                             if hit.distance > 0.04 && hit.distance < minBlockingDist {
                                 minBlockingDist = hit.distance
                             }
@@ -660,10 +672,11 @@ final class WMRig {
             for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
                 if store.draggingWindowId == win.id || store.resizingWindowId == win.id { continue }
                 guard let node = windowNodes[win.id], let parent = node.parent else { continue }
-                let basePos = baseNodePositions[win.id] ?? targetPositions[win.id] ?? node.position
-                let baseScale = baseNodeScales[win.id] ?? targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
                 let tgtF = targetOcclusionFactor[win.id] ?? 1.0
                 let prevF = currentOcclusionFactor[win.id] ?? 1.0
+                if prevF >= 0.999 && tgtF >= 0.999 { continue }
+                let basePos = baseNodePositions[win.id] ?? targetPositions[win.id] ?? node.position
+                let baseScale = baseNodeScales[win.id] ?? targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
                 let curF = abs(tgtF - prevF) < 0.002 ? tgtF : (prevF + (tgtF - prevF) * occAlpha)
                 currentOcclusionFactor[win.id] = curF
 
@@ -810,25 +823,37 @@ final class WMRig {
 
         // Position-locked windows (#7) hide grab/resize handles so they can never be accidentally moved or resized.
         let allowHandles = !isStatusBar && win.presentation == .floating && !win.isPositionLocked
-        positionHandles(id: win.id, curW: curW, hw: hw, hh: hh, enabled: allowHandles)
+        positionHandles(id: win.id, curW: curW, hw: hw, hh: hh, isTabletop: win.kind == .tabletop, enabled: allowHandles)
     }
 
-    private func positionHandles(id: String, curW: Float, hw: Float, hh: Float, enabled: Bool) {
+    private func positionHandles(id: String, curW: Float, hw: Float, hh: Float, isTabletop: Bool, enabled: Bool) {
         if let grab = grabHandles[id] {
             let w = max(0.09, min(curW * 0.44, 0.19))
             grab.scale = SIMD3<Float>(w, 0.009, 0.009)
-            grab.position = SIMD3<Float>(0, -hh - 0.017, 0.004)
+            if isTabletop {
+                grab.position = SIMD3<Float>(0, -0.308, 0.264)
+            } else {
+                grab.position = SIMD3<Float>(0, -hh - 0.017, 0.004)
+            }
             grab.isEnabled = enabled
         }
         let len: Float = 0.025
         if let rBR = resizeBRHandles[id] {
             rBR.scale = SIMD3<Float>(repeating: len)
-            rBR.position = SIMD3<Float>(hw + 0.009, -hh - 0.009, 0.005)
+            if isTabletop {
+                rBR.position = SIMD3<Float>(max(hw + 0.009, 0.144), -0.296, 0.265)
+            } else {
+                rBR.position = SIMD3<Float>(hw + 0.009, -hh - 0.009, 0.005)
+            }
             rBR.isEnabled = enabled
         }
         if let rBL = resizeBLHandles[id] {
             rBL.scale = SIMD3<Float>(repeating: len)
-            rBL.position = SIMD3<Float>(-hw - 0.009, -hh - 0.009, 0.005)
+            if isTabletop {
+                rBL.position = SIMD3<Float>(-max(hw + 0.009, 0.144), -0.296, 0.265)
+            } else {
+                rBL.position = SIMD3<Float>(-hw - 0.009, -hh - 0.009, 0.005)
+            }
             rBL.isEnabled = enabled
         }
     }

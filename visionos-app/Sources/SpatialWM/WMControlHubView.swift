@@ -59,6 +59,10 @@ struct WMControlHubView: View {
     @State private var confirmDeletePresetId: String? = nil
     @State private var renamingGroupId: String? = nil
     @State private var groupRenameDraft: String = ""
+    @State private var isCreatingLockGroup: Bool = false
+    @State private var newGroupName: String = ""
+    @State private var newGroupColor: WMGroupColor = .cyan
+    @State private var selectedGroupWindowIds: Set<String> = []
 
     private static let cardCornerRadius: CGFloat = 16
 
@@ -146,8 +150,11 @@ struct WMControlHubView: View {
             Spacer(minLength: 8)
 
             Button {
-                wm.resetWorkspaceAnchor(for: wm.activeMode)
-                wm.onRecenterWorkspace?()
+                if let recenter = wm.onRecenterWorkspace {
+                    recenter()
+                } else {
+                    wm.resetWorkspaceAnchor(for: wm.activeMode)
+                }
             } label: {
                 Label("Recenter", systemImage: "viewfinder")
                     .font(.callout.weight(.semibold))
@@ -232,10 +239,6 @@ struct WMControlHubView: View {
             defer { sceneManager.isTransitioningSpace = false }
             if sceneManager.isImmersiveOpen {
                 sceneManager.isIntentionalImmersiveDismiss = true
-                if !sceneManager.isTabletopOpen {
-                    sceneManager.isTabletopOpen = true
-                    openWindow(id: "TabletopVolume")
-                }
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
                 sceneManager.attachToDiorama()
@@ -243,6 +246,9 @@ struct WMControlHubView: View {
                     dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
                     immersive: false, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: false
                 )
+                if !sceneManager.isTabletopOpen {
+                    openWindow(id: "TabletopVolume")
+                }
             } else {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {
@@ -429,10 +435,15 @@ struct WMControlHubView: View {
                     }
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 16) {
                         ForEach(availableKinds) { kind in
-                            let isOpen = wm.primaryWindow(kind: kind)?.isVisibleInSpace ?? false
+                            let isOpen = !wm.areAllHidden && (wm.primaryWindow(kind: kind)?.isVisibleInSpace ?? false)
                             HStack(spacing: 12) {
                                 Button {
-                                    wm.toggle(kind)
+                                    if wm.areAllHidden {
+                                        wm.toggleHideAll()
+                                        _ = wm.open(kind)
+                                    } else {
+                                        wm.toggle(kind)
+                                    }
                                 } label: {
                                     Label(kind.shortTitle, systemImage: kind.systemImage)
                                         .font(.body.weight(.semibold))
@@ -482,18 +493,97 @@ struct WMControlHubView: View {
                         }
                     }
 
-                    Toggle("Sync Docked Sibling Resize", isOn: $wm.syncDockedResize)
+                    Toggle("Sync Docked Sibling Resize", isOn: Binding(
+                        get: { wm.syncDockedResize },
+                        set: { wm.setSyncDockedResize($0) }
+                    ))
                         .font(.callout.weight(.semibold))
                         .padding(.top, 4)
                 }
 
-                // 2.5 Lock Groups Quick Config (#4)
-                if !wm.lockGroups.isEmpty {
+                // 2.5 Lock Groups Quick Config + Creator (#4)
+                if !wm.lockGroups.isEmpty || wm.openWindows.count >= 2 {
                     Divider()
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Lock Groups (Quick Config)")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.secondary)
+                        HStack {
+                            Text("Lock Groups")
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if wm.openWindows.count >= 2 {
+                                Button {
+                                    isCreatingLockGroup.toggle()
+                                    if !isCreatingLockGroup {
+                                        selectedGroupWindowIds.removeAll()
+                                        newGroupName = ""
+                                    }
+                                } label: {
+                                    Label(isCreatingLockGroup ? "Cancel" : "New Group", systemImage: isCreatingLockGroup ? "xmark" : "link.badge.plus")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 38)
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .contentShape(.hoverEffect, Capsule())
+                                .hoverEffect(.highlight)
+                            }
+                        }
+
+                        if isCreatingLockGroup {
+                            VStack(alignment: .leading, spacing: 10) {
+                                TextField("Group name (e.g. Factory Ops)", text: $newGroupName)
+                                    .textFieldStyle(.roundedBorder)
+                                ForEach(wm.openWindows) { w in
+                                    let picked = selectedGroupWindowIds.contains(w.id)
+                                    Button {
+                                        if picked { selectedGroupWindowIds.remove(w.id) }
+                                        else { selectedGroupWindowIds.insert(w.id) }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(picked ? Color.accentColor : Color.secondary)
+                                            Text(w.displayTitle)
+                                                .font(.callout.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                        }
+                                        .padding(8)
+                                        .background(picked ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                HStack(spacing: 10) {
+                                    ForEach(WMGroupColor.allCases) { c in
+                                        Button { newGroupColor = c } label: {
+                                            Circle()
+                                                .fill(c.swiftUIColor)
+                                                .frame(width: 22, height: 22)
+                                                .overlay(Circle().strokeBorder(Color.primary, lineWidth: newGroupColor == c ? 2.5 : 0))
+                                                .frame(width: 34, height: 34)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Spacer()
+                                    Button("Lock \(selectedGroupWindowIds.count)") {
+                                        let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        _ = wm.lockWindowsTogether(
+                                            Array(selectedGroupWindowIds),
+                                            name: trimmed.isEmpty ? nil : trimmed,
+                                            color: newGroupColor
+                                        )
+                                        selectedGroupWindowIds.removeAll()
+                                        newGroupName = ""
+                                        isCreatingLockGroup = false
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .buttonBorderShape(.capsule)
+                                    .disabled(selectedGroupWindowIds.count < 2)
+                                }
+                            }
+                            .padding(12)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous))
+                        }
 
                         ForEach(wm.lockGroups) { grp in
                             lockGroupCard(grp)
@@ -657,10 +747,19 @@ struct WMControlHubView: View {
                     } label: {
                         Label("Rename", systemImage: "pencil")
                     }
-                    Button {
-                        _ = wm.duplicateWindow(id: win.id)
-                    } label: {
-                        Label("Duplicate Window", systemImage: "plus.square.on.square")
+                    if win.kind != .tabletop {
+                        Button {
+                            _ = wm.duplicateWindow(id: win.id)
+                        } label: {
+                            Label("Duplicate Window", systemImage: "plus.square.on.square")
+                        }
+                    }
+                    if win.lockGroupId != nil {
+                        Button {
+                            wm.unlockFromGroup(id: win.id)
+                        } label: {
+                            Label("Remove from Lock Group", systemImage: "link.badge.minus")
+                        }
                     }
                     Button {
                         if win.isMinimized { wm.restore(id: win.id) } else { wm.minimize(id: win.id) }
