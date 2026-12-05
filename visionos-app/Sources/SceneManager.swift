@@ -2066,7 +2066,7 @@ final class SceneManager: ObservableObject {
         for (key, entity) in entities {
             if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
                 let ghost: RealityKit.Material = lowLevelMeshKeys.contains(key)
-                    ? (stockGhostShader ?? stockTranslucentShader ?? xrayDimmedMaterial)
+                    ? resolvedStockGhostMaterial()
                     : xrayDimmedMaterial
                 entity.model?.materials = [ghost]
             } else if lowLevelMeshKeys.contains(key), let sm = stockMaterial(for: key.layer) {
@@ -2323,7 +2323,7 @@ final class SceneManager: ObservableObject {
                 generatedMesh = built.mesh
                 localBounds = built.bounds
                 if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
-                    mats = [stockGhostShader ?? stockTranslucentShader ?? xrayDimmedMaterial]
+                    mats = [resolvedStockGhostMaterial()]
                 } else {
                     mats = [stockMat]
                 }
@@ -2819,13 +2819,19 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    private func resolvedStockGhostMaterial() -> RealityKit.Material {
+        if let ghost = stockGhostShader { return ghost }
+        if let translucent = stockTranslucentShader { return translucent }
+        return xrayDimmedMaterial
+    }
+
     /// Zero-stall 90 fps X-Ray: default `Ghost Walls: Off` updates ONLY the 5 parent layer entities (< 0.01 ms CPU).
     /// When `Ghost Walls: On`, swaps opaque shell chunks to true translucent `StockGhost` MaterialX shader!
     private func applyXRayMaterials() {
         let wantGhost = (xrayFilter != .off) && xrayGhostShell
         if wantGhost != isOpaqueGhostActive {
             isOpaqueGhostActive = wantGhost
-            let stockGhostMat: RealityKit.Material = stockGhostShader ?? stockTranslucentShader ?? xrayDimmedMaterial
+            let stockGhostMat = resolvedStockGhostMaterial()
             for (key, entity) in entities where isOpaqueLayer(key.layer) {
                 if wantGhost {
                     entity.model?.materials = [lowLevelMeshKeys.contains(key) ? stockGhostMat : xrayDimmedMaterial]

@@ -279,7 +279,12 @@ final class WMStore: ObservableObject {
             }
         }
         WMLayoutEngine.resolveDockedLayout(&syncedWindows, globalScale: globalUIScale)
-        WMLayoutEngine.resolveNonDockedOverlaps(&syncedWindows, globalScale: globalUIScale, mode: targetMode)
+        WMLayoutEngine.resolveNonDockedOverlaps(
+            movingClusterIds: [],
+            windows: &syncedWindows,
+            globalScale: globalUIScale,
+            mode: targetMode
+        )
         let targetAnchor = workspaceAnchor(for: targetMode)
         modeSnapshots[targetMode] = WMLayoutSnapshot(
             windows: syncedWindows,
