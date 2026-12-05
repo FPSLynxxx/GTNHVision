@@ -843,7 +843,8 @@ final class SceneManager: ObservableObject {
         xrayDimmedMaterial.roughness = .init(floatLiteral: 1.0)
         xrayDimmedMaterial.metallic = .init(floatLiteral: 0.0)
         xrayDimmedMaterial.specular = .init(floatLiteral: 0.0)
-        xrayDimmedMaterial.blending = .transparent(opacity: .init(scale: 0.12))
+        xrayDimmedMaterial.blending = .transparent(opacity: .init(scale: 0.14))
+        xrayDimmedMaterial.faceCulling = .back
     }
 
     func resetDioramaView() {
@@ -1194,7 +1195,7 @@ final class SceneManager: ObservableObject {
         if worldRoot.parent !== immersiveContainer {
             immersiveContainer.addChild(worldRoot)
         }
-        dhLodRoot.isEnabled = dhLodEnabled
+        dhLodRoot.isEnabled = dhLodEnabled && xrayFilter == .off
     }
 
     func resetWorldOriginLock() {
@@ -2064,7 +2065,9 @@ final class SceneManager: ObservableObject {
         guard !entities.isEmpty else { return }
         for (key, entity) in entities {
             if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
-                let ghost: RealityKit.Material = stockGhostShader ?? xrayDimmedMaterial
+                let ghost: RealityKit.Material = lowLevelMeshKeys.contains(key)
+                    ? (stockGhostShader ?? stockTranslucentShader ?? xrayDimmedMaterial)
+                    : xrayDimmedMaterial
                 entity.model?.materials = [ghost]
             } else if lowLevelMeshKeys.contains(key), let sm = stockMaterial(for: key.layer) {
                 entity.model?.materials = [sm]
@@ -2320,7 +2323,7 @@ final class SceneManager: ObservableObject {
                 generatedMesh = built.mesh
                 localBounds = built.bounds
                 if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
-                    mats = [stockGhostShader ?? xrayDimmedMaterial]
+                    mats = [stockGhostShader ?? stockTranslucentShader ?? xrayDimmedMaterial]
                 } else {
                     mats = [stockMat]
                 }
@@ -2822,10 +2825,10 @@ final class SceneManager: ObservableObject {
         let wantGhost = (xrayFilter != .off) && xrayGhostShell
         if wantGhost != isOpaqueGhostActive {
             isOpaqueGhostActive = wantGhost
-            let ghostMat: RealityKit.Material = stockGhostShader ?? xrayDimmedMaterial
+            let stockGhostMat: RealityKit.Material = stockGhostShader ?? stockTranslucentShader ?? xrayDimmedMaterial
             for (key, entity) in entities where isOpaqueLayer(key.layer) {
                 if wantGhost {
-                    entity.model?.materials = [ghostMat]
+                    entity.model?.materials = [lowLevelMeshKeys.contains(key) ? stockGhostMat : xrayDimmedMaterial]
                 } else if lowLevelMeshKeys.contains(key), let sm = stockMaterial(for: key.layer) {
                     entity.model?.materials = [sm]
                 } else if let buckets = entityColorBuckets[key], !buckets.isEmpty {
@@ -2833,6 +2836,8 @@ final class SceneManager: ObservableObject {
                 }
             }
         }
+
+        dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off
 
         switch xrayFilter {
         case .off:

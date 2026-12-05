@@ -57,6 +57,10 @@ final class WMRig {
     private var lastDraggingId: String? = nil
     private var lastResizingId: String? = nil
 
+    // Option A Floating Holographic Tabletop Stage host (reparents `sceneManager.dioramaContainer` into `windowNodes["tabletop"]`)
+    private let tabletopStageHost = Entity()
+    private let tabletopOffsetCompensator = Entity()
+
     // Magnetic snap seam + destination ghost wireframe
     private let snapSeamEntity: ModelEntity
     private let snapGhostRoot = Entity()
@@ -253,7 +257,7 @@ final class WMRig {
         // Precompute curved Status Bar arc positions
         let statusWindows = store.areAllHidden
             ? []
-            : store.windows.filter { $0.isVisibleInSpace && $0.presentation == .statusBar }
+            : store.windows.filter { $0.isVisibleInSpace && $0.presentation == .statusBar && !(isImmersive && $0.kind == .tabletop) }
         let hudScale: Float = (isImmersive ? 0.90 : 0.78) * Float(store.globalUIScale)
         let hudGap: Float = 0.022
         let totalHudWidth = statusWindows.reduce(Float(0)) { $0 + $1.widthMeters() * hudScale }
@@ -282,9 +286,12 @@ final class WMRig {
                 windowNodes[win.id] = node
             }
 
-            let shouldShow = !store.areAllHidden && win.isVisibleInSpace
+            let shouldShow = !store.areAllHidden && win.isVisibleInSpace && !(isImmersive && win.kind == .tabletop)
             node.isEnabled = shouldShow
             if !shouldShow {
+                if win.kind == .tabletop && !isImmersive {
+                    tabletopStageHost.isEnabled = false
+                }
                 if let att = attachments.entity(for: win.id) ?? windowAttachments[win.id] {
                     att.isEnabled = false
                     att.removeFromParent()
@@ -296,20 +303,50 @@ final class WMRig {
             }
 
             let effScale = store.effectiveScale(for: win)
+            let curW = Float(win.displayBaseWidthPt * effScale) / WMWindow.pointsPerMeter
+            let curH = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter
+            let hw = curW * 0.5
+            let hh = curH * 0.5
+            let isStatusBar = (win.presentation == .statusBar)
+
             if let att = attachments.entity(for: win.id) {
                 if att.parent !== node { node.addChild(att) }
-                att.position = .zero
+                if win.kind == .tabletop && !isStatusBar {
+                    // Option A Floating Holographic Stage: sleek bottom control bar sits cleanly at the lower edge
+                    // while the open space above holds the unobstructed 3D miniature world!
+                    let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
+                    att.position = SIMD3<Float>(0, -hh + barH * 0.5, 0.025)
+                } else {
+                    att.position = .zero
+                }
                 let s = Float(effScale)
                 att.scale = SIMD3<Float>(s, s, 1.0)
                 att.isEnabled = true
                 windowAttachments[win.id] = att
             }
 
-            let curW = Float(win.displayBaseWidthPt * effScale) / WMWindow.pointsPerMeter
-            let curH = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter
-            let hw = curW * 0.5
-            let hh = curH * 0.5
-            let isStatusBar = (win.presentation == .statusBar)
+            // Option A: Mount live stereoscopic 3D `sceneManager.dioramaContainer` directly inside the Tabletop WMWindow node!
+            if win.kind == .tabletop && !isImmersive {
+                let showHologram = (win.presentation == .floating)
+                tabletopStageHost.name = "WMTabletopStageHost"
+                tabletopOffsetCompensator.name = "WMTabletopOffsetCompensator"
+                if tabletopStageHost.parent !== node {
+                    node.addChild(tabletopStageHost)
+                }
+                if tabletopOffsetCompensator.parent !== tabletopStageHost {
+                    tabletopStageHost.addChild(tabletopOffsetCompensator)
+                }
+                tabletopOffsetCompensator.position = -SceneManager.defaultTabletopWorldOffset
+                if sceneManager.dioramaContainer.parent !== tabletopOffsetCompensator {
+                    tabletopOffsetCompensator.addChild(sceneManager.dioramaContainer)
+                }
+                let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
+                let stageScale = Float(effScale)
+                tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, 0.08)
+                tabletopStageHost.scale = SIMD3<Float>(repeating: stageScale)
+                tabletopStageHost.isEnabled = showHologram
+                sceneManager.dioramaContainer.isEnabled = showHologram
+            }
 
             var desiredPos: SIMD3<Float> = .zero
             var desiredRot = simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
@@ -420,9 +457,15 @@ final class WMRig {
             if store.liveScales[win.id] != nil {
                 let effScale = store.effectiveScale(for: win)
                 let s = Float(effScale)
-                windowAttachments[win.id]?.scale = SIMD3<Float>(s, s, 1.0)
                 let curW = Float(win.displayBaseWidthPt * effScale) / WMWindow.pointsPerMeter
                 let curH = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter
+                windowAttachments[win.id]?.scale = SIMD3<Float>(s, s, 1.0)
+                if win.kind == .tabletop {
+                    let barH = Float(WMWindow.titleBarHeightPt * effScale) / WMWindow.pointsPerMeter
+                    windowAttachments[win.id]?.position = SIMD3<Float>(0, -curH * 0.5 + barH * 0.5, 0.025)
+                    tabletopStageHost.position = SIMD3<Float>(0, barH * 0.45, 0.08)
+                    tabletopStageHost.scale = SIMD3<Float>(repeating: s)
+                }
                 positionHandles(id: win.id, curW: curW, hw: curW * 0.5, hh: curH * 0.5, enabled: true)
             }
         }

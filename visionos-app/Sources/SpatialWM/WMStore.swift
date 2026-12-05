@@ -54,6 +54,7 @@ final class WMStore: ObservableObject {
     var onPrimaryWindowClosed: ((WMWindowKind) -> Void)?
     var onWorkspaceAnchorChanged: ((WMViewMode, SIMD3<Float>) -> Void)?
     var onRecenterWorkspace: (() -> Void)?
+    var onEnterImmersiveFromTabletop: (() -> Void)?
 
     // MARK: - Subsystems & Internal State
 
@@ -107,7 +108,7 @@ final class WMStore: ObservableObject {
                 baseHeightPt: Double(kind.defaultSizePt.height),
                 userScale: 1.0,
                 positionVec: WMVEC3(kind.defaultSpawnPosition(for: mode)),
-                isOpen: false,
+                isOpen: (mode == .tabletop && kind == .tabletop),
                 isMinimized: false,
                 presentation: .floating,
                 dock: nil,
@@ -116,6 +117,41 @@ final class WMStore: ObservableObject {
                 zOrder: idx + 1,
                 isPopOutInstance: false
             )
+        }
+    }
+
+    /// Ensures newly introduced built-in singletons (such as Option A `.tabletop`) exist even when
+    /// upgrading from an older persisted `wm_state_v2.json`.
+    private func ensureBuiltInSingletons(for mode: WMViewMode) {
+        var added = false
+        for (idx, kind) in WMWindowKind.builtInSpawnables.enumerated() {
+            if !windows.contains(where: { $0.id == kind.id }) {
+                windows.insert(
+                    WMWindow(
+                        id: kind.id,
+                        kind: kind,
+                        title: kind.defaultTitle,
+                        customName: nil,
+                        baseWidthPt: Double(kind.defaultSizePt.width),
+                        baseHeightPt: Double(kind.defaultSizePt.height),
+                        userScale: 1.0,
+                        positionVec: WMVEC3(kind.defaultSpawnPosition(for: mode)),
+                        isOpen: (mode == .tabletop && kind == .tabletop),
+                        isMinimized: false,
+                        presentation: .floating,
+                        dock: nil,
+                        lockGroupId: nil,
+                        payload: .live,
+                        zOrder: idx + 1,
+                        isPopOutInstance: false
+                    ),
+                    at: min(idx, windows.count)
+                )
+                added = true
+            }
+        }
+        if added {
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
         }
     }
 
@@ -131,7 +167,11 @@ final class WMStore: ObservableObject {
 
     var visibleWindows: [WMWindow] {
         guard !areAllHidden else { return [] }
-        return windows.filter { $0.isVisibleInSpace }
+        return windows.filter { win in
+            guard win.isVisibleInSpace else { return false }
+            if activeMode == .immersive && win.kind == .tabletop { return false }
+            return true
+        }
     }
 
     var openWindows: [WMWindow] {
@@ -206,6 +246,7 @@ final class WMStore: ObservableObject {
         } else {
             WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
         }
+        ensureBuiltInSingletons(for: nextMode)
         history.clear()
         syncHistoryFlags()
         bumpAndPersist()
@@ -218,13 +259,27 @@ final class WMStore: ObservableObject {
         let targetMode: WMViewMode = (activeMode == .tabletop) ? .immersive : .tabletop
         var syncedWindows = windows.map { win -> WMWindow in
             var copy = win
+            if copy.kind == .tabletop {
+                // Tabletop 3D diorama only lives in Tabletop mode; 1:1 Space renders worldRoot at full scale.
+                copy.isOpen = (targetMode == .tabletop)
+                if targetMode == .immersive {
+                    copy.dock = nil
+                }
+            }
             if copy.presentation == .floating {
                 let half = copy.halfSizeMeters(globalScale: globalUIScale)
                 copy.position = WMLayoutEngine.clampPosition(copy.position, halfSize: half, mode: targetMode)
             }
             return copy
         }
+        if targetMode == .immersive {
+            // Undock any children that were docked to the tabletop stage when syncing into 1:1 Space
+            for i in syncedWindows.indices where syncedWindows[i].dock?.parentId == WMWindowKind.tabletop.id {
+                syncedWindows[i].dock = nil
+            }
+        }
         WMLayoutEngine.resolveDockedLayout(&syncedWindows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveNonDockedOverlaps(&syncedWindows, globalScale: globalUIScale, mode: targetMode)
         let targetAnchor = workspaceAnchor(for: targetMode)
         modeSnapshots[targetMode] = WMLayoutSnapshot(
             windows: syncedWindows,
@@ -684,6 +739,45 @@ final class WMStore: ObservableObject {
         case .worldPinned:
             setPresentation(id: id, mode: .floating)
         }
+    }
+
+    // MARK: - Dock Hierarchy / Master Queries
+
+    /// Counts all open docked descendants in the dock subtree rooted at `id` (excluding `id` itself).
+    func dockedDescendantCount(for id: String) -> Int {
+        var visited: Set<String> = [id]
+        var queue: [String] = [id]
+        while let cur = queue.popLast() {
+            for w in windows where w.isOpen && w.dock?.parentId == cur && !visited.contains(w.id) {
+                visited.insert(w.id)
+                queue.append(w.id)
+            }
+        }
+        return max(0, visited.count - 1)
+    }
+
+    /// True when `id` is the root ("Master") window driving at least one docked child window.
+    func isDockMaster(id: String) -> Bool {
+        guard let win = window(id: id), win.isOpen, win.dock == nil else { return false }
+        return dockedDescendantCount(for: id) > 0
+    }
+
+    /// Walks up `dock.parentId` links to find the root Master window for any docked cluster member.
+    /// Returns `nil` when `id` is standalone (neither docked nor owning docked children).
+    func dockMasterWindow(for id: String) -> WMWindow? {
+        guard var current = window(id: id), current.isOpen else { return nil }
+        if current.dock == nil {
+            return dockedDescendantCount(for: current.id) > 0 ? current : nil
+        }
+        var seen: Set<String> = [current.id]
+        while let parentId = current.dock?.parentId,
+              !seen.contains(parentId),
+              let parent = window(id: parentId),
+              parent.isOpen {
+            seen.insert(parentId)
+            current = parent
+        }
+        return current
     }
 
     // MARK: - Lock Groups (Visual Color + Quick Config), Position Lock (#7) & Height-Matching Snap (#2)
@@ -1160,6 +1254,7 @@ final class WMStore: ObservableObject {
         } else {
             windows = Self.makeDefaultSingletonWindows(for: activeMode)
         }
+        ensureBuiltInSingletons(for: activeMode)
     }
 
     private func bumpAndPersist() {

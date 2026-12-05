@@ -56,6 +56,9 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
 
     let window: WMWindow
     var lockGroup: WMLockGroup? = nil
+    var isDockMaster: Bool = false
+    var dockedChildCount: Int = 0
+    var dockMasterTitle: String? = nil
     let isResizing: Bool
     let snapHighlightEdge: WMDockEdge?
     let onFocus: () -> Void
@@ -107,7 +110,9 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
         let accentOutline: Color? = window.payload.validationError != nil
             ? Color.red.opacity(0.75)
             : (lockGroup?.color.swiftUIColor.opacity(0.70)
-               ?? (window.dock != nil ? Color.accentColor.opacity(0.50) : nil))
+               ?? (isDockMaster
+                   ? Color.yellow.opacity(0.72)
+                   : (window.dock != nil ? Color.accentColor.opacity(0.50) : nil)))
 
         return VStack(spacing: 0) {
             titleBar
@@ -185,6 +190,20 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.84)
+
+                    if isDockMaster {
+                        Label(
+                            dockedChildCount > 0 ? "Master · +\(dockedChildCount)" : "Master",
+                            systemImage: "crown.fill"
+                        )
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.yellow)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.yellow.opacity(0.18), in: Capsule())
+                        .help("Master window — dragging moves \(dockedChildCount) docked window\(dockedChildCount == 1 ? "" : "s") together")
+                        .accessibilityLabel("Master window with \(dockedChildCount) docked \(dockedChildCount == 1 ? "window" : "windows")")
+                    }
 
                     if window.isPositionLocked {
                         Label("Pinned", systemImage: "pin.fill")
@@ -287,6 +306,12 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
 
             if let dock = window.dock {
                 Divider()
+                if let dockMasterTitle {
+                    Button {} label: {
+                        Label("Master: \(dockMasterTitle)", systemImage: "crown.fill")
+                    }
+                    .disabled(true)
+                }
                 if dock.edge.isHorizontalNeighbor {
                     Button(action: onMatchNeighborHeight) {
                         Label("Match Neighbor Height", systemImage: "arrow.up.and.down.text.horizontal")

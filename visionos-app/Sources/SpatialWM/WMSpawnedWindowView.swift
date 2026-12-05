@@ -38,32 +38,69 @@ struct WMSpawnedWindowView: View {
     }
 
     var body: some View {
-        WMWindowChromeView(
-            window: window,
-            lockGroup: wm.lockGroup(for: window.lockGroupId),
-            isResizing: wm.resizingWindowId == window.id,
-            snapHighlightEdge: snapEdge,
-            onFocus: { wm.focus(id: window.id) },
-            onRename: { wm.renameWindow(id: window.id, name: $0) },
-            onDuplicate: { _ = wm.duplicateWindow(id: window.id) },
-            onToggleLive: window.payload.isLockedWaila ? { wm.toggleLiveAutoUpdate(id: window.id) } : nil,
-            onTogglePositionLocked: { wm.togglePositionLocked(id: window.id) },
-            onMatchNeighborHeight: { wm.matchDockedNeighborHeight(id: window.id) },
-            onAdjustDockSlide: { wm.adjustDockedSlide(id: window.id, delta: $0) },
-            onUndock: { wm.undock(id: window.id) },
-            onCyclePresentation: { wm.cyclePresentation(id: window.id, worldBlock: worldPinBlockTarget) },
-            onMinimize: { wm.minimize(id: window.id) },
-            onClose: { wm.close(id: window.id) }
-        ) {
-            statusBarContent
-        } content: {
-            windowBody
+        if window.kind == .tabletop && window.presentation != .statusBar {
+            WMTabletopStageBarView(
+                window: window,
+                lockGroup: wm.lockGroup(for: window.lockGroupId),
+                isDockMaster: wm.isDockMaster(id: window.id),
+                dockedChildCount: wm.dockedDescendantCount(for: window.id),
+                dockMasterTitle: window.dock != nil ? wm.dockMasterWindow(for: window.id)?.displayTitle : nil,
+                isResizing: wm.resizingWindowId == window.id,
+                onFocus: { wm.focus(id: window.id) },
+                onRename: { wm.renameWindow(id: window.id, name: $0) },
+                onTogglePositionLocked: { wm.togglePositionLocked(id: window.id) },
+                onMatchNeighborHeight: { wm.matchDockedNeighborHeight(id: window.id) },
+                onAdjustDockSlide: { wm.adjustDockedSlide(id: window.id, delta: $0) },
+                onUndock: { wm.undock(id: window.id) },
+                onCyclePresentation: { wm.cyclePresentation(id: window.id, worldBlock: worldPinBlockTarget) },
+                onMinimize: { wm.minimize(id: window.id) }
+            )
+        } else {
+            WMWindowChromeView(
+                window: window,
+                lockGroup: wm.lockGroup(for: window.lockGroupId),
+                isDockMaster: wm.isDockMaster(id: window.id),
+                dockedChildCount: wm.dockedDescendantCount(for: window.id),
+                dockMasterTitle: window.dock != nil ? wm.dockMasterWindow(for: window.id)?.displayTitle : nil,
+                isResizing: wm.resizingWindowId == window.id,
+                snapHighlightEdge: snapEdge,
+                onFocus: { wm.focus(id: window.id) },
+                onRename: { wm.renameWindow(id: window.id, name: $0) },
+                onDuplicate: { _ = wm.duplicateWindow(id: window.id) },
+                onToggleLive: window.payload.isLockedWaila ? { wm.toggleLiveAutoUpdate(id: window.id) } : nil,
+                onTogglePositionLocked: { wm.togglePositionLocked(id: window.id) },
+                onMatchNeighborHeight: { wm.matchDockedNeighborHeight(id: window.id) },
+                onAdjustDockSlide: { wm.adjustDockedSlide(id: window.id, delta: $0) },
+                onUndock: { wm.undock(id: window.id) },
+                onCyclePresentation: { wm.cyclePresentation(id: window.id, worldBlock: worldPinBlockTarget) },
+                onMinimize: { wm.minimize(id: window.id) },
+                onClose: { wm.close(id: window.id) }
+            ) {
+                statusBarContent
+            } content: {
+                windowBody
+            }
         }
     }
 
     @ViewBuilder
     private var statusBarContent: some View {
         switch window.kind {
+        case .tabletop:
+            HStack(spacing: 8) {
+                Image(systemName: "cube.fill")
+                    .foregroundStyle(Color.cyan)
+                Text(window.displayTitle)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(sceneManager.dimensionName)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+
         case .waila:
             let snap = window.payload.lockedSnapshot ?? sceneManager.inspectedBlock
             HStack(spacing: 8) {
@@ -118,6 +155,9 @@ struct WMSpawnedWindowView: View {
     @ViewBuilder
     private var windowBody: some View {
         switch window.kind {
+        case .tabletop:
+            Color.clear
+
         case .waila:
             if let snap = window.payload.lockedSnapshot ?? sceneManager.inspectedBlock {
                 VStack(spacing: 10) {
@@ -181,6 +221,232 @@ struct WMSpawnedWindowView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+/// Option A — Floating Holographic Stage Bottom Bar for `.tabletop` inside `SpatialWM`:
+/// Leaves the entire 3D miniature world above 100% unobstructed (zero glass pane or top bar blocking terrain!)
+/// while exposing full SpatialWM docking, Master indicator, resize feedback, Recenter, 1:1 Space & Quick Menu.
+struct WMTabletopStageBarView: View {
+    @EnvironmentObject private var sceneManager: SceneManager
+    @EnvironmentObject private var wm: WMStore
+
+    let window: WMWindow
+    var lockGroup: WMLockGroup? = nil
+    var isDockMaster: Bool = false
+    var dockedChildCount: Int = 0
+    var dockMasterTitle: String? = nil
+    let isResizing: Bool
+    let onFocus: () -> Void
+    let onRename: (String) -> Void
+    let onTogglePositionLocked: () -> Void
+    let onMatchNeighborHeight: () -> Void
+    let onAdjustDockSlide: (Float) -> Void
+    let onUndock: () -> Void
+    let onCyclePresentation: () -> Void
+    let onMinimize: () -> Void
+
+    @State private var isEditingName: Bool = false
+    @State private var draftName: String = ""
+
+    var body: some View {
+        let shape = Capsule()
+        let outlineColor: Color? = lockGroup?.color.swiftUIColor.opacity(0.75)
+            ?? (isDockMaster
+                ? Color.yellow.opacity(0.76)
+                : (window.dock != nil ? Color.accentColor.opacity(0.55) : nil))
+
+        HStack(spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "cube.fill")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(Color.cyan)
+                    .accessibilityHidden(true)
+
+                if isEditingName {
+                    TextField("Tabletop Name", text: $draftName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.body.weight(.medium))
+                        .frame(minWidth: 140, maxWidth: 220)
+                        .onSubmit {
+                            onRename(draftName)
+                            isEditingName = false
+                        }
+                    WMHigIconButton(
+                        systemImage: "checkmark",
+                        label: "Save Name",
+                        tint: Color.accentColor.opacity(0.22),
+                        foreground: Color.accentColor
+                    ) {
+                        onRename(draftName)
+                        isEditingName = false
+                    }
+                    WMHigIconButton(
+                        systemImage: "xmark",
+                        label: "Cancel Rename",
+                        tint: Color.secondary.opacity(0.16)
+                    ) {
+                        isEditingName = false
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(window.displayTitle)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(sceneManager.dimensionName) · \(sceneManager.xrayFilter == .off ? "All Layers" : sceneManager.xrayFilter.rawValue)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if isDockMaster {
+                        Label("Master · +\(dockedChildCount)", systemImage: "crown.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.yellow)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.yellow.opacity(0.18), in: Capsule())
+                            .help("Master stage — dragging moves \(dockedChildCount) docked window\(dockedChildCount == 1 ? "" : "s") together")
+                    }
+
+                    if window.isPositionLocked {
+                        Label("Pinned", systemImage: "pin.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.orange)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.thinMaterial, in: Capsule())
+                    } else if let grp = lockGroup {
+                        Text(grp.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(grp.color.swiftUIColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.thinMaterial, in: Capsule())
+                    } else if isResizing {
+                        Text("\(Int(round(window.userScale * 100)))%")
+                            .font(.callout.monospacedDigit().weight(.bold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.thinMaterial, in: Capsule())
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !isEditingName {
+                WMHigIconButton(
+                    systemImage: "scope",
+                    label: "Recenter Tabletop",
+                    tint: Color.cyan.opacity(0.18),
+                    foreground: Color.cyan
+                ) {
+                    sceneManager.resetDioramaView()
+                }
+
+                WMHigIconButton(
+                    systemImage: "visionpro",
+                    label: "Enter 1:1 Immersive Space",
+                    tint: Color.indigo.opacity(0.28),
+                    foreground: Color.white
+                ) {
+                    wm.onEnterImmersiveFromTabletop?()
+                }
+
+                Menu {
+                    Button {
+                        draftName = window.customName ?? window.title
+                        isEditingName = true
+                    } label: {
+                        Label("Rename Stage", systemImage: "pencil")
+                    }
+                    Button(action: onTogglePositionLocked) {
+                        Label(
+                            window.isPositionLocked ? "Unpin Position & Size" : "Pin Position & Freeze Size",
+                            systemImage: window.isPositionLocked ? "lock.open" : "lock.fill"
+                        )
+                    }
+                    Button {
+                        sceneManager.cycleXRayFilter()
+                    } label: {
+                        Label("Cycle X-Ray (\(sceneManager.xrayFilter.rawValue))", systemImage: "viewfinder")
+                    }
+                    Button {
+                        sceneManager.companionFollowPlayer.toggle()
+                    } label: {
+                        Label(
+                            sceneManager.companionFollowPlayer ? "Disable Auto-Follow" : "Enable Auto-Follow",
+                            systemImage: sceneManager.companionFollowPlayer ? "figure.walk.circle.fill" : "figure.walk"
+                        )
+                    }
+                    Button {
+                        sceneManager.companionViewLocked.toggle()
+                    } label: {
+                        Label(
+                            sceneManager.companionViewLocked ? "Unlock Terrain Gestures" : "Lock Terrain Gestures",
+                            systemImage: sceneManager.companionViewLocked ? "lock.open" : "lock.fill"
+                        )
+                    }
+                    Button(action: onCyclePresentation) {
+                        Label("Collapse to Status Bar", systemImage: "rectangle.compress.vertical")
+                    }
+                    if let dock = window.dock {
+                        Divider()
+                        if let dockMasterTitle {
+                            Button {} label: {
+                                Label("Master: \(dockMasterTitle)", systemImage: "crown.fill")
+                            }
+                            .disabled(true)
+                        }
+                        if dock.edge.isHorizontalNeighbor {
+                            Button(action: onMatchNeighborHeight) {
+                                Label("Match Neighbor Height", systemImage: "arrow.up.and.down.text.horizontal")
+                            }
+                        }
+                        Button { onAdjustDockSlide(-0.04) } label: {
+                            Label(dock.edge.isHorizontalNeighbor ? "Nudge Down" : "Nudge Left", systemImage: dock.edge.isHorizontalNeighbor ? "arrow.down" : "arrow.left")
+                        }
+                        Button { onAdjustDockSlide(0.04) } label: {
+                            Label(dock.edge.isHorizontalNeighbor ? "Nudge Up" : "Nudge Right", systemImage: dock.edge.isHorizontalNeighbor ? "arrow.up" : "arrow.right")
+                        }
+                        Button(role: .destructive, action: onUndock) {
+                            Label("Undock from Neighbor", systemImage: "link.badge.minus")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .background(Color.secondary.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .contentShape(Circle())
+                .contentShape(.hoverEffect, Circle())
+                .hoverEffect(.highlight)
+                .help("Tabletop Stage Actions")
+                .accessibilityLabel("Tabletop Stage Actions")
+
+                WMHigIconButton(
+                    systemImage: "minus",
+                    label: "Minimize \(window.displayTitle)",
+                    tint: Color.secondary.opacity(0.16),
+                    action: onMinimize
+                )
+            }
+        }
+        .padding(.horizontal, 20)
+        .frame(width: window.baseSize.width, height: WMWindow.titleBarHeightPt)
+        .overlay {
+            if let outlineColor {
+                shape.strokeBorder(outlineColor, lineWidth: 1.5)
+            }
+        }
+        .glassBackgroundEffect(in: shape)
+        .simultaneousGesture(TapGesture().onEnded { onFocus() })
     }
 }
 

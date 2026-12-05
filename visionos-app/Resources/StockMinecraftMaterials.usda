@@ -565,12 +565,20 @@ def Xform "Root"
             color3f outputs:out
         }
 
+        def Shader "MulAlpha"
+        {
+            uniform token info:id = "ND_multiply_float"
+            float inputs:in1.connect = </Root/StockGhost/SplitRGBA.outputs:outa>
+            float inputs:in2.connect = </Root/StockGhost.inputs:ghostOpacity>
+            float outputs:out
+        }
+
         def Shader "UnlitSurface"
         {
             uniform token info:id = "ND_realitykit_unlit_surfaceshader"
             bool inputs:applyPostProcessToneMap = 0
             color3f inputs:color.connect = </Root/StockGhost/MulDay.outputs:out>
-            float inputs:opacity.connect = </Root/StockGhost.inputs:ghostOpacity>
+            float inputs:opacity.connect = </Root/StockGhost/MulAlpha.outputs:out>
             token outputs:out
         }
     }

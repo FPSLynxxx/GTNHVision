@@ -8,16 +8,18 @@ import simd
 /// Note: Main Settings / Controls live in the native XROS `WindowGroup` (`WMControlHubView`),
 /// while everything spawned from it lives inside `WMStore` / `WMRig`.
 enum WMWindowKind: Hashable, Codable, Identifiable {
+    case tabletop
     case waila
     case alerts
     case dashboards
     case environment
     case custom(String)
 
-    static let builtInSpawnables: [WMWindowKind] = [.waila, .alerts, .dashboards, .environment]
+    static let builtInSpawnables: [WMWindowKind] = [.tabletop, .waila, .alerts, .dashboards, .environment]
 
     var id: String {
         switch self {
+        case .tabletop: return "tabletop"
         case .waila: return "waila"
         case .alerts: return "alerts"
         case .dashboards: return "dashboards"
@@ -28,6 +30,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
 
     var defaultTitle: String {
         switch self {
+        case .tabletop: return "3D Tabletop"
         case .waila: return "WAILA Inspector"
         case .alerts: return "Machine Alerts"
         case .dashboards: return "Custom GUIs"
@@ -38,6 +41,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
 
     var shortTitle: String {
         switch self {
+        case .tabletop: return "Tabletop"
         case .waila: return "WAILA"
         case .alerts: return "Alerts"
         case .dashboards: return "GUIs"
@@ -48,6 +52,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
 
     var systemImage: String {
         switch self {
+        case .tabletop: return "cube.fill"
         case .waila: return "cube.transparent"
         case .alerts: return "exclamationmark.triangle.fill"
         case .dashboards: return "rectangle.3.group.fill"
@@ -58,6 +63,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
 
     var defaultSizePt: CGSize {
         switch self {
+        case .tabletop: return CGSize(width: 640, height: 380)
         case .waila: return CGSize(width: 492, height: 340)
         case .alerts: return CGSize(width: 424, height: 350)
         case .dashboards: return CGSize(width: 468, height: 520)
@@ -68,6 +74,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
 
     var statusBarWidthPt: CGFloat {
         switch self {
+        case .tabletop: return 390
         case .waila: return 380
         case .alerts: return 310
         case .dashboards: return 400
@@ -80,14 +87,16 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
         switch mode {
         case .tabletop:
             switch self {
-            case .waila: return SIMD3<Float>(0.54, 0.12, 0.0)
-            case .alerts: return SIMD3<Float>(0.54, -0.18, 0.0)
-            case .dashboards: return SIMD3<Float>(0.0, 0.12, 0.02)
-            case .environment: return SIMD3<Float>(-0.52, 0.12, 0.0)
-            case .custom: return SIMD3<Float>(0.0, -0.06, 0.04)
+            case .tabletop: return SIMD3<Float>(0.0, -0.22, 0.14)
+            case .waila: return SIMD3<Float>(0.58, 0.10, 0.0)
+            case .alerts: return SIMD3<Float>(0.58, -0.22, 0.0)
+            case .dashboards: return SIMD3<Float>(0.0, 0.22, 0.02)
+            case .environment: return SIMD3<Float>(-0.56, 0.10, 0.0)
+            case .custom: return SIMD3<Float>(-0.56, -0.20, 0.04)
             }
         case .immersive:
             switch self {
+            case .tabletop: return SIMD3<Float>(0.0, -0.22, 0.10)
             case .waila: return SIMD3<Float>(0.52, 0.08, 0.0)
             case .alerts: return SIMD3<Float>(0.52, -0.24, 0.0)
             case .dashboards: return SIMD3<Float>(0.0, 0.08, 0.0)
@@ -102,6 +111,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         switch try c.decode(String.self, forKey: .type) {
+        case "tabletop": self = .tabletop
         case "waila": self = .waila
         case "alerts": self = .alerts
         case "dashboards": self = .dashboards
@@ -114,6 +124,7 @@ enum WMWindowKind: Hashable, Codable, Identifiable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .tabletop: try c.encode("tabletop", forKey: .type)
         case .waila: try c.encode("waila", forKey: .type)
         case .alerts: try c.encode("alerts", forKey: .type)
         case .dashboards: try c.encode("dashboards", forKey: .type)

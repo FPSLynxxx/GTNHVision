@@ -1296,8 +1296,8 @@ public final class DistantHorizonsLodEngine {
 
         boolean partialCoverage = (queriedCells >= 16) && (validCount * 100 < queriedCells * 85);
 
-        // #6: Publish this tile's 4 outer border height strips & query already-built same-tier neighbors
-        TileBorderHeights myBorders = TileBorderHeights.fromGrid(gridRes, topY, valid);
+        // #6: Publish this tile's 4 outer border ground height strips & query already-built same-tier neighbors
+        TileBorderHeights myBorders = TileBorderHeights.fromGrid(gridRes, topY, subTopY, valid, subValid);
         tileBorderCache.put(tileKey, myBorders);
         TileBorderHeights northNbr = tileBorderCache.get(packTileKey(dim, tier, rx, rz - 1));
         TileBorderHeights southNbr = tileBorderCache.get(packTileKey(dim, tier, rx, rz + 1));
@@ -1453,42 +1453,50 @@ public final class DistantHorizonsLodEngine {
                             rgb, tex & 0xFF, packedLight);
                 }
             }
-            // B12: Emit downward skirts on Nether Layer 1 floor so cavern elevation steps stay solid
-            if (dim == -1) {
-                int netherSkirt = 12;
-                for (int gz = 0; gz < gridRes; gz++) {
-                    for (int gx = 0; gx < gridRes; gx++) {
-                        int idx = gz * gridRes + gx;
-                        if (!subValid[idx]) continue;
-                        int y = subTopY[idx];
-                        int rgb = subRgb[idx];
-                        int pl = ((subSky[idx] & 0xF) << 4) | (subBlk[idx] & 0xF);
-                        int x0 = gx * cell, x1 = x0 + cell;
-                        int z0 = gz * cell, z1 = z0 + cell;
-                        if (gz + 1 < gridRes && subValid[idx + gridRes] && y - subTopY[idx + gridRes] >= 2) {
-                            int yb = Math.max(subTopY[idx + gridRes], y - netherSkirt);
-                            qb.addSkirtQuad(x0, y, z1, x0, yb, z1, x1, yb, z1, x1, y, z1, 2, rgb, 0, pl);
-                        }
-                        if (gz > 0 && subValid[idx - gridRes] && y - subTopY[idx - gridRes] >= 2) {
-                            int yb = Math.max(subTopY[idx - gridRes], y - netherSkirt);
-                            qb.addSkirtQuad(x1, y, z0, x1, yb, z0, x0, yb, z0, x0, y, z0, 3, rgb, 0, pl);
-                        }
-                        if (gx + 1 < gridRes && subValid[idx + 1] && y - subTopY[idx + 1] >= 2) {
-                            int yb = Math.max(subTopY[idx + 1], y - netherSkirt);
-                            qb.addSkirtQuad(x1, y, z1, x1, yb, z1, x1, yb, z0, x1, y, z0, 4, rgb, 0, pl);
-                        }
-                        if (gx > 0 && subValid[idx - 1] && y - subTopY[idx - 1] >= 2) {
-                            int yb = Math.max(subTopY[idx - 1], y - netherSkirt);
-                            qb.addSkirtQuad(x0, y, z0, x0, yb, z0, x0, yb, z1, x0, y, z1, 5, rgb, 0, pl);
-                        }
+            // Emit downward side skirts on Layer 1 (sub-surface floor under trees/overhangs & Nether caverns)
+            // in ALL dimensions so sloped forest floors and overhangs never reveal see-through sky gaps!
+            int subMaxDrop = 48;
+            int subBorderSkirt = 24;
+            for (int gz = 0; gz < gridRes; gz++) {
+                for (int gx = 0; gx < gridRes; gx++) {
+                    int idx = gz * gridRes + gx;
+                    if (!subValid[idx]) continue;
+                    int y = subTopY[idx];
+                    int rgb = subRgb[idx];
+                    int pl = ((subSky[idx] & 0xF) << 4) | (subBlk[idx] & 0xF);
+                    int tex = (tier >= 4) ? 0 : (subTopTex[idx] & 0xFF);
+                    int x0 = gx * cell, x1 = x0 + cell;
+                    int z0 = gz * cell, z1 = z0 + cell;
+
+                    int sNy = resolveSubNeighborY(gx, gz + 1, gridRes, topY, subTopY, valid, subValid, southNbr, y, subBorderSkirt, 0);
+                    if (y - sNy >= 1) {
+                        int yb = Math.max(sNy, y - subMaxDrop);
+                        qb.addSkirtQuad(x0, y, z1, x0, yb, z1, x1, yb, z1, x1, y, z1, 2, rgb, tex, pl);
+                    }
+                    int nNy = resolveSubNeighborY(gx, gz - 1, gridRes, topY, subTopY, valid, subValid, northNbr, y, subBorderSkirt, 1);
+                    if (y - nNy >= 1) {
+                        int yb = Math.max(nNy, y - subMaxDrop);
+                        qb.addSkirtQuad(x1, y, z0, x1, yb, z0, x0, yb, z0, x0, y, z0, 3, rgb, tex, pl);
+                    }
+                    int eNy = resolveSubNeighborY(gx + 1, gz, gridRes, topY, subTopY, valid, subValid, eastNbr, y, subBorderSkirt, 2);
+                    if (y - eNy >= 1) {
+                        int yb = Math.max(eNy, y - subMaxDrop);
+                        qb.addSkirtQuad(x1, y, z1, x1, yb, z1, x1, yb, z0, x1, y, z0, 4, rgb, tex, pl);
+                    }
+                    int wNy = resolveSubNeighborY(gx - 1, gz, gridRes, topY, subTopY, valid, subValid, westNbr, y, subBorderSkirt, 3);
+                    if (y - wNy >= 1) {
+                        int yb = Math.max(wNy, y - subMaxDrop);
+                        qb.addSkirtQuad(x0, y, z0, x0, yb, z0, x0, yb, z1, x0, y, z1, 5, rgb, tex, pl);
                     }
                 }
             }
         }
 
-        // 2. 1D Greedy Cliff-Skirt Merging with Fixed Border Skirts (B4), Free 0.80x Base AO (B10) & Far-Tier Relaxation (P4)
-        int maxSkirt = (tier == 1) ? 12 : (tier == 2 ? 16 : (tier == 3 ? 20 : (tier == 4 ? 24 : 32)));
-        int minStep = (tier <= 2) ? 1 : (tier == 3 ? 2 : (tier == 4 ? 3 : (tier == 5 ? 4 : 6)));
+        // 2. 1D Greedy Cliff-Skirt Merging: full vertical side walls on EVERY >=1 block step across all tiers
+        //    (eliminates see-through sky slits on slopes, cliffs, tree-to-ground transitions & tile borders!)
+        int borderSkirt = (tier == 1) ? 28 : (tier == 2 ? 32 : (tier == 3 ? 36 : (tier == 4 ? 42 : 48)));
+        int maxInteriorDrop = 96;
+        int minStep = 1;
 
         // +Z (normalIdx=2) and -Z (normalIdx=3) faces (merge runs along gx)
         for (int gz = 0; gz < gridRes; gz++) {
@@ -1500,9 +1508,9 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gx++; continue; }
                 int y = topY[idx];
-                int ny = resolveSouthNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, southNbr, y, maxSkirt);
+                int ny = resolveSouthNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, southNbr, y, borderSkirt);
                 if (y - ny < minStep) { gx++; continue; }
-                int yb = Math.max(ny, y - maxSkirt);
+                int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
                 int mk = roundRgbMask(rgb, rgbMergeMask);
                 int sky = skyGrid[idx] & skyMask;
@@ -1515,8 +1523,8 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveSouthNeighborY(gx + run, gz, gridRes, topY, bottomY, valid, subValid, southNbr, y, maxSkirt);
-                    if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
+                    int nNy = resolveSouthNeighborY(gx + run, gz, gridRes, topY, bottomY, subTopY, valid, subValid, southNbr, y, borderSkirt);
+                    if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
@@ -1531,9 +1539,9 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gx++; continue; }
                 int y = topY[idx];
-                int ny = resolveNorthNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, northNbr, y, maxSkirt);
+                int ny = resolveNorthNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, northNbr, y, borderSkirt);
                 if (y - ny < minStep) { gx++; continue; }
-                int yb = Math.max(ny, y - maxSkirt);
+                int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
                 int mk = roundRgbMask(rgb, rgbMergeMask);
                 int sky = skyGrid[idx] & skyMask;
@@ -1546,8 +1554,8 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveNorthNeighborY(gx + run, gz, gridRes, topY, bottomY, valid, subValid, northNbr, y, maxSkirt);
-                    if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
+                    int nNy = resolveNorthNeighborY(gx + run, gz, gridRes, topY, bottomY, subTopY, valid, subValid, northNbr, y, borderSkirt);
+                    if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
@@ -1568,9 +1576,9 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gz++; continue; }
                 int y = topY[idx];
-                int ny = resolveEastNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, eastNbr, y, maxSkirt);
+                int ny = resolveEastNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, eastNbr, y, borderSkirt);
                 if (y - ny < minStep) { gz++; continue; }
-                int yb = Math.max(ny, y - maxSkirt);
+                int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
                 int mk = roundRgbMask(rgb, rgbMergeMask);
                 int sky = skyGrid[idx] & skyMask;
@@ -1583,8 +1591,8 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveEastNeighborY(gx, gz + run, gridRes, topY, bottomY, valid, subValid, eastNbr, y, maxSkirt);
-                    if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
+                    int nNy = resolveEastNeighborY(gx, gz + run, gridRes, topY, bottomY, subTopY, valid, subValid, eastNbr, y, borderSkirt);
+                    if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
@@ -1599,9 +1607,9 @@ public final class DistantHorizonsLodEngine {
                 int idx = gz * gridRes + gx;
                 if (!valid[idx]) { gz++; continue; }
                 int y = topY[idx];
-                int ny = resolveWestNeighborY(gx, gz, gridRes, topY, bottomY, valid, subValid, westNbr, y, maxSkirt);
+                int ny = resolveWestNeighborY(gx, gz, gridRes, topY, bottomY, subTopY, valid, subValid, westNbr, y, borderSkirt);
                 if (y - ny < minStep) { gz++; continue; }
-                int yb = Math.max(ny, y - maxSkirt);
+                int yb = Math.max(ny, y - maxInteriorDrop);
                 int rgb = rgbGrid[idx];
                 int mk = roundRgbMask(rgb, rgbMergeMask);
                 int sky = skyGrid[idx] & skyMask;
@@ -1614,8 +1622,8 @@ public final class DistantHorizonsLodEngine {
                             || (skyGrid[nIdx] & skyMask) != sky
                             || quantizeBlockLightForTier(blkGrid[nIdx], tier) != blk
                             || ((tier >= 4) ? 0 : sideTexGrid[nIdx]) != tex) break;
-                    int nNy = resolveWestNeighborY(gx, gz + run, gridRes, topY, bottomY, valid, subValid, westNbr, y, maxSkirt);
-                    if (y - nNy < minStep || Math.max(nNy, y - maxSkirt) != yb) break;
+                    int nNy = resolveWestNeighborY(gx, gz + run, gridRes, topY, bottomY, subTopY, valid, subValid, westNbr, y, borderSkirt);
+                    if (y - nNy < minStep || Math.max(nNy, y - maxInteriorDrop) != yb) break;
                     run++;
                 }
                 int packedLight = ((sky & 0xF) << 4) | (blk & 0xF);
@@ -1648,73 +1656,106 @@ public final class DistantHorizonsLodEngine {
         return (r << 16) | (g << 8) | b;
     }
 
-    // B4 fix: on missing/ring-edge neighbors drop full (y - maxSkirt) to seal ring seams cleanly;
+    // B4 fix: on missing/ring-edge neighbors drop full (y - borderSkirt) to seal ring seams cleanly;
     // only clamp by bottomY when subValid[idx] is true (actual overhang/tree with air underneath!).
-    private static int clampSkirtForOverhang(int idx, int ny, int y, int maxSkirt, int[] bottomY, boolean[] subValid) {
+    private static int clampSkirtForOverhang(int idx, int ny, int y, int borderSkirt, int[] bottomY, boolean[] subValid) {
         if (subValid != null && subValid[idx]) {
             return Math.max(ny, bottomY[idx]);
         }
         return ny;
     }
 
+    /// Returns the solid ground elevation of neighbor `nIdx` so open ground bordering a tree canopy
+    /// (`subValid[nIdx] == true`) drops its wall down to the forest floor (`subTopY[nIdx]`) instead
+    /// of assuming the floating leaf canopy (`topY[nIdx]`) seals the ground below!
+    private static int effectiveNeighborGroundY(
+            int idx, int nIdx, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid, int fallbackY) {
+        if (!valid[nIdx]) return fallbackY;
+        boolean curIsOverhang = (subValid != null && subValid[idx]);
+        if (!curIsOverhang && subValid != null && subValid[nIdx] && subTopY != null) {
+            return Math.min(topY[nIdx], subTopY[nIdx]);
+        }
+        return topY[nIdx];
+    }
+
+    private static int resolveSubNeighborY(
+            int ngx, int ngz, int gridRes, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid,
+            TileBorderHeights nbrBorder, int y, int borderSkirt, int dir) {
+        if (ngx >= 0 && ngx < gridRes && ngz >= 0 && ngz < gridRes) {
+            int nIdx = ngz * gridRes + ngx;
+            if (subValid != null && subValid[nIdx]) return subTopY[nIdx];
+            if (valid[nIdx]) return topY[nIdx];
+            return y - borderSkirt;
+        }
+        if (nbrBorder != null) {
+            int nY;
+            if (dir == 0) nY = nbrBorder.sampleNorth(ngx, gridRes);
+            else if (dir == 1) nY = nbrBorder.sampleSouth(ngx, gridRes);
+            else if (dir == 2) nY = nbrBorder.sampleWest(ngz, gridRes);
+            else nY = nbrBorder.sampleEast(ngz, gridRes);
+            if (nY != Integer.MIN_VALUE) return nY;
+        }
+        return y - borderSkirt;
+    }
+
     private static int resolveSouthNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights southNbr, int y, int maxSkirt) {
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
+            TileBorderHeights southNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gz + 1 < gridRes) {
-            int raw = valid[idx + gridRes] ? topY[idx + gridRes] : (y - maxSkirt);
-            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
+            int raw = effectiveNeighborGroundY(idx, idx + gridRes, topY, subTopY, valid, subValid, y - borderSkirt);
+            return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (southNbr != null) {
             int nY = southNbr.sampleNorth(gx, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
         }
-        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
+        return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
     private static int resolveNorthNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights northNbr, int y, int maxSkirt) {
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
+            TileBorderHeights northNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gz - 1 >= 0) {
-            int raw = valid[idx - gridRes] ? topY[idx - gridRes] : (y - maxSkirt);
-            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
+            int raw = effectiveNeighborGroundY(idx, idx - gridRes, topY, subTopY, valid, subValid, y - borderSkirt);
+            return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (northNbr != null) {
             int nY = northNbr.sampleSouth(gx, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
         }
-        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
+        return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
     private static int resolveEastNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights eastNbr, int y, int maxSkirt) {
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
+            TileBorderHeights eastNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gx + 1 < gridRes) {
-            int raw = valid[idx + 1] ? topY[idx + 1] : (y - maxSkirt);
-            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
+            int raw = effectiveNeighborGroundY(idx, idx + 1, topY, subTopY, valid, subValid, y - borderSkirt);
+            return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (eastNbr != null) {
             int nY = eastNbr.sampleWest(gz, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
         }
-        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
+        return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
     private static int resolveWestNeighborY(
-            int gx, int gz, int gridRes, int[] topY, int[] bottomY, boolean[] valid, boolean[] subValid,
-            TileBorderHeights westNbr, int y, int maxSkirt) {
+            int gx, int gz, int gridRes, int[] topY, int[] bottomY, int[] subTopY, boolean[] valid, boolean[] subValid,
+            TileBorderHeights westNbr, int y, int borderSkirt) {
         int idx = gz * gridRes + gx;
         if (gx - 1 >= 0) {
-            int raw = valid[idx - 1] ? topY[idx - 1] : (y - maxSkirt);
-            return clampSkirtForOverhang(idx, raw, y, maxSkirt, bottomY, subValid);
+            int raw = effectiveNeighborGroundY(idx, idx - 1, topY, subTopY, valid, subValid, y - borderSkirt);
+            return clampSkirtForOverhang(idx, raw, y, borderSkirt, bottomY, subValid);
         }
         if (westNbr != null) {
             int nY = westNbr.sampleEast(gz, gridRes);
-            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, maxSkirt, bottomY, subValid);
+            if (nY != Integer.MIN_VALUE) return clampSkirtForOverhang(idx, nY, y, borderSkirt, bottomY, subValid);
         }
-        return clampSkirtForOverhang(idx, y - maxSkirt, y, maxSkirt, bottomY, subValid);
+        return clampSkirtForOverhang(idx, y - borderSkirt, y, borderSkirt, bottomY, subValid);
     }
 
     /**
@@ -2429,7 +2470,7 @@ public final class DistantHorizonsLodEngine {
             this.east = east;
         }
 
-        static TileBorderHeights fromGrid(int gridRes, int[] topY, boolean[] valid) {
+        static TileBorderHeights fromGrid(int gridRes, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid) {
             int[] n = new int[gridRes];
             int[] s = new int[gridRes];
             int[] w = new int[gridRes];
@@ -2439,12 +2480,20 @@ public final class DistantHorizonsLodEngine {
                 int sIdx = (gridRes - 1) * gridRes + i;
                 int wIdx = i * gridRes;
                 int eIdx = i * gridRes + (gridRes - 1);
-                n[i] = valid[nIdx] ? topY[nIdx] : Integer.MIN_VALUE;
-                s[i] = valid[sIdx] ? topY[sIdx] : Integer.MIN_VALUE;
-                w[i] = valid[wIdx] ? topY[wIdx] : Integer.MIN_VALUE;
-                e[i] = valid[eIdx] ? topY[eIdx] : Integer.MIN_VALUE;
+                n[i] = borderFloor(nIdx, topY, subTopY, valid, subValid);
+                s[i] = borderFloor(sIdx, topY, subTopY, valid, subValid);
+                w[i] = borderFloor(wIdx, topY, subTopY, valid, subValid);
+                e[i] = borderFloor(eIdx, topY, subTopY, valid, subValid);
             }
             return new TileBorderHeights(gridRes, n, s, w, e);
+        }
+
+        private static int borderFloor(int idx, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid) {
+            if (!valid[idx]) return Integer.MIN_VALUE;
+            if (subValid != null && subValid[idx] && subTopY != null) {
+                return Math.min(topY[idx], subTopY[idx]);
+            }
+            return topY[idx];
         }
 
         int sampleNorth(int i, int callerRes) {

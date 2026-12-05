@@ -385,8 +385,11 @@ struct WMControlHubView: View {
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.secondary)
 
+                    let availableKinds = WMWindowKind.builtInSpawnables.filter { kind in
+                        !(wm.activeMode == .immersive && kind == .tabletop)
+                    }
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 16) {
-                        ForEach(WMWindowKind.builtInSpawnables) { kind in
+                        ForEach(availableKinds) { kind in
                             let isOpen = wm.primaryWindow(kind: kind)?.isVisibleInSpace ?? false
                             HStack(spacing: 12) {
                                 Button {
@@ -402,12 +405,14 @@ struct WMControlHubView: View {
                                 .contentShape(.hoverEffect, Capsule())
                                 .hoverEffect(.highlight)
 
-                                WMHigIconButton(
-                                    systemImage: "plus",
-                                    label: "Pop Out New \(kind.shortTitle) Window",
-                                    tint: Color.secondary.opacity(0.18)
-                                ) {
-                                    _ = wm.popOut(kind: kind)
+                                if kind != .tabletop {
+                                    WMHigIconButton(
+                                        systemImage: "plus",
+                                        label: "Pop Out New \(kind.shortTitle) Window",
+                                        tint: Color.secondary.opacity(0.18)
+                                    ) {
+                                        _ = wm.popOut(kind: kind)
+                                    }
                                 }
                             }
                         }
@@ -572,12 +577,28 @@ struct WMControlHubView: View {
                     renamingWindowId = nil
                 }
             } else {
+                let isMaster = wm.isDockMaster(id: win.id)
+                let dockedChildren = isMaster ? wm.dockedDescendantCount(for: win.id) : 0
+                let masterTitle = win.dock != nil ? wm.dockMasterWindow(for: win.id)?.displayTitle : nil
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(win.displayTitle)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text("\(win.presentation.label)\(win.isMinimized ? " · Minimized" : "")\(win.dock != nil ? " · Docked" : "")")
+                    HStack(spacing: 8) {
+                        Text(win.displayTitle)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if isMaster {
+                            Label("Master", systemImage: "crown.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.yellow)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.yellow.opacity(0.18), in: Capsule())
+                        }
+                    }
+                    let dockTag: String = isMaster
+                        ? " · Master (+\(dockedChildren) docked)"
+                        : (win.dock != nil ? " · Docked → \(masterTitle ?? "Master")" : "")
+                    Text("\(win.presentation.label)\(win.isMinimized ? " · Minimized" : "")\(dockTag)")
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.secondary)
                 }

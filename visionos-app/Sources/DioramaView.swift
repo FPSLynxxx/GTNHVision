@@ -42,11 +42,9 @@ struct DioramaView: View {
     var body: some View {
         RealityView { content, attachments in
             sceneManager.attachToDiorama()
-            sceneManager.dioramaContainer.removeFromParent()
-            content.add(sceneManager.dioramaContainer)
             sceneManager.applyDioramaTransform()
 
-            // Mount SpatialWM v2 workspace cleanly BEHIND (-Z) and ABOVE (+Y) the Tabletop volume
+            // Mount SpatialWM v2 workspace (owns Option A Floating Holographic Tabletop stage + all docked/floating HUDs!)
             windowRig.workspaceRoot.removeFromParent()
             windowRig.workspaceRoot.position = wm.workspaceAnchor(for: .tabletop)
             windowRig.workspaceRoot.scale = SIMD3<Float>(repeating: 0.80)
@@ -167,6 +165,9 @@ struct DioramaView: View {
             }
             wm.onSummonControlHub = {
                 openWindow(id: "ControlHub")
+            }
+            wm.onEnterImmersiveFromTabletop = {
+                enterFullScaleSpace()
             }
             if !sceneManager.isCompanionWindowOpen {
                 openWindow(id: "ControlHub")
@@ -567,24 +568,7 @@ struct DioramaView: View {
                 .help("Open native XROS Control Hub window for Settings, GUI Maker, Presets & Window Management")
 
                 Button {
-                    guard !sceneManager.isTransitioningSpace else { return }
-                    sceneManager.isTransitioningSpace = true
-                    Task {
-                        defer { sceneManager.isTransitioningSpace = false }
-                        let res = await openImmersiveSpace(id: "FullScaleSpace")
-                        if case .opened = res {
-                            sceneManager.isImmersiveOpen = true
-                            bridge.sendCameraFocus(
-                                dim: sceneManager.currentDimension,
-                                x: 0, y: 8, z: 0,
-                                immersive: true,
-                                nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                                dhEnabled: sceneManager.dhLodEnabled
-                            )
-                            dismissWindow(id: "TabletopVolume")
-                            sceneManager.isTabletopOpen = false
-                        }
-                    }
+                    enterFullScaleSpace()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "visionpro")
@@ -603,6 +587,27 @@ struct DioramaView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .glassBackgroundEffect(in: Capsule())
+        }
+    }
+
+    private func enterFullScaleSpace() {
+        guard !sceneManager.isTransitioningSpace else { return }
+        sceneManager.isTransitioningSpace = true
+        Task {
+            defer { sceneManager.isTransitioningSpace = false }
+            let res = await openImmersiveSpace(id: "FullScaleSpace")
+            if case .opened = res {
+                sceneManager.isImmersiveOpen = true
+                bridge.sendCameraFocus(
+                    dim: sceneManager.currentDimension,
+                    x: 0, y: 8, z: 0,
+                    immersive: true,
+                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+                    dhEnabled: sceneManager.dhLodEnabled
+                )
+                dismissWindow(id: "TabletopVolume")
+                sceneManager.isTabletopOpen = false
+            }
         }
     }
 

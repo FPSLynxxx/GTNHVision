@@ -126,6 +126,13 @@ final class SpatialWMTests: XCTestCase {
             XCTAssertFalse(WMLayoutEngine.boxesOverlap(box1, box2, marginX: 0.0, marginY: 0.0))
         }
 
+        // Dock Master queries identify the root driver and count its docked subtree cleanly
+        XCTAssertTrue(store.isDockMaster(id: root.id))
+        XCTAssertFalse(store.isDockMaster(id: child.id))
+        XCTAssertGreaterThanOrEqual(store.dockedDescendantCount(for: root.id), 1)
+        XCTAssertEqual(store.dockMasterWindow(for: child.id)?.id, root.id)
+        XCTAssertEqual(store.dockMasterWindow(for: root.id)?.id, root.id)
+
         // Moving root moves docked subtree together!
         let oldChildX = store.window(id: child.id)?.position.x ?? 0
         store.beginDrag(id: root.id)
@@ -133,6 +140,12 @@ final class SpatialWMTests: XCTestCase {
         store.endDrag(id: root.id)
         let newChildX = store.window(id: child.id)?.position.x ?? 0
         XCTAssertLessThan(newChildX, oldChildX - 0.10)
+
+        // Undocking all children clears Master status on the root
+        store.undock(id: child.id)
+        store.undock(id: child2.id)
+        XCTAssertFalse(store.isDockMaster(id: root.id))
+        XCTAssertNil(store.dockMasterWindow(for: root.id))
     }
 
     func testLockGroupMoveResizeUIScaleAutoTidyPresetsAndPersistence() {
@@ -320,5 +333,12 @@ final class SpatialWMTests: XCTestCase {
         // Threshold alarm (< 25%) on 15% Diesel Fuel Tank must emit a 3D alert beacon!
         XCTAssertEqual(dashStore.triggeredWidgetBeacons.count, 1)
         XCTAssertEqual(dashStore.triggeredWidgetBeacons.first?.label, "Diesel Fuel Tank")
+        // Option A Tabletop stage lives inside SpatialWM: open by default in Tabletop, auto-hidden in 1:1 Space!
+        XCTAssertTrue(store.window(id: WMWindowKind.tabletop.id)?.isOpen == true)
+        XCTAssertTrue(store.visibleWindows.contains { $0.kind == .tabletop })
+        store.setActiveMode(.immersive)
+        XCTAssertFalse(store.visibleWindows.contains { $0.kind == .tabletop })
+        store.setActiveMode(.tabletop)
+        XCTAssertTrue(store.visibleWindows.contains { $0.kind == .tabletop })
     }
 }

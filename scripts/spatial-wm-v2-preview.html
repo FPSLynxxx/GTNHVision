@@ -176,11 +176,55 @@
     display: flex; flex-direction: column; overflow: visible;
   }
   .wm-window.is-docked { border-color: rgba(56, 189, 248, 0.62); }
+  .wm-window.is-master {
+    border-color: rgba(250, 204, 21, 0.78);
+    box-shadow:
+      0 22px 54px rgba(0, 0, 0, 0.34),
+      0 0 0 1.5px rgba(250, 204, 21, 0.38),
+      inset 0 1.2px 0 var(--glass-specular);
+  }
   .wm-window.is-locked-group {
     box-shadow:
       0 22px 54px rgba(0, 0, 0, 0.34),
       0 0 0 2px rgba(74, 222, 128, 0.52),
       inset 0 1.2px 0 var(--glass-specular);
+  }
+  .wm-window.is-tabletop-stage {
+    background: transparent !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border: 1px dashed rgba(56, 189, 248, 0.24);
+    box-shadow: none !important;
+    justify-content: flex-end;
+  }
+  .wm-window.is-tabletop-stage.is-master {
+    border-color: rgba(250, 204, 21, 0.52);
+  }
+  .wm-tabletop-hologram {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative; pointer-events: none;
+  }
+  .wm-tabletop-disc {
+    width: 78%; height: 68%; border-radius: 50%;
+    background: radial-gradient(ellipse at center, rgba(56,189,248,0.22) 0%, rgba(16,185,129,0.12) 48%, rgba(56,189,248,0.02) 74%, transparent 100%);
+    border: 1.5px solid rgba(56, 189, 248, 0.35);
+    box-shadow: 0 12px 40px rgba(56, 189, 248, 0.16), inset 0 0 28px rgba(56, 189, 248, 0.14);
+    transform: perspective(480px) rotateX(48deg);
+    display: grid; place-items: center;
+  }
+  .wm-tabletop-bar {
+    height: 64px; padding: 0 18px;
+    border-radius: 999px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(30px) saturate(190%);
+    -webkit-backdrop-filter: blur(30px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 16px 38px rgba(0,0,0,0.34), inset 0 1.2px 0 var(--glass-specular);
+    display: flex; align-items: center; gap: 14px; flex-shrink: 0;
+  }
+  .wm-window.is-master .wm-tabletop-bar {
+    border-color: rgba(250, 204, 21, 0.78);
+    box-shadow: 0 16px 38px rgba(0,0,0,0.34), 0 0 0 1.5px rgba(250, 204, 21, 0.38), inset 0 1.2px 0 var(--glass-specular);
   }
 
   /* Calm 64px Title Bar (44px buttons + 16px gaps = 60px gaze centers) */
@@ -210,6 +254,7 @@
     color: var(--fg-secondary); flex-shrink: 0;
   }
   .wm-badge.live { color: var(--green); background: rgba(74, 222, 128, 0.18); }
+  .wm-badge.master { color: #fde047; background: rgba(250, 204, 21, 0.22); border: 1px solid rgba(250, 204, 21, 0.42); }
   .wm-badge.dock { color: var(--accent); background: rgba(56, 189, 248, 0.18); }
   .wm-badge.group { color: #c084fc; background: rgba(192, 132, 252, 0.20); }
 
@@ -929,10 +974,11 @@
   const GROUP_COLOR_KEYS = Object.keys(GROUP_COLORS);
 
   const KINDS = {
-    waila:       { id: "waila",       title: "WAILA Inspector", short: "WAILA",  icon: "◰", w: 360, h: 288 },
-    alerts:      { id: "alerts",      title: "Machine Alerts",  short: "Alerts", icon: "⚠", w: 350, h: 250 },
-    dashboards:  { id: "dashboards",  title: "Custom GUIs",     short: "GUIs",   icon: "▦", w: 350, h: 240 },
-    environment: { id: "environment", title: "Environment",     short: "Env",    icon: "☀", w: 340, h: 220 }
+    tabletop:    { id: "tabletop",    title: "3D Tabletop",     short: "Tabletop", icon: "⬡", w: 460, h: 240, singletonOnly: true },
+    waila:       { id: "waila",       title: "WAILA Inspector", short: "WAILA",    icon: "◰", w: 360, h: 288 },
+    alerts:      { id: "alerts",      title: "Machine Alerts",  short: "Alerts",   icon: "⚠", w: 350, h: 250 },
+    dashboards:  { id: "dashboards",  title: "Custom GUIs",     short: "GUIs",     icon: "▦", w: 350, h: 240 },
+    environment: { id: "environment", title: "Environment",     short: "Env",      icon: "☀", w: 340, h: 220 }
   };
 
   // Soft-Delete Undo Toast (#3)
@@ -1063,13 +1109,14 @@
   }
 
   function defaultWindows() {
-    const cx = Math.max(380, (window.innerWidth - 480) * 0.5);
-    const cy = Math.max(260, window.innerHeight * 0.44);
+    const cx = Math.max(420, (window.innerWidth - 480) * 0.5);
+    const cy = Math.max(280, window.innerHeight * 0.46);
     return [
-      { id: "waila", kind: "waila", title: "WAILA Inspector", customName: null, baseWidth: 360, baseHeight: 288, userScale: 1, x: cx - 225, y: cy - 20, isOpen: true, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 10 },
-      { id: "alerts", kind: "alerts", title: "Machine Alerts", customName: null, baseWidth: 350, baseHeight: 250, userScale: 1, x: cx + 225, y: cy - 20, isOpen: true, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 11 },
-      { id: "dashboards", kind: "dashboards", title: "Custom GUIs", customName: null, baseWidth: 350, baseHeight: 240, userScale: 1, x: cx, y: cy + 250, isOpen: false, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 12 },
-      { id: "environment", kind: "environment", title: "Environment", customName: null, baseWidth: 340, baseHeight: 220, userScale: 1, x: cx - 190, y: cy + 230, isOpen: false, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 13 }
+      { id: "tabletop", kind: "tabletop", title: "3D Tabletop", customName: null, baseWidth: 460, baseHeight: 240, userScale: 1, x: cx, y: cy + 20, isOpen: true, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 9 },
+      { id: "waila", kind: "waila", title: "WAILA Inspector", customName: null, baseWidth: 360, baseHeight: 288, userScale: 1, x: cx - 458, y: cy - 10, isOpen: true, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 10 },
+      { id: "alerts", kind: "alerts", title: "Machine Alerts", customName: null, baseWidth: 350, baseHeight: 250, userScale: 1, x: cx + 455, y: cy - 10, isOpen: true, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 11 },
+      { id: "dashboards", kind: "dashboards", title: "Custom GUIs", customName: null, baseWidth: 350, baseHeight: 240, userScale: 1, x: cx, y: cy - 260, isOpen: false, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 12 },
+      { id: "environment", kind: "environment", title: "Environment", customName: null, baseWidth: 340, baseHeight: 220, userScale: 1, x: cx - 220, y: cy - 250, isOpen: false, isMinimized: false, presentation: "floating", dock: null, lockGroupId: null, isPositionLocked: false, isPopOut: false, payload: { type: "live" }, zOrder: 13 }
     ];
   }
 
@@ -1407,7 +1454,14 @@
   function syncUIsAcrossModes() {
     const targetMode = state.activeMode === "tabletop" ? "immersive" : "tabletop";
     const snap = captureSnapshot();
-    // Preserve destination mode's workspace orbit offset if it already had one
+    for (const w of snap.windows) {
+      if (w.kind === "tabletop") {
+        w.isOpen = (targetMode === "tabletop");
+        if (targetMode === "immersive") w.dock = null;
+      } else if (targetMode === "immersive" && w.dock && w.dock.parentId === "tabletop") {
+        w.dock = null;
+      }
+    }
     const prevTargetOrbit = state.modeSnapshots[targetMode]?.workspaceOrbit || { x: 0, y: 0 };
     snap.workspaceOrbit = clone(prevTargetOrbit);
     state.modeSnapshots[targetMode] = snap;
@@ -1637,6 +1691,40 @@
     return `<div class="cgui-grid">${gui.widgets.map(renderWidget).join("")}</div>`;
   }
 
+  function dockedDescendantCount(id) {
+    const visited = new Set([id]);
+    const q = [id];
+    while (q.length) {
+      const cur = q.pop();
+      for (const w of state.windows) {
+        if (w.isOpen && w.dock && w.dock.parentId === cur && !visited.has(w.id)) {
+          visited.add(w.id);
+          q.push(w.id);
+        }
+      }
+    }
+    return Math.max(0, visited.size - 1);
+  }
+
+  function isDockMaster(id) {
+    const w = state.windows.find(x => x.id === id);
+    return !!(w && w.isOpen && !w.dock && dockedDescendantCount(id) > 0);
+  }
+
+  function dockMasterWindow(id) {
+    let cur = state.windows.find(x => x.id === id);
+    if (!cur || !cur.isOpen) return null;
+    if (!cur.dock) return dockedDescendantCount(cur.id) > 0 ? cur : null;
+    const seen = new Set([cur.id]);
+    while (cur.dock && !seen.has(cur.dock.parentId)) {
+      const parent = state.windows.find(x => x.id === cur.dock.parentId && x.isOpen);
+      if (!parent) break;
+      seen.add(parent.id);
+      cur = parent;
+    }
+    return cur;
+  }
+
   function renderWorkspace() {
     document.body.classList.toggle("mode-immersive", state.activeMode === "immersive");
     document.body.classList.toggle("reduce-motion", state.reduceMotion);
@@ -1647,7 +1735,7 @@
     statusZone.innerHTML = "";
     tetherSvg.innerHTML = "";
 
-    const vis = state.areAllHidden ? [] : state.windows.filter(w => w.isOpen && !w.isMinimized);
+    const vis = state.areAllHidden ? [] : state.windows.filter(w => w.isOpen && !w.isMinimized && !(state.activeMode === "immersive" && w.kind === "tabletop"));
     const orbitCenter = Math.max(320, (window.innerWidth - 460) * 0.5);
 
     for (const w of vis) {
@@ -1701,13 +1789,14 @@
       const isEditing = state.renamingWinId === w.id;
       const menuOpen = state.openMenuId === w.id;
       const isPinnedPos = !!w.isPositionLocked;
+      const isMaster = isDockMaster(w.id);
+      const dockedChildren = isMaster ? dockedDescendantCount(w.id) : 0;
+      const masterWin = w.dock ? dockMasterWindow(w.id) : null;
 
+      const isTabletopStage = w.kind === "tabletop";
       wrap.style.width = sz.width + "px";
       wrap.style.height = sz.height + "px";
-      wrap.innerHTML = `
-        <div class="wm-scale-box" style="width:${w.baseWidth}px;height:${w.baseHeight + 64}px;zoom:${sz.scale.toFixed(4)};">
-        <div class="wm-window ${w.dock ? "is-docked" : ""}" style="width:${w.baseWidth}px;height:${w.baseHeight + 64}px;${grpColor ? `border-color:${grpColor};box-shadow:0 22px 54px rgba(0,0,0,0.34),0 0 0 2px ${grpColor}55,inset 0 1.2px 0 var(--glass-specular);` : ""}">
-          <div class="wm-titlebar">
+      const titlebarInner = `
             <div class="wm-title-left">
               <div class="wm-kind-icon">${isLockedWaila ? "🔒" : k.icon}</div>
               ${isEditing ? `
@@ -1715,28 +1804,30 @@
                 <button class="hig-icon-btn accent" data-save-rename="${w.id}" title="Save Name">✓</button>
               ` : `
                 <div class="wm-title-text">${displayTitle(w)}</div>
+                ${isMaster ? `<span class="wm-badge master" title="Master window — dragging moves ${dockedChildren} docked window${dockedChildren === 1 ? "" : "s"} together">👑 Master · +${dockedChildren}</span>` : ""}
                 ${isPinnedPos ? `<span class="wm-badge pinned">📌 Pinned</span>` : ""}
                 ${grp ? `<button class="wm-badge group-btn" data-jump-group="${grp.id}" style="color:${grpColor};background:${grpColor}26;" title="Configure ${grp.name}">${grp.name}</button>` : ""}
-                ${!isPinnedPos && !grp && isLockedWaila ? `<span class="wm-badge ${w.payload.liveAutoUpdate ? "live" : ""}">${w.payload.liveAutoUpdate ? "Live" : "Frozen"}</span>` : ""}
-                ${!isPinnedPos && !grp && w.dock ? `<span class="wm-badge dock">Docked</span>` : ""}
+                ${!isMaster && !isPinnedPos && !grp && isLockedWaila ? `<span class="wm-badge ${w.payload.liveAutoUpdate ? "live" : ""}">${w.payload.liveAutoUpdate ? "Live" : "Frozen"}</span>` : ""}
+                ${!isMaster && !isPinnedPos && !grp && w.dock ? `<span class="wm-badge dock" title="Docked to Master: ${masterWin ? displayTitle(masterWin) : "Master"}">Docked</span>` : ""}
               `}
             </div>
             ${!isEditing ? `
               <div class="wm-actions">
                 <button class="hig-icon-btn" data-menu-btn="${w.id}" title="Window Actions (Rename, Duplicate, Pin, Dock)">⋯</button>
                 <button class="hig-icon-btn" data-min-btn="${w.id}" title="Minimize ${displayTitle(w)}">−</button>
-                <button class="hig-icon-btn danger" data-close-btn="${w.id}" title="${w.isPopOut || isLockedWaila ? "Delete" : "Close"} ${displayTitle(w)}">✕</button>
+                ${!isTabletopStage ? `<button class="hig-icon-btn danger" data-close-btn="${w.id}" title="${w.isPopOut || isLockedWaila ? "Delete" : "Close"} ${displayTitle(w)}">✕</button>` : ""}
                 ${menuOpen ? `
-                  <div class="wm-menu">
+                  <div class="wm-menu" style="${isTabletopStage ? "top:auto;bottom:52px;" : ""}">
                     <button data-act="rename" data-wid="${w.id}">✎ Rename Window</button>
-                    <button data-act="duplicate" data-wid="${w.id}">⧉ Duplicate Window</button>
+                    ${!isTabletopStage ? `<button data-act="duplicate" data-wid="${w.id}">⧉ Duplicate Window</button>` : ""}
                     <button data-act="toggle-pos-lock" data-wid="${w.id}">${isPinnedPos ? "🔓 Unpin Position & Size" : "📌 Pin Position & Freeze Size"}</button>
                     <button data-act="mode-status" data-wid="${w.id}">▭ Send to Status Bar</button>
-                    <button data-act="mode-3d" data-wid="${w.id}">📍 Pin to 3D Machine</button>
+                    ${!isTabletopStage ? `<button data-act="mode-3d" data-wid="${w.id}">📍 Pin to 3D Machine</button>` : ""}
                     ${w.presentation !== "floating" ? `<button data-act="mode-float" data-wid="${w.id}">❏ Return to Floating</button>` : ""}
                     ${isLockedWaila ? `<button data-act="toggle-live" data-wid="${w.id}">${w.payload.liveAutoUpdate ? "❄ Freeze Live Updates" : "◉ Enable Live Auto-Update"}</button>` : ""}
                     ${w.dock ? `
                       <hr/>
+                      ${masterWin ? `<button disabled style="opacity:0.78;color:#fde047;cursor:default;">👑 Master: ${displayTitle(masterWin)}</button>` : ""}
                       ${(w.dock.edge === "left" || w.dock.edge === "right") ? `<button data-act="match-height" data-wid="${w.id}">↕ Match Neighbor Height</button>` : ""}
                       <button data-act="nudge-neg" data-wid="${w.id}">◀ Nudge Seam −36px</button>
                       <button data-act="nudge-pos" data-wid="${w.id}">▶ Nudge Seam +36px</button>
@@ -1744,9 +1835,21 @@
                     ` : ""}
                     ${grp ? `<hr/><button class="danger" data-act="ungroup" data-wid="${w.id}">🔓 Leave ${grp.name}</button>` : ""}
                   </div>` : ""}
-              </div>` : ""}
-          </div>
-          <div class="wm-body">${renderWindowBody(w)}</div>
+              </div>` : ""}`;
+      wrap.innerHTML = `
+        <div class="wm-scale-box" style="width:${w.baseWidth}px;height:${w.baseHeight + 64}px;zoom:${sz.scale.toFixed(4)};">
+        <div class="wm-window ${isTabletopStage ? "is-tabletop-stage" : ""} ${isMaster ? "is-master" : (w.dock ? "is-docked" : "")}" style="width:${w.baseWidth}px;height:${w.baseHeight + 64}px;${grpColor ? `border-color:${grpColor};box-shadow:0 22px 54px rgba(0,0,0,0.34),0 0 0 2px ${grpColor}55,inset 0 1.2px 0 var(--glass-specular);` : ""}">
+          ${isTabletopStage ? `
+            <div class="wm-tabletop-hologram">
+              <div class="wm-tabletop-disc">
+                <span style="font-size:12px;font-weight:700;color:rgba(224,242,254,0.85);letter-spacing:0.04em;">3D HOLOGRAPHIC STAGE · OVERWORLD</span>
+              </div>
+            </div>
+            <div class="wm-tabletop-bar">${titlebarInner}</div>
+          ` : `
+            <div class="wm-titlebar">${titlebarInner}</div>
+            <div class="wm-body">${renderWindowBody(w)}</div>
+          `}
         </div>
         </div>
         ${w.presentation === "floating" && !isPinnedPos ? `
@@ -1877,18 +1980,29 @@
             ${state.selectedForGroup.size >= 2 ? `<button class="pill-btn primary" id="btn-lock-group" style="min-height:32px;font-size:11px;padding:0 10px;">🔗 Lock ${state.selectedForGroup.size} Together</button>` : `<span style="font-size:11px;color:var(--fg-secondary);">Check 2+ to lock group</span>`}
           </div>
           <div style="display:flex;flex-direction:column;gap:8px;">
-            ${openWins.length ? openWins.map(w => `
+            ${openWins.length ? openWins.map(w => {
+              const isMaster = isDockMaster(w.id);
+              const dCount = isMaster ? dockedDescendantCount(w.id) : 0;
+              const masterWin = w.dock ? dockMasterWindow(w.id) : null;
+              const dockLabel = isMaster
+                ? ` · Master (+${dCount} docked)`
+                : (w.dock ? ` · Docked → ${masterWin ? displayTitle(masterWin) : "Master"}` : "");
+              return `
               <div class="list-row">
                 <input type="checkbox" data-grp-chk="${w.id}" ${state.selectedForGroup.has(w.id) ? "checked" : ""} title="Select for Lock Group" />
                 <div class="meta">
-                  <div class="name">${displayTitle(w)}</div>
-                  <div class="sub">${w.presentation}${w.isMinimized ? " · Minimized" : ""}${w.dock ? " · Docked" : ""}${w.lockGroupId ? " · Locked Group" : ""}</div>
+                  <div class="name" style="display:flex;align-items:center;gap:6px;">
+                    <span>${displayTitle(w)}</span>
+                    ${isMaster ? `<span class="wm-badge master" style="font-size:10px;padding:2px 7px;">👑 Master</span>` : ""}
+                  </div>
+                  <div class="sub">${w.presentation}${w.isMinimized ? " · Minimized" : ""}${dockLabel}${w.lockGroupId ? " · Locked Group" : ""}</div>
                 </div>
                 <button class="hig-icon-btn" data-hub-pin="${w.id}" title="${w.isPositionLocked ? "Unpin Position" : "Pin Position & Freeze Size"}" style="width:36px;height:36px;${w.isPositionLocked ? "color:var(--amber);background:rgba(251,191,36,0.22);" : ""}">📌</button>
                 <button class="hig-icon-btn" data-hub-dup="${w.id}" title="Duplicate Window" style="width:36px;height:36px;">⧉</button>
                 <button class="hig-icon-btn" data-hub-min="${w.id}" title="${w.isMinimized ? "Restore" : "Minimize"}" style="width:36px;height:36px;">${w.isMinimized ? "⤢" : "−"}</button>
                 <button class="hig-icon-btn danger" data-hub-close="${w.id}" title="${w.isPopOut || w.payload?.type === "lockedWaila" ? "Delete" : "Close"}" style="width:36px;height:36px;">✕</button>
-              </div>`).join("") : `<div style="font-size:13px;color:var(--fg-secondary);">No spawned windows open. Tap a panel above!</div>`}
+              </div>`;
+            }).join("") : `<div style="font-size:13px;color:var(--fg-secondary);">No spawned windows open. Tap a panel above!</div>`}
           </div>
         </div>`;
     } else if (state.hubTab === "guimaker") {
