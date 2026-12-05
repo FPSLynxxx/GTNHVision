@@ -57,14 +57,14 @@ public final class DistantHorizonsLodEngine {
     private static final int TIER5_RADIUS_FLUSH = 3; // 7x7 flush interior tiles of 1024x1024 = 7168x7168 (for Tier 6)
     private static final int TIER5_RADIUS_512CH = 4; // 9x9 rounded tiles of 1024x1024 = 9216x9216 (~288 ch radius / 576ch across!)
     private static final int TIER6_RADIUS_8KM = 4;   // 9x9 rounded tiles of 2048x2048 = 18432x18432 (~576 ch radius / 1152ch across!)
-    private static final int PARALLEL_WORKERS = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
+    private static final int PARALLEL_WORKERS = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 4));
     private static final int IN_FLIGHT_WINDOW = PARALLEL_WORKERS * 3; // Streaming CompletionService window (zero wave blocking!)
     private static final long EMPTY_TILE_RETRY_MS = 6000L;
 
     private final ExecutorService coordinator = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "GTNHVision-DH-Coord");
         t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY - 1);
+        t.setPriority(Thread.MIN_PRIORITY + 1);
         return t;
     });
 
@@ -72,7 +72,7 @@ public final class DistantHorizonsLodEngine {
     private final ExecutorService tilePool = Executors.newFixedThreadPool(PARALLEL_WORKERS, r -> {
         Thread t = new Thread(r, "GTNHVision-DH-LOD-" + poolIdx.getAndIncrement());
         t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY - 1);
+        t.setPriority(Thread.MIN_PRIORITY + 1);
         return t;
     });
 
@@ -1191,7 +1191,7 @@ public final class DistantHorizonsLodEngine {
         boolean[] valid = new boolean[gridCells];
 
         // Multi-slice Layer 1 (trees over grass, overhangs, Nether floor): T1-2 Overworld, T1-3 Nether
-        final boolean wantSubLayer = (tier <= 3);
+        final boolean wantSubLayer = (tier <= 2) || (dim == -1 && tier <= 3);
         int[] subTopY = wantSubLayer ? new int[gridCells] : null;
         int[] subRgb = wantSubLayer ? new int[gridCells] : null;
         byte[] subSky = wantSubLayer ? new byte[gridCells] : null;
@@ -1453,41 +1453,116 @@ public final class DistantHorizonsLodEngine {
                             rgb, tex & 0xFF, packedLight);
                 }
             }
-            // Emit downward side skirts on Layer 1 (sub-surface floor under trees/overhangs & Nether caverns)
-            // in ALL dimensions so sloped forest floors and overhangs never reveal see-through sky gaps!
+            // 1D greedy-merged downward side skirts on Layer 1 (sub-surface floor under trees/overhangs & Nether caverns)
+            // in ALL dimensions so sloped forest floors stay 100% solid without per-cell quad bloat!
             int subMaxDrop = 48;
             int subBorderSkirt = 24;
+            // +Z and -Z Layer 1 skirts (merge runs along gx)
             for (int gz = 0; gz < gridRes; gz++) {
-                for (int gx = 0; gx < gridRes; gx++) {
+                int z0 = gz * cell, z1 = z0 + cell;
+                int gx = 0;
+                while (gx < gridRes) {
                     int idx = gz * gridRes + gx;
-                    if (!subValid[idx]) continue;
+                    if (!subValid[idx]) { gx++; continue; }
                     int y = subTopY[idx];
+                    int sNy = resolveSubNeighborY(gx, gz + 1, gridRes, topY, subTopY, valid, subValid, southNbr, y, subBorderSkirt, 0);
+                    if (y - sNy < 1) { gx++; continue; }
+                    int yb = Math.max(sNy, y - subMaxDrop);
                     int rgb = subRgb[idx];
+                    int mk = roundRgbMask(rgb, rgbMergeMask);
                     int pl = ((subSky[idx] & 0xF) << 4) | (subBlk[idx] & 0xF);
                     int tex = (tier >= 4) ? 0 : (subTopTex[idx] & 0xFF);
-                    int x0 = gx * cell, x1 = x0 + cell;
-                    int z0 = gz * cell, z1 = z0 + cell;
-
-                    int sNy = resolveSubNeighborY(gx, gz + 1, gridRes, topY, subTopY, valid, subValid, southNbr, y, subBorderSkirt, 0);
-                    if (y - sNy >= 1) {
-                        int yb = Math.max(sNy, y - subMaxDrop);
-                        qb.addSkirtQuad(x0, y, z1, x0, yb, z1, x1, yb, z1, x1, y, z1, 2, rgb, tex, pl);
+                    int run = 1;
+                    while (gx + run < gridRes) {
+                        int nIdx = gz * gridRes + (gx + run);
+                        if (!subValid[nIdx] || subTopY[nIdx] != y || roundRgbMask(subRgb[nIdx], rgbMergeMask) != mk
+                                || (((subSky[nIdx] & 0xF) << 4) | (subBlk[nIdx] & 0xF)) != pl
+                                || ((tier >= 4) ? 0 : (subTopTex[nIdx] & 0xFF)) != tex) break;
+                        int nNy = resolveSubNeighborY(gx + run, gz + 1, gridRes, topY, subTopY, valid, subValid, southNbr, y, subBorderSkirt, 0);
+                        if (y - nNy < 1 || Math.max(nNy, y - subMaxDrop) != yb) break;
+                        run++;
                     }
-                    int nNy = resolveSubNeighborY(gx, gz - 1, gridRes, topY, subTopY, valid, subValid, northNbr, y, subBorderSkirt, 1);
-                    if (y - nNy >= 1) {
-                        int yb = Math.max(nNy, y - subMaxDrop);
-                        qb.addSkirtQuad(x1, y, z0, x1, yb, z0, x0, yb, z0, x0, y, z0, 3, rgb, tex, pl);
+                    qb.addSkirtQuad(gx * cell, y, z1, gx * cell, yb, z1, (gx + run) * cell, yb, z1, (gx + run) * cell, y, z1, 2, rgb, tex, pl);
+                    gx += run;
+                }
+                gx = 0;
+                while (gx < gridRes) {
+                    int idx = gz * gridRes + gx;
+                    if (!subValid[idx]) { gx++; continue; }
+                    int y = subTopY[idx];
+                    int nNy0 = resolveSubNeighborY(gx, gz - 1, gridRes, topY, subTopY, valid, subValid, northNbr, y, subBorderSkirt, 1);
+                    if (y - nNy0 < 1) { gx++; continue; }
+                    int yb = Math.max(nNy0, y - subMaxDrop);
+                    int rgb = subRgb[idx];
+                    int mk = roundRgbMask(rgb, rgbMergeMask);
+                    int pl = ((subSky[idx] & 0xF) << 4) | (subBlk[idx] & 0xF);
+                    int tex = (tier >= 4) ? 0 : (subTopTex[idx] & 0xFF);
+                    int run = 1;
+                    while (gx + run < gridRes) {
+                        int nIdx = gz * gridRes + (gx + run);
+                        if (!subValid[nIdx] || subTopY[nIdx] != y || roundRgbMask(subRgb[nIdx], rgbMergeMask) != mk
+                                || (((subSky[nIdx] & 0xF) << 4) | (subBlk[nIdx] & 0xF)) != pl
+                                || ((tier >= 4) ? 0 : (subTopTex[nIdx] & 0xFF)) != tex) break;
+                        int nNy = resolveSubNeighborY(gx + run, gz - 1, gridRes, topY, subTopY, valid, subValid, northNbr, y, subBorderSkirt, 1);
+                        if (y - nNy < 1 || Math.max(nNy, y - subMaxDrop) != yb) break;
+                        run++;
                     }
-                    int eNy = resolveSubNeighborY(gx + 1, gz, gridRes, topY, subTopY, valid, subValid, eastNbr, y, subBorderSkirt, 2);
-                    if (y - eNy >= 1) {
-                        int yb = Math.max(eNy, y - subMaxDrop);
-                        qb.addSkirtQuad(x1, y, z1, x1, yb, z1, x1, yb, z0, x1, y, z0, 4, rgb, tex, pl);
+                    qb.addSkirtQuad((gx + run) * cell, y, z0, (gx + run) * cell, yb, z0, gx * cell, yb, z0, gx * cell, y, z0, 3, rgb, tex, pl);
+                    gx += run;
+                }
+            }
+            // +X and -X Layer 1 skirts (merge runs along gz)
+            for (int gx = 0; gx < gridRes; gx++) {
+                int x0 = gx * cell, x1 = x0 + cell;
+                int gz = 0;
+                while (gz < gridRes) {
+                    int idx = gz * gridRes + gx;
+                    if (!subValid[idx]) { gz++; continue; }
+                    int y = subTopY[idx];
+                    int eNy0 = resolveSubNeighborY(gx + 1, gz, gridRes, topY, subTopY, valid, subValid, eastNbr, y, subBorderSkirt, 2);
+                    if (y - eNy0 < 1) { gz++; continue; }
+                    int yb = Math.max(eNy0, y - subMaxDrop);
+                    int rgb = subRgb[idx];
+                    int mk = roundRgbMask(rgb, rgbMergeMask);
+                    int pl = ((subSky[idx] & 0xF) << 4) | (subBlk[idx] & 0xF);
+                    int tex = (tier >= 4) ? 0 : (subTopTex[idx] & 0xFF);
+                    int run = 1;
+                    while (gz + run < gridRes) {
+                        int nIdx = (gz + run) * gridRes + gx;
+                        if (!subValid[nIdx] || subTopY[nIdx] != y || roundRgbMask(subRgb[nIdx], rgbMergeMask) != mk
+                                || (((subSky[nIdx] & 0xF) << 4) | (subBlk[nIdx] & 0xF)) != pl
+                                || ((tier >= 4) ? 0 : (subTopTex[nIdx] & 0xFF)) != tex) break;
+                        int nNy = resolveSubNeighborY(gx + 1, gz + run, gridRes, topY, subTopY, valid, subValid, eastNbr, y, subBorderSkirt, 2);
+                        if (y - nNy < 1 || Math.max(nNy, y - subMaxDrop) != yb) break;
+                        run++;
                     }
-                    int wNy = resolveSubNeighborY(gx - 1, gz, gridRes, topY, subTopY, valid, subValid, westNbr, y, subBorderSkirt, 3);
-                    if (y - wNy >= 1) {
-                        int yb = Math.max(wNy, y - subMaxDrop);
-                        qb.addSkirtQuad(x0, y, z0, x0, yb, z0, x0, yb, z1, x0, y, z1, 5, rgb, tex, pl);
+                    qb.addSkirtQuad(x1, y, (gz + run) * cell, x1, yb, (gz + run) * cell, x1, yb, gz * cell, x1, y, gz * cell, 4, rgb, tex, pl);
+                    gz += run;
+                }
+                gz = 0;
+                while (gz < gridRes) {
+                    int idx = gz * gridRes + gx;
+                    if (!subValid[idx]) { gz++; continue; }
+                    int y = subTopY[idx];
+                    int wNy0 = resolveSubNeighborY(gx - 1, gz, gridRes, topY, subTopY, valid, subValid, westNbr, y, subBorderSkirt, 3);
+                    if (y - wNy0 < 1) { gz++; continue; }
+                    int yb = Math.max(wNy0, y - subMaxDrop);
+                    int rgb = subRgb[idx];
+                    int mk = roundRgbMask(rgb, rgbMergeMask);
+                    int pl = ((subSky[idx] & 0xF) << 4) | (subBlk[idx] & 0xF);
+                    int tex = (tier >= 4) ? 0 : (subTopTex[idx] & 0xFF);
+                    int run = 1;
+                    while (gz + run < gridRes) {
+                        int nIdx = (gz + run) * gridRes + gx;
+                        if (!subValid[nIdx] || subTopY[nIdx] != y || roundRgbMask(subRgb[nIdx], rgbMergeMask) != mk
+                                || (((subSky[nIdx] & 0xF) << 4) | (subBlk[nIdx] & 0xF)) != pl
+                                || ((tier >= 4) ? 0 : (subTopTex[nIdx] & 0xFF)) != tex) break;
+                        int nNy = resolveSubNeighborY(gx - 1, gz + run, gridRes, topY, subTopY, valid, subValid, westNbr, y, subBorderSkirt, 3);
+                        if (y - nNy < 1 || Math.max(nNy, y - subMaxDrop) != yb) break;
+                        run++;
                     }
+                    qb.addSkirtQuad(x0, y, gz * cell, x0, yb, gz * cell, x0, yb, (gz + run) * cell, x0, y, (gz + run) * cell, 5, rgb, tex, pl);
+                    gz += run;
                 }
             }
         }
@@ -2114,13 +2189,13 @@ public final class DistantHorizonsLodEngine {
 
     /**
      * Per-tier grid resolution matching desktop Distant Horizons (`maxHorizontalResolution = "BLOCK"`):
-     * - High (`64x64 Native DH`): Tiers 1-4 sample full native 64x64 DH sections (1/2/4/8 blocks/cell!),
-     *   Tiers 5-6 sample crisp 32x32 (32/64 blocks/cell) for locked 90 fps at 8km!
-     * - Fast (`32x32 Fast`): Tiers 1-3 sample 32x32, Tiers 4-6 sample 16x16 (eliminates chunky 256-block slabs!).
+     * - High (`64x64 Native DH`): Tiers 1-2 sample full native 64x64 DH sections (true 1-block & 2-block!),
+     *   Tiers 3-6 sample crisp 32x32 (8/16/32/64 blocks/cell) for zero-stutter 90 fps at 8km!
+     * - Fast (`32x32 Fast`): Tiers 1-3 sample 32x32, Tiers 4-6 sample 16x16.
      */
     private static int resolveGridRes(int tier, boolean highQuality) {
         if (highQuality) {
-            return (tier <= 4) ? GRID_RES_HIGH : 32;
+            return (tier <= 2) ? GRID_RES_HIGH : 32;
         }
         return (tier >= 4) ? 16 : GRID_RES_FAST;
     }

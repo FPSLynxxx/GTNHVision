@@ -2090,9 +2090,11 @@ final class SceneManager: ObservableObject {
 
         let nowT = CACurrentMediaTime()
         // S6: Defer DH ring builds until worldOrigin locks so tiles never bake against (0, 0, 0)!
+        // Use a 0.35s quiet-window (or 64-tile batch) + 1-ring-per-tick upload cap so streaming 64x64 DH tiles
+        // NEVER stalls `@MainActor` with simultaneous multi-ring `LowLevelMesh` GPU allocations!
         let dhReady = hasLockedWorldOrigin
             && !dirtyDhRings.isEmpty
-            && ((nowT - lastDhTileArrivalTime) >= 0.14 || dirtyDhBatchChanges >= 32)
+            && ((nowT - lastDhTileArrivalTime) >= 0.35 || dirtyDhBatchChanges >= 64)
 
         if pendingOrder.isEmpty && !dhReady {
             // Once mesh queues are idle, flush deferred static collision BVHs (2/tick) & brand-new atlas slots!
@@ -2120,14 +2122,22 @@ final class SceneManager: ObservableObject {
                 }
             }
 
-            // Coalesce dirty DH tiles per spatial quadrant ring (Tier 1 = 1 ring; Tiers 2-6 = 4 quadrants each -> <= 21 draw calls)
+            // Coalesce dirty DH tiles per spatial quadrant ring — cap to 1 ring rebuild per drain tick
+            // (nearest tier first!) so `@MainActor` LowLevelMesh uploads never hitch stereo 90 fps!
             let ringsToRebuild: [DhRingKey]
             if dhReady {
-                ringsToRebuild = self.dirtyDhRings.sorted {
+                let sortedDirty = self.dirtyDhRings.sorted {
                     ($0.tier, $0.qx, $0.qz) < ($1.tier, $1.qx, $1.qz)
                 }
-                self.dirtyDhRings.removeAll()
-                self.dirtyDhBatchChanges = 0
+                if let first = sortedDirty.first {
+                    ringsToRebuild = [first]
+                    self.dirtyDhRings.remove(first)
+                } else {
+                    ringsToRebuild = []
+                }
+                if self.dirtyDhRings.isEmpty {
+                    self.dirtyDhBatchChanges = 0
+                }
             } else {
                 ringsToRebuild = []
             }

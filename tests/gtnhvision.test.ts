@@ -864,7 +864,7 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(cpSwift).toContain("DH Horizon Fog");
     expect(dhJava).toContain("configEpoch");
     expect(dhJava).toContain("lastDhAtlasFlushMs");
-    expect(dhJava).toMatch(/if \(highQuality\)\s*\{\s*return \(tier <= 4\) \? GRID_RES_HIGH : 32;/);
+    expect(dhJava).toMatch(/if \(highQuality\)\s*\{\s*return \(tier <= 2\) \? GRID_RES_HIGH : 32;/);
     expect(dhJava).toContain("TIER5_RADIUS_512CH");
     expect(dhJava).toContain("TIER6_RADIUS_8KM");
     expect(wireSwift).toContain("case mega512 = 5");

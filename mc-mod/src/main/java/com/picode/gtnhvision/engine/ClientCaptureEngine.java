@@ -2163,61 +2163,59 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
      * Tinkers' Drying Racks/Casting blocks, and Thaumcraft Pedestals at 1 Hz so item icon changes update live.
      */
     private void scanDisplayTileChanges(World world, int pcx, int pcz) {
-        if (world == null || world.loadedTileEntityList == null) return;
+        if (world == null) return;
         int dim = world.provider.dimensionId;
         try {
-            List<?> tiles = new ArrayList<>(world.loadedTileEntityList);
-            for (Object obj : tiles) {
-                if (!(obj instanceof TileEntity)) continue;
-                TileEntity te = (TileEntity) obj;
-                if (te.isInvalid()) continue;
-                int cx = te.xCoord >> 4, cz = te.zCoord >> 4;
-                if (Math.abs(cx - pcx) > chunkRadius || Math.abs(cz - pcz) > chunkRadius) continue;
-
-                String cls = te.getClass().getName();
-                int hash = 0;
-                boolean tracked = false;
-                if (cls.startsWith("com.jaquadro.minecraft.storagedrawers.")) {
-                    tracked = true;
-                    Method countM = findNoArgMethodCached(DRAWER_GET_COUNT_CACHE, te.getClass(), "getDrawerCount");
-                    Method getDrawerM = DRAWER_GET_DRAWER_CACHE.computeIfAbsent(te.getClass(), c -> {
-                        try { return c.getMethod("getDrawer", int.class); } catch (Throwable t) { return null; }
-                    });
-                    if (countM != null && getDrawerM != null) {
-                        int count = ((Number) countM.invoke(te)).intValue();
-                        for (int i = 0; i < Math.min(4, count); i++) {
-                            Object d = getDrawerM.invoke(te, i);
-                            if (d == null) continue;
-                            Method pm = findNoArgMethodCached(IDRAWER_GET_PROTO_CACHE, d.getClass(), "getStoredItemPrototype");
-                            ItemStack st = pm != null ? (ItemStack) pm.invoke(d) : null;
-                            hash = hash * 31 + hashItemStackIdentity(st);
+            forEachNearbyTileEntity(world, pcx, pcz, te -> {
+                try {
+                    String cls = te.getClass().getName();
+                    int hash = 0;
+                    boolean tracked = false;
+                    if (cls.startsWith("com.jaquadro.minecraft.storagedrawers.")) {
+                        tracked = true;
+                        Method countM = findNoArgMethodCached(DRAWER_GET_COUNT_CACHE, te.getClass(), "getDrawerCount");
+                        Method getDrawerM = DRAWER_GET_DRAWER_CACHE.computeIfAbsent(te.getClass(), c -> {
+                            try { return c.getMethod("getDrawer", int.class); } catch (Throwable t) { return null; }
+                        });
+                        if (countM != null && getDrawerM != null) {
+                            int count = ((Number) countM.invoke(te)).intValue();
+                            for (int i = 0; i < Math.min(4, count); i++) {
+                                Object d = getDrawerM.invoke(te, i);
+                                if (d == null) continue;
+                                Method pm = findNoArgMethodCached(IDRAWER_GET_PROTO_CACHE, d.getClass(), "getStoredItemPrototype");
+                                ItemStack st = pm != null ? (ItemStack) pm.invoke(d) : null;
+                                hash = hash * 31 + hashItemStackIdentity(st);
+                            }
+                        }
+                    } else if (cls.equals("mcp.mobius.betterbarrels.common.blocks.TileEntityBarrel")) {
+                        tracked = true;
+                        Method sm = findNoArgMethodCached(JABBA_GET_STORED_CACHE, te.getClass(), "getStoredItemType");
+                        hash = hashItemStackIdentity(sm != null ? (ItemStack) sm.invoke(te) : null);
+                    } else if (cls.endsWith(".TilePlacedItem")) {
+                        tracked = true;
+                        Method gm = findNoArgMethodCached(PLACED_GET_STACK_CACHE, te.getClass(), "getStack");
+                        hash = hashItemStackIdentity(gm != null ? (ItemStack) gm.invoke(te) : null);
+                    } else if (cls.equals("tconstruct.blocks.logic.DryingRackLogic")
+                            || cls.equals("tconstruct.smeltery.logic.CastingTableLogic")
+                            || cls.equals("tconstruct.smeltery.logic.CastingBasinLogic")
+                            || cls.equals("thaumcraft.common.tiles.TilePedestal")) {
+                        tracked = true;
+                        if (te instanceof IInventory && ((IInventory) te).getSizeInventory() > 0) {
+                            hash = hashItemStackIdentity(((IInventory) te).getStackInSlot(0));
                         }
                     }
-                } else if (cls.equals("mcp.mobius.betterbarrels.common.blocks.TileEntityBarrel")) {
-                    tracked = true;
-                    Method sm = findNoArgMethodCached(JABBA_GET_STORED_CACHE, te.getClass(), "getStoredItemType");
-                    hash = hashItemStackIdentity(sm != null ? (ItemStack) sm.invoke(te) : null);
-                } else if (cls.endsWith(".TilePlacedItem")) {
-                    tracked = true;
-                    Method gm = findNoArgMethodCached(PLACED_GET_STACK_CACHE, te.getClass(), "getStack");
-                    hash = hashItemStackIdentity(gm != null ? (ItemStack) gm.invoke(te) : null);
-                } else if (cls.equals("tconstruct.blocks.logic.DryingRackLogic")
-                        || cls.equals("tconstruct.smeltery.logic.CastingTableLogic")
-                        || cls.equals("tconstruct.smeltery.logic.CastingBasinLogic")
-                        || cls.equals("thaumcraft.common.tiles.TilePedestal")) {
-                    tracked = true;
-                    if (te instanceof IInventory && ((IInventory) te).getSizeInventory() > 0) {
-                        hash = hashItemStackIdentity(((IInventory) te).getStackInSlot(0));
+                    if (!tracked) return;
+                    long posKey = (((long) (te.xCoord & 0x3FFFFFF)) << 38)
+                            | (((long) (te.zCoord & 0x3FFFFFF)) << 12)
+                            | (te.yCoord & 0xFFFL);
+                    Integer prev = lastDisplayHashes.put(posKey, hash);
+                    if (prev != null && prev != hash) {
+                        markDirtyPriority(dim, te.xCoord >> 4, te.yCoord >> 4, te.zCoord >> 4, true);
                     }
-                }
-                if (!tracked) continue;
-                long posKey = (((long) (te.xCoord & 0x3FFFFFF)) << 38)
-                        | (((long) (te.zCoord & 0x3FFFFFF)) << 12)
-                        | (te.yCoord & 0xFFFL);
-                Integer prev = lastDisplayHashes.put(posKey, hash);
-                if (prev != null && prev != hash) {
-                    markDirtyPriority(dim, cx, te.yCoord >> 4, cz, true);
-                }
+                } catch (Throwable ignored) {}
+            });
+            if (lastDisplayHashes.size() > 2048) {
+                lastDisplayHashes.clear();
             }
         } catch (Throwable ignored) {}
     }
