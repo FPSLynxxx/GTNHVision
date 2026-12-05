@@ -435,7 +435,7 @@ final class SpatialWMTests: XCTestCase {
             wailaError: nil, validateId: nil, isValid: true
         )
         let locked = store.duplicateAndLockWaila(result: inspectWithPng)
-        if let cacheKey = locked.payload.wailaImageCacheKey {
+        if let cacheKey = locked.payload.cachedImageKey {
             _ = cache.storeBase64Sync(tinyPngB64, forKey: cacheKey)
             store.close(id: locked.id)
             XCTAssertNotNil(cache.image(forKey: cacheKey), "PNG cache should survive close so Undo restores cleanly")
