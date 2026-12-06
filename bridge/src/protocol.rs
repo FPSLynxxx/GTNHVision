@@ -247,4 +247,103 @@ mod tests {
         assert_eq!(snap.active_meshes, 42);
         assert_eq!(raw, json);
     }
+
+    #[test]
+    fn encodes_hello_atlas_with_utf8_name_and_png_bytes() {
+        let png = [0x89u8, 0x50, 0x4E, 0x47, 1, 2, 3, 4];
+        let world = "GTNH 2.9.0 — Base";
+        let frame = encode_hello_atlas(2048, 1024, 64, 32, world, &png);
+        assert_eq!(frame[0], MSG_HELLO_ATLAS);
+        let payload_len = u32::from_le_bytes(frame[1..5].try_into().unwrap()) as usize;
+        assert_eq!(payload_len, frame.len() - 5);
+        let p = &frame[5..];
+        assert_eq!(u32::from_le_bytes(p[0..4].try_into().unwrap()), PROTOCOL_VERSION);
+        assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 2048);
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1024);
+        assert_eq!(u16::from_le_bytes(p[12..14].try_into().unwrap()), 64);
+        assert_eq!(u16::from_le_bytes(p[14..16].try_into().unwrap()), 32);
+        let name_len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+        assert_eq!(std::str::from_utf8(&p[20..20 + name_len]).unwrap(), world);
+        let png_off = 20 + name_len;
+        let png_len = u32::from_le_bytes(p[png_off..png_off + 4].try_into().unwrap()) as usize;
+        assert_eq!(png_len, png.len());
+        assert_eq!(&p[png_off + 4..png_off + 4 + png_len], &png);
+    }
+
+    #[test]
+    fn encodes_telemetry_json_with_camel_case_fields() {
+        let tick = TelemetryTick {
+            world: "GTNH".to_string(),
+            mode: "demo".to_string(),
+            tps: 20.0,
+            mspt: 9.5,
+            near_subchunks: 18,
+            dh_tiles: 0,
+            total_triangles: 42_000,
+            origin_x: -240,
+            origin_y: 64,
+            origin_z: 132,
+        };
+        let frame = encode_telemetry(&tick);
+        assert_eq!(frame[0], MSG_TELEMETRY_TICK);
+        let len = u32::from_le_bytes(frame[1..5].try_into().unwrap()) as usize;
+        assert_eq!(len, frame.len() - 5);
+        let val: serde_json::Value = serde_json::from_slice(&frame[5..]).unwrap();
+        assert_eq!(val["world"], "GTNH");
+        assert_eq!(val["nearSubchunks"], 18);
+        assert_eq!(val["totalTriangles"], 42_000);
+        assert_eq!(val["originX"], -240);
+    }
+
+    #[test]
+    fn decodes_camera_focus_and_rejects_malformed_frames() {
+        let mut payload = Vec::with_capacity(19);
+        payload.extend_from_slice(&(-1i32).to_le_bytes());
+        payload.extend_from_slice(&(-240.5f32).to_le_bytes());
+        payload.extend_from_slice(&(64.0f32).to_le_bytes());
+        payload.extend_from_slice(&(132.25f32).to_le_bytes());
+        payload.push(0x03); // immersive + useBaseAnchor
+        payload.push(4);
+        payload.push(0x12);
+        let frame = wrap_frame(MSG_CAMERA_FOCUS, &payload);
+
+        let cf = decode_camera_focus(&frame).expect("valid camera focus");
+        assert_eq!(cf.dim, -1);
+        assert!((cf.x + 240.5).abs() < 1e-4);
+        assert!((cf.y - 64.0).abs() < 1e-4);
+        assert!((cf.z - 132.25).abs() < 1e-4);
+        assert_eq!(cf.mode, 0x03);
+        assert_eq!(cf.near_radius, 4);
+        assert!(cf.dh_enabled);
+
+        // Truncated or wrong opcode returns None
+        assert!(decode_camera_focus(&frame[..4]).is_none());
+        assert!(decode_camera_focus(&frame[..23]).is_none());
+        let mut bad_op = frame.clone();
+        bad_op[0] = MSG_TELEMETRY_TICK;
+        assert!(decode_camera_focus(&bad_op).is_none());
+    }
+
+    #[test]
+    fn client_perf_supports_rss_mb_alias_and_rejects_invalid_inputs() {
+        let legacy_json = r#"{"timestampMs":1,"fps":60.0,"avgFrameMs":16.6,"p95FrameMs":17.0,"maxFrameMs":19.0,"rssMb":256.0,"activeMeshes":5,"activeTriangles":100,"pendingMeshes":0,"mode":"immersive","xrayFilter":"All","maxY":256}"#;
+        let frame = wrap_frame(MSG_CLIENT_PERF, legacy_json.as_bytes());
+        let (snap, _) = decode_client_perf(&frame).expect("rssMb alias should decode");
+        assert_eq!(snap.rss_mb, 256.0);
+
+        assert!(decode_client_perf(&[]).is_none());
+        assert!(decode_client_perf(&wrap_frame(MSG_TELEMETRY_TICK, legacy_json.as_bytes())).is_none());
+        assert!(decode_client_perf(&wrap_frame(MSG_CLIENT_PERF, b"{bad json")).is_none());
+        let mut truncated = frame.clone();
+        truncated.pop();
+        assert!(decode_client_perf(&truncated).is_none());
+    }
+
+    #[test]
+    fn render_layer_all_matches_sequential_discriminants() {
+        assert_eq!(RenderLayer::ALL.len(), RenderLayer::COUNT);
+        for (idx, layer) in RenderLayer::ALL.iter().enumerate() {
+            assert_eq!(*layer as usize, idx);
+        }
+    }
 }

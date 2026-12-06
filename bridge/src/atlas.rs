@@ -689,3 +689,58 @@ fn make_ore_tile(stone: [u8; 4], ore: [u8; 4]) -> RgbaImage {
         if speck { Rgba(ore) } else { Rgba(stone) }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_builtin_atlas_png_with_valid_grid_and_non_overlapping_uvs() {
+        let atlas = TextureAtlas::build(None, None).expect("builtin atlas build");
+        assert_eq!(atlas.tile_names.len(), 40);
+        assert_eq!(atlas.tile_px, 64); // 16 * 4x upscale when <= 1600 tiles
+        assert_eq!(atlas.width, atlas.tiles_per_row as u32 * atlas.tile_px as u32);
+        assert!(atlas.height >= atlas.tile_px as u32);
+        assert!(atlas.png_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
+
+        let mut prev_uvs = Vec::new();
+        for idx in 0..40u16 {
+            let (u0, v0, u1, v1) = atlas.tile_uv(idx);
+            assert!(u0 >= 0.0 && u0 < u1 && u1 <= 1.0, "invalid U for tile {}", idx);
+            assert!(v0 >= 0.0 && v0 < v1 && v1 <= 1.0, "invalid V for tile {}", idx);
+            for &(pu0, pv0, pu1, pv1) in &prev_uvs {
+                let disjoint = u1 <= pu0 || u0 >= pu1 || v1 <= pv0 || v0 >= pv1;
+                assert!(disjoint, "UV overlap detected for tile {}", idx);
+            }
+            prev_uvs.push((u0, v0, u1, v1));
+        }
+    }
+
+    #[test]
+    fn resolves_exact_keyword_fallbacks_and_unknown_registry_names() {
+        let atlas = TextureAtlas::build(None, None).unwrap();
+
+        // Exact built-in matches (case-insensitive)
+        assert_eq!(atlas.resolve_registry_name("MINECRAFT:STONE"), (TileId::Stone as u16, true));
+        assert_eq!(atlas.resolve_registry_name("gregtech:gt.blockcasings.11"), (TileId::EbfCasing as u16, true));
+
+        // Keyword palette fallbacks
+        assert_eq!(atlas.resolve_registry_name("mod:super_kanthal_coil"), (TileId::KanthalCoil as u16, true));
+        assert_eq!(atlas.resolve_registry_name("appliedenergistics2:dense_cable"), (TileId::Ae2DenseCable as u16, true));
+        assert_eq!(atlas.resolve_registry_name("gregtech:gt.black_granite"), (TileId::GraniteBlack as u16, true));
+        assert_eq!(atlas.resolve_registry_name("gregtech:gt.red_granite"), (TileId::GraniteRed as u16, true));
+        assert_eq!(atlas.resolve_registry_name("chisel:limestone_pillar"), (TileId::Marble as u16, true));
+        assert_eq!(atlas.resolve_registry_name("mod:mystery_liquid_water"), (TileId::Water as u16, true));
+        assert_eq!(atlas.resolve_registry_name("mod:ender_pipe_mk2"), (TileId::GtSteelPipe as u16, true));
+
+        // Completely unknown registry name falls back cleanly with matched=false
+        assert_eq!(atlas.resolve_registry_name("xyzmod:flibbertigibbet"), (TileId::Unknown as u16, false));
+    }
+
+    #[test]
+    fn normalize_token_strips_prefixes_suffixes_and_punctuation() {
+        assert_eq!(normalize_token("tile.iron_block"), "iron");
+        assert_eq!(normalize_token("block.lab-floor_block"), "labfloor");
+        assert_eq!(normalize_token("gt.Machine_Hull"), "machinehull");
+    }
+}

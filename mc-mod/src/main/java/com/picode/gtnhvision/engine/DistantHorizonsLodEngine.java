@@ -3067,6 +3067,51 @@ public final class DistantHorizonsLodEngine {
                 | ((long) (rz & 0x3FFFFF));
     }
 
+    // Package-private pure math test seams (keeps production private signatures intact)
+    static int resolveGridResForTest(int tier, int qualityLevel) {
+        return resolveGridRes(tier, qualityLevel);
+    }
+
+    static int maxTierForRangeLevelForTest(int rangeLevel) {
+        return maxTierForRangeLevel(rangeLevel);
+    }
+
+    static long packTileKeyForTest(int dim, int tier, int rx, int rz) {
+        return packTileKey(dim, tier, rx, rz);
+    }
+
+    static int quantizeBlockLightForTest(byte rawBlk, int tier) {
+        return quantizeBlockLightForTier(rawBlk, tier);
+    }
+
+    static int roundRgbMaskForTest(int rgb, int mask) {
+        return roundRgbMask(rgb, mask);
+    }
+
+    static int packRgbaForTest(int rgb, float shade) {
+        return packRgba(rgb, shade);
+    }
+
+    static int clampSkirtForOverhangForTest(int idx, int ny, int y, int borderSkirt, int[] bottomY, boolean[] subValid) {
+        return clampSkirtForOverhang(idx, ny, y, borderSkirt, bottomY, subValid);
+    }
+
+    static int effectiveNeighborGroundYForTest(
+            int idx, int nIdx, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid, boolean[] waterGrid, int fallbackY) {
+        return effectiveNeighborGroundY(idx, nIdx, topY, subTopY, valid, subValid, waterGrid, fallbackY);
+    }
+
+    static int[] sampleTileBorderForTest(
+            int gridRes, int[] topY, int[] subTopY, boolean[] valid, boolean[] subValid, int sampleIdx, int callerRes) {
+        TileBorderHeights b = TileBorderHeights.fromGrid(gridRes, topY, subTopY, valid, subValid, null);
+        return new int[] {
+            b.sampleNorth(sampleIdx, callerRes),
+            b.sampleSouth(sampleIdx, callerRes),
+            b.sampleWest(sampleIdx, callerRes),
+            b.sampleEast(sampleIdx, callerRes)
+        };
+    }
+
     private static final class MeshBuilder {
         float[] posNorm;
         int[] colors;

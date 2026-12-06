@@ -1,0 +1,462 @@
+import XCTest
+import simd
+@testable import GTNHVision
+
+final class WireProtocolAndBridgeTests: XCTestCase {
+
+    // MARK: - Little-Endian Binary Test Builders
+
+    private func appendU16(_ d: inout Data, _ v: UInt16) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+    }
+
+    private func appendI16(_ d: inout Data, _ v: Int16) {
+        appendU16(&d, UInt16(bitPattern: v))
+    }
+
+    private func appendU32(_ d: inout Data, _ v: UInt32) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+    }
+
+    private func appendI32(_ d: inout Data, _ v: Int32) {
+        appendU32(&d, UInt32(bitPattern: v))
+    }
+
+    private func appendF32(_ d: inout Data, _ v: Float) {
+        appendU32(&d, v.bitPattern)
+    }
+
+    private func wrapFrame(_ msgType: UInt8, payload: Data) -> Data {
+        var frame = Data(capacity: 5 + payload.count)
+        frame.append(msgType)
+        appendU32(&frame, UInt32(payload.count))
+        frame.append(payload)
+        return frame
+    }
+
+    // MARK: - 1. Opcodes, RenderLayers & Presets
+
+    func testAllWireOpcodesAndRenderLayersMatchSpec() {
+        XCTAssertEqual(WireMsgType.helloAtlas.rawValue, 0x01)
+        XCTAssertEqual(WireMsgType.nearSubchunkMesh.rawValue, 0x02)
+        XCTAssertEqual(WireMsgType.dhLodTileMesh.rawValue, 0x03)
+        XCTAssertEqual(WireMsgType.meshUnload.rawValue, 0x04)
+        XCTAssertEqual(WireMsgType.entityBatch.rawValue, 0x05)
+        XCTAssertEqual(WireMsgType.telemetryTick.rawValue, 0x06)
+        XCTAssertEqual(WireMsgType.cameraFocus.rawValue, 0x07)
+        XCTAssertEqual(WireMsgType.inspectRequest.rawValue, 0x08)
+        XCTAssertEqual(WireMsgType.inspectResponse.rawValue, 0x09)
+        XCTAssertEqual(WireMsgType.clientPerf.rawValue, 0x0A)
+        XCTAssertEqual(WireMsgType.alertBeacons.rawValue, 0x0B)
+        XCTAssertEqual(WireMsgType.atlasTilePatch.rawValue, 0x0C)
+
+        XCTAssertEqual(RenderLayer.allCases.count, 10)
+        for (idx, layer) in RenderLayer.allCases.enumerated() {
+            XCTAssertEqual(Int(layer.rawValue), idx)
+        }
+    }
+
+    func testDhQualityAndDistancePresetsMetadataAndFogMonotonicity() {
+        XCTAssertEqual(DhQualityPreset.allCases.map(\.rawValue), [0, 1, 2, 3])
+        XCTAssertFalse(DhQualityPreset.fast.isThermalWarningTier)
+        XCTAssertFalse(DhQualityPreset.ultra.isThermalWarningTier)
+        XCTAssertFalse(DhQualityPreset.maxCapped.isThermalWarningTier)
+        XCTAssertTrue(DhQualityPreset.extreme8x8.isThermalWarningTier)
+        for q in DhQualityPreset.allCases {
+            XCTAssertFalse(q.shortLabel.isEmpty)
+        }
+
+        XCTAssertEqual(DhDistancePreset.allCases.map(\.rawValue), [0, 1, 2, 3, 4, 5, 6])
+        var prevEnd: Float = 0
+        for d in DhDistancePreset.allCases where d != .off {
+            XCTAssertFalse(d.shortLabel.isEmpty)
+            XCTAssertFalse(d.rangeDescription.isEmpty)
+            XCTAssertLessThan(d.fogStartMeters, d.fogEndMeters)
+            XCTAssertGreaterThan(d.fogEndMeters, prevEnd)
+            prevEnd = d.fogEndMeters
+        }
+    }
+
+    // MARK: - 2. Header Framing & Non-Zero Slices
+
+    func testDecodeHeaderEdgeCases() {
+        XCTAssertNil(WireDecoder.decodeHeader(Data()))
+        XCTAssertNil(WireDecoder.decodeHeader(Data([0x01, 0, 0, 0]))) // < 5 bytes
+
+        // Declared length exceeds actual buffer
+        var truncated = Data([WireMsgType.telemetryTick.rawValue])
+        appendU32(&truncated, 10)
+        truncated.append(contentsOf: [1, 2, 3])
+        XCTAssertNil(WireDecoder.decodeHeader(truncated))
+
+        // Zero-length payload is valid
+        let emptyPayloadFrame = wrapFrame(WireMsgType.alertBeacons.rawValue, payload: Data())
+        guard let (op, body) = WireDecoder.decodeHeader(emptyPayloadFrame) else {
+            return XCTFail("Expected zero-length payload frame to decode")
+        }
+        XCTAssertEqual(op, WireMsgType.alertBeacons.rawValue)
+        XCTAssertTrue(body.isEmpty)
+
+        // Trailing garbage ignored; non-zero Data slice decodes cleanly
+        var padded = Data([0xDE, 0xAD])
+        padded.append(wrapFrame(WireMsgType.telemetryTick.rawValue, payload: Data("ok".utf8)))
+        padded.append(contentsOf: [0xFF, 0xFE])
+        let slice = padded[2...]
+        guard let (sOp, sBody) = WireDecoder.decodeHeader(slice) else {
+            return XCTFail("Expected non-zero slice to decode")
+        }
+        XCTAssertEqual(sOp, WireMsgType.telemetryTick.rawValue)
+        XCTAssertEqual(String(data: sBody, encoding: .utf8), "ok")
+    }
+
+    // MARK: - 3. 0x01 HELLO_ATLAS
+
+    func testDecodeHelloAtlasValidUtf8AndFailureBounds() {
+        let world = "GTNH 2.9.0 — Stargate Base ★"
+        let nameBytes = Data(world.utf8)
+        let fakePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        var payload = Data()
+        appendU32(&payload, 2)
+        appendU32(&payload, 2048)
+        appendU32(&payload, 2048)
+        appendU16(&payload, 32)
+        appendU16(&payload, 51)
+        appendU32(&payload, UInt32(nameBytes.count))
+        payload.append(nameBytes)
+        appendU32(&payload, UInt32(fakePng.count))
+        payload.append(fakePng)
+
+        guard let pkt = WireDecoder.decodeHelloAtlas(payload) else {
+            return XCTFail("Expected valid HELLO_ATLAS decode")
+        }
+        XCTAssertEqual(pkt.protocolVersion, 2)
+        XCTAssertEqual(pkt.width, 2048)
+        XCTAssertEqual(pkt.height, 2048)
+        XCTAssertEqual(pkt.tilePx, 32)
+        XCTAssertEqual(pkt.tilesPerRow, 51)
+        XCTAssertEqual(pkt.worldName, world)
+        XCTAssertEqual(pkt.pngData, fakePng)
+
+        // Truncated header (< 24B)
+        XCTAssertNil(WireDecoder.decodeHelloAtlas(Data(repeating: 0, count: 23)))
+
+        // Excessively large nameLen (> 4096) rejected
+        var badName = Data()
+        appendU32(&badName, 2); appendU32(&badName, 2048); appendU32(&badName, 2048)
+        appendU16(&badName, 32); appendU16(&badName, 51)
+        appendU32(&badName, 5000)
+        badName.append(Data(repeating: 0x41, count: 64))
+        XCTAssertNil(WireDecoder.decodeHelloAtlas(badName))
+
+        // PNG length overflow rejected
+        var badPng = Data()
+        appendU32(&badPng, 2); appendU32(&badPng, 2048); appendU32(&badPng, 2048)
+        appendU16(&badPng, 32); appendU16(&badPng, 51)
+        appendU32(&badPng, 1); badPng.append(0x41)
+        appendU32(&badPng, 999)
+        badPng.append(Data([1, 2, 3]))
+        XCTAssertNil(WireDecoder.decodeHelloAtlas(badPng))
+    }
+
+    // MARK: - 4. 0x02 NEAR_SUBCHUNK_MESH (v1 & v2)
+
+    func testDecodeNearSubchunkV1LegacyAndV2Validation() {
+        // Legacy v1 (32-byte stride, no per-vertex color) -> defaults rawColors/colors to 0xFFFFFF
+        var v1 = Data()
+        appendI32(&v1, -1); appendI32(&v1, 3); appendI32(&v1, 2); appendI32(&v1, -5)
+        v1.append(RenderLayer.euPower.rawValue)
+        appendU32(&v1, 3); appendU32(&v1, 3)
+        for i in 0..<3 {
+            appendF32(&v1, Float(i)); appendF32(&v1, 1.0); appendF32(&v1, 0.0)
+            appendF32(&v1, 0.0); appendF32(&v1, 1.0); appendF32(&v1, 0.0)
+            appendF32(&v1, 0.25); appendF32(&v1, 0.75)
+        }
+        appendU32(&v1, 0); appendU32(&v1, 1); appendU32(&v1, 2)
+
+        guard let pktV1 = WireDecoder.decodeNearSubchunk(v1) else {
+            return XCTFail("Expected v1 subchunk decode")
+        }
+        XCTAssertEqual(pktV1.key, SubchunkKey(dim: -1, cx: 3, cy: 2, cz: -5, layer: .euPower))
+        XCTAssertEqual(pktV1.colors, [0xFFFFFF, 0xFFFFFF, 0xFFFFFF])
+        XCTAssertEqual(pktV1.rawColors, [0xFFFFFF, 0xFFFFFF, 0xFFFFFF])
+        XCTAssertEqual(pktV1.indices, [0, 1, 2])
+
+        // Invalid render layer (99) rejected
+        var badLayer = v1
+        badLayer[16] = 99
+        XCTAssertNil(WireDecoder.decodeNearSubchunk(badLayer))
+
+        // Non-multiple-of-3 index count rejected
+        var badTri = v1
+        var two = UInt32(2).littleEndian
+        withUnsafeBytes(of: &two) { badTri.replaceSubrange(21..<25, with: $0) }
+        XCTAssertNil(WireDecoder.decodeNearSubchunk(badTri))
+
+        // NaN coordinate rejected
+        var nanVert = v1
+        var nanBits = Float.nan.bitPattern.littleEndian
+        withUnsafeBytes(of: &nanBits) { nanVert.replaceSubrange(25..<29, with: $0) }
+        XCTAssertNil(WireDecoder.decodeNearSubchunk(nanVert))
+
+        // Truncated header (< 25B)
+        XCTAssertNil(WireDecoder.decodeNearSubchunk(Data(repeating: 0, count: 24)))
+    }
+
+    // MARK: - 5. 0x03 DH_LOD_TILE_MESH (Compact Quads, Legacy v1 & 0xFF Block Atlas)
+
+    func testDecodeDhCompactQuadStreamAllNormalsWaterAndMicroOffsets() {
+        let quadCount = 2
+        let vCount = quadCount * 4
+        var payload = Data()
+        appendI32(&payload, 0)      // dim
+        payload.append(4)           // tier 4 (512 blocks)
+        appendI32(&payload, -2)     // rx
+        appendI32(&payload, 5)      // rz
+        appendU32(&payload, UInt32(vCount))
+        appendU32(&payload, WireDecoder.dhCompactQuadFlag | UInt32(quadCount))
+
+        // Quad 0: Land UP face (normalIdx=0), microX=1 (+0.01), microZ=2 (-0.01), texTileId=17, sky=15, blk=4
+        let landFlags: UInt8 = 0 | (1 << 3) | (2 << 5)
+        for i in 0..<4 {
+            appendI16(&payload, Int16(10 + i))
+            appendI16(&payload, 64)
+            appendI16(&payload, Int16(20 + i))
+            payload.append(contentsOf: [128, 192, 64]) // RGB
+            payload.append(17)                          // texTileId
+            payload.append((15 << 4) | 4)               // packedLight
+            payload.append(landFlags)
+        }
+        // Quad 1: Water EAST face (normalIdx=4), isWater=0x80 -> fy = iy - 0.0711, v0 = 0
+        let waterFlags: UInt8 = 4 | 0x80
+        for i in 0..<4 {
+            appendI16(&payload, Int16(30 + i))
+            appendI16(&payload, 62)
+            appendI16(&payload, Int16(40 + i))
+            payload.append(contentsOf: [40, 100, 210])
+            payload.append(99) // Must be forced to 0 for water!
+            payload.append((15 << 4) | 0)
+            payload.append(waterFlags)
+        }
+
+        guard let pkt = WireDecoder.decodeDhLodTileMesh(payload) else {
+            return XCTFail("Expected compact DH quad stream to decode")
+        }
+        XCTAssertEqual(pkt.key, DhLodKey(dim: 0, tier: 4, rx: -2, rz: 5))
+        XCTAssertEqual(pkt.key.tileBlocks, 512)
+        XCTAssertEqual(pkt.quadCount, 2)
+        XCTAssertNil(pkt.legacyIndices)
+        XCTAssertEqual(pkt.vertices.count, 8)
+
+        // Verify land vertex 0 micro-offsets, texTileId, blockLight, and planar UV1
+        let v0 = pkt.vertices[0]
+        XCTAssertEqual(v0.px, 10.01, accuracy: 0.0005)
+        XCTAssertEqual(v0.py, 64.0, accuracy: 0.0005)
+        XCTAssertEqual(v0.pz, 19.99, accuracy: 0.0005)
+        XCTAssertEqual(Float(v0.v0), 17.0, accuracy: 0.01)
+        XCTAssertEqual(Float(v0.u0), 4.0 / 15.0, accuracy: 0.01)
+        XCTAssertEqual(Float(v0.u1), 10.0, accuracy: 0.1)
+        XCTAssertEqual(Float(v0.v1), 20.0, accuracy: 0.1)
+
+        // Verify water vertex 4 lowered Y offset and neutral texTileId 0
+        let w0 = pkt.vertices[4]
+        XCTAssertEqual(w0.py, 62.0 - 0.0711, accuracy: 0.001)
+        XCTAssertEqual(Float(w0.v0), 0.0, accuracy: 0.001)
+
+        // Tier out of range (0 or 7) rejected
+        var badTier = payload
+        badTier[4] = 0
+        XCTAssertNil(WireDecoder.decodeDhLodTileMesh(badTier))
+        badTier[4] = 7
+        XCTAssertNil(WireDecoder.decodeDhLodTileMesh(badTier))
+
+        // Mismatched vCount != quadCount * 4 rejected
+        var badVCount = payload
+        var wrongV = UInt32(5).littleEndian
+        withUnsafeBytes(of: &wrongV) { badVCount.replaceSubrange(13..<17, with: $0) }
+        XCTAssertNil(WireDecoder.decodeDhLodTileMesh(badVCount))
+    }
+
+    func testDecodeDhBlockAtlasMarkerAndBounds() {
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4, 5])
+        var payload = Data()
+        appendI32(&payload, 0)
+        payload.append(WireDecoder.dhAtlasTierMarker) // 0xFF
+        appendI32(&payload, 256)
+        appendI32(&payload, 256)
+        appendU32(&payload, UInt32(png.count))
+        appendU32(&payload, 0)
+        payload.append(png)
+
+        XCTAssertEqual(WireDecoder.decodeDhBlockAtlas(payload), png)
+        // Normal tier tile is NOT a block atlas
+        var notAtlas = payload
+        notAtlas[4] = 1
+        XCTAssertNil(WireDecoder.decodeDhBlockAtlas(notAtlas))
+        // Truncated PNG length rejected
+        XCTAssertNil(WireDecoder.decodeDhBlockAtlas(payload.prefix(payload.count - 2)))
+    }
+
+    // MARK: - 6. 0x04 MESH_UNLOAD, 0x0C ATLAS_TILE_PATCH, 0x05 ENTITY_BATCH
+
+    func testDecodeMeshUnloadAndAtlasPatchEdgeCases() {
+        var unload = Data()
+        unload.append(1) // DH tile unload
+        appendI32(&unload, -1)
+        appendI32(&unload, -12)
+        appendI32(&unload, 3)
+        appendI32(&unload, 44)
+        guard let pkt = WireDecoder.decodeMeshUnload(unload) else {
+            return XCTFail("Expected valid MESH_UNLOAD")
+        }
+        XCTAssertEqual(pkt.kind, 1)
+        XCTAssertEqual(pkt.dim, -1)
+        XCTAssertEqual(pkt.x, -12)
+        XCTAssertEqual(pkt.yOrTier, 3)
+        XCTAssertEqual(pkt.z, 44)
+        XCTAssertNil(WireDecoder.decodeMeshUnload(unload.prefix(16)))
+
+        // Empty / 1-byte / mid-truncated patch batches degrade safely without crashing
+        XCTAssertTrue(WireDecoder.decodeAtlasTilePatches(Data()).isEmpty)
+        XCTAssertTrue(WireDecoder.decodeAtlasTilePatches(Data([1])).isEmpty)
+        var partialBatch = Data()
+        appendU16(&partialBatch, 2)
+        // First patch valid
+        appendU16(&partialBatch, 0); appendU16(&partialBatch, 0); appendU16(&partialBatch, 40); appendU16(&partialBatch, 40)
+        appendU32(&partialBatch, 4); partialBatch.append(contentsOf: [1, 2, 3, 4])
+        // Second patch claims 100 bytes but only 2 remain -> stops cleanly after patch 1
+        appendU16(&partialBatch, 40); appendU16(&partialBatch, 0); appendU16(&partialBatch, 40); appendU16(&partialBatch, 40)
+        appendU32(&partialBatch, 100); partialBatch.append(contentsOf: [5, 6])
+        let patches = WireDecoder.decodeAtlasTilePatches(partialBatch)
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(patches[0].width, 40)
+
+        // Truncated player beacon (< 20B) returns nil; 25B partial extended falls back to lookBlock == nil
+        XCTAssertNil(WireDecoder.decodePlayerBeacon(Data(repeating: 0, count: 19)))
+        var partialExt = Data(repeating: 0, count: 25)
+        partialExt[20] = 1
+        let decodedPartial = WireDecoder.decodePlayerBeacon(partialExt)
+        XCTAssertNotNil(decodedPartial)
+        XCTAssertNil(decodedPartial?.lookBlock)
+    }
+
+    // MARK: - 7. Outbound Encoders (0x07, 0x08, 0x0A) & InspectResult
+
+    func testCameraFocusBitfieldsInspectAndClientPerfEncoders() throws {
+        // Test all 4 combinations of (immersive, useBaseAnchor)
+        let cases: [(Bool, Bool, UInt8)] = [
+            (false, false, 0x00),
+            (true, false, 0x01),
+            (false, true, 0x02),
+            (true, true, 0x03)
+        ]
+        for (imm, base, expectedMode) in cases {
+            let dhFlags: UInt8 = (DhDistancePreset.mega512.rawValue & 0x0F) | ((DhQualityPreset.maxCapped.rawValue & 0x03) << 4)
+            let frame = WireDecoder.encodeCameraFocus(
+                dim: 1, x: -50.5, y: 72.0, z: 120.25,
+                immersive: imm, nearRadius: 4, dhFlags: dhFlags, useBaseAnchor: base
+            )
+            guard let (msgType, payload) = WireDecoder.decodeHeader(frame) else {
+                return XCTFail("Failed decoding cameraFocus frame")
+            }
+            XCTAssertEqual(msgType, WireMsgType.cameraFocus.rawValue)
+            XCTAssertEqual(payload.count, 19)
+            XCTAssertEqual(payload[16], expectedMode)
+            XCTAssertEqual(payload[17], 4)
+            XCTAssertEqual(payload[18], dhFlags)
+        }
+
+        // InspectRequest JSON round-trip
+        guard let reqFrame = WireDecoder.encodeInspectRequest(dim: -1, fx: 10.5, fy: 64.5, fz: -20.5),
+              let (reqType, reqPayload) = WireDecoder.decodeHeader(reqFrame) else {
+            return XCTFail("Failed encoding inspectRequest")
+        }
+        XCTAssertEqual(reqType, WireMsgType.inspectRequest.rawValue)
+        let decodedReq = try JSONDecoder().decode(InspectRequestPayload.self, from: reqPayload)
+        XCTAssertEqual(decodedReq.dim, -1)
+        XCTAssertEqual(decodedReq.fx, 10.5, accuracy: 0.001)
+        XCTAssertEqual(decodedReq.fy, 64.5, accuracy: 0.001)
+        XCTAssertEqual(decodedReq.fz, -20.5, accuracy: 0.001)
+
+        // ClientPerf JSON uses exact `rssMB` casing required by Rust/Java bridges
+        let snap = ClientPerfSnapshot(
+            timestampMs: 1_700_000_000_000,
+            fps: 89.9, avgFrameMs: 11.12, p95FrameMs: 11.8, maxFrameMs: 13.4,
+            rssMB: 512.5, activeMeshes: 48, activeTriangles: 145_000, pendingMeshes: 2,
+            mode: "immersive", xrayFilter: "All|stock-mtlx", maxY: 256, thermalState: "nominal"
+        )
+        guard let perfFrame = WireDecoder.encodeClientPerf(snap),
+              let (perfType, perfPayload) = WireDecoder.decodeHeader(perfFrame) else {
+            return XCTFail("Failed encoding clientPerf")
+        }
+        XCTAssertEqual(perfType, WireMsgType.clientPerf.rawValue)
+        let perfStr = String(data: perfPayload, encoding: .utf8) ?? ""
+        XCTAssertTrue(perfStr.contains("\"rssMB\":512.5"))
+        XCTAssertEqual(try JSONDecoder().decode(ClientPerfSnapshot.self, from: perfPayload), snap)
+
+        // InspectResult.strippingWailaImage removes base64 image while keeping all metadata
+        let res = InspectResult(
+            x: 1, y: 2, z: 3, meta: 4,
+            name: "EBF", mod: "GregTech", category: "Machine",
+            status: "Running", statusColor: "#22C55E",
+            progress: 0.75, progressText: "75%", euText: "512 EU/t",
+            lines: ["Line 1"], items: ["Steel"],
+            wailaImage: "iVBORw0KGgo=", wailaImageWidth: 100, wailaImageHeight: 40,
+            wailaError: nil, validateId: "v1", isValid: true
+        )
+        let stripped = res.strippingWailaImage()
+        XCTAssertNil(stripped.wailaImage)
+        XCTAssertNil(stripped.wailaImageWidth)
+        XCTAssertNil(stripped.wailaImageHeight)
+        XCTAssertEqual(stripped.name, "EBF")
+        XCTAssertEqual(stripped.validateId, "v1")
+        XCTAssertEqual(stripped.euText, "512 EU/t")
+    }
+
+    // MARK: - 8. BridgeClient Normalization, Backoff & State Transitions
+
+    @MainActor
+    func testBridgeClientHostNormalizationBackoffAndInvalidHostGuard() {
+        let savedHost = UserDefaults.standard.string(forKey: "gtnh.bridge.hostAddress")
+        let savedAuto = UserDefaults.standard.object(forKey: "gtnh.bridge.autoReconnect")
+        defer {
+            if let savedHost { UserDefaults.standard.set(savedHost, forKey: "gtnh.bridge.hostAddress") }
+            else { UserDefaults.standard.removeObject(forKey: "gtnh.bridge.hostAddress") }
+            if let savedAuto { UserDefaults.standard.set(savedAuto, forKey: "gtnh.bridge.autoReconnect") }
+            else { UserDefaults.standard.removeObject(forKey: "gtnh.bridge.autoReconnect") }
+        }
+
+        // URL normalization cases
+        XCTAssertEqual(BridgeClient.normalizeWebSocketURL(from: "192.168.1.99:8765")?.absoluteString, "ws://192.168.1.99:8765/ws")
+        XCTAssertEqual(BridgeClient.normalizeWebSocketURL(from: "  ws://10.0.0.5:8765/ws  ")?.absoluteString, "ws://10.0.0.5:8765/ws")
+        XCTAssertEqual(BridgeClient.normalizeWebSocketURL(from: "WSS://my-pc.local:8765/ws/")?.absoluteString, "ws://my-pc.local:8765/ws")
+        XCTAssertEqual(BridgeClient.normalizeWebSocketURL(from: "192.168.1.10:8765///")?.absoluteString, "ws://192.168.1.10:8765/ws")
+        XCTAssertNil(BridgeClient.normalizeWebSocketURL(from: ""))
+        XCTAssertNil(BridgeClient.normalizeWebSocketURL(from: "   "))
+        XCTAssertNil(BridgeClient.normalizeWebSocketURL(from: "ws:///ws"))
+        XCTAssertNil(BridgeClient.normalizeWebSocketURL(from: "bad host:8765"))
+
+        // Exponential backoff progression: 2 -> 4 -> 8 -> 15 cap
+        XCTAssertEqual(BridgeClient.reconnectDelaySeconds(attempt: 1), 2)
+        XCTAssertEqual(BridgeClient.reconnectDelaySeconds(attempt: 2), 4)
+        XCTAssertEqual(BridgeClient.reconnectDelaySeconds(attempt: 3), 8)
+        XCTAssertEqual(BridgeClient.reconnectDelaySeconds(attempt: 4), 15)
+        XCTAssertEqual(BridgeClient.reconnectDelaySeconds(attempt: 9), 15)
+
+        // State transitions on invalid host + toggling autoReconnectEnabled
+        let client = BridgeClient()
+        client.hostAddress = "   "
+        client.connect()
+        XCTAssertEqual(client.statusText, "Invalid host")
+        XCTAssertFalse(client.isConnecting)
+        XCTAssertFalse(client.isConnected)
+        XCTAssertFalse(client.isReconnecting)
+
+        client.isReconnecting = true
+        client.autoReconnectEnabled = false
+        XCTAssertFalse(client.isReconnecting)
+        XCTAssertEqual(client.statusText, "Disconnected")
+    }
+}

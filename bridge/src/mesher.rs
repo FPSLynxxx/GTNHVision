@@ -583,4 +583,101 @@ mod tests {
         // 2 cubes = 12 faces total, minus 2 shared interior faces = 10 faces = 20 triangles = 60 indices
         assert_eq!(total_indices, 60);
     }
+
+    #[test]
+    fn routes_opaque_faces_into_all_four_baked_lighting_tiers() {
+        let atlas = TextureAtlas::build(None, None).unwrap();
+        let mut grid = SubchunkGrid::new(0, 0, 0, 0);
+        grid.set(4, 4, 4, Some(BlockCell::cube(TileId::Stone as u16, RenderLayer::Opaque)));
+
+        // Top neighbor (+Y): sunlit (sky=15, block=0) -> Opaque
+        grid.set_light(4, 5, 4, 15, 0);
+        // East neighbor (+X): warm torchlit interior (sky=4, block=12) -> OpaqueTorchlit
+        grid.set_light(5, 4, 4, 4, 12);
+        // West neighbor (-X): dark cave (sky=2, block=2) -> OpaqueDark
+        grid.set_light(3, 4, 4, 2, 2);
+        // Bottom neighbor (-Y): always shaded -> OpaqueShaded
+        grid.set_light(4, 3, 4, 15, 0);
+
+        let meshes = mesh_subchunk(&grid, &atlas);
+        let layers: Vec<RenderLayer> = meshes.iter().map(|m| m.layer).collect();
+        assert!(layers.contains(&RenderLayer::Opaque));
+        assert!(layers.contains(&RenderLayer::OpaqueShaded));
+        assert!(layers.contains(&RenderLayer::OpaqueTorchlit));
+        assert!(layers.contains(&RenderLayer::OpaqueDark));
+    }
+
+    #[test]
+    fn translucent_culls_shared_faces_between_adjacent_water_blocks() {
+        let atlas = TextureAtlas::build(None, None).unwrap();
+        let mut grid = SubchunkGrid::new(0, 0, 0, 0);
+        grid.set(2, 2, 2, Some(BlockCell::cube(TileId::Water as u16, RenderLayer::Translucent)));
+        grid.set(3, 2, 2, Some(BlockCell::cube(TileId::Water as u16, RenderLayer::Translucent)));
+        let meshes = mesh_subchunk(&grid, &atlas);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].layer, RenderLayer::Translucent);
+        assert_eq!(meshes[0].indices.len(), 60);
+    }
+
+    #[test]
+    fn conduit_masked_and_auto_connect_emit_exact_box_counts() {
+        let atlas = TextureAtlas::build(None, None).unwrap();
+        let mut grid = SubchunkGrid::new(0, 0, 0, 0);
+        // Explicit mask with 3 arms (+X bit 5, +Y bit 1, -Z bit 2) -> hub + 3 arms = 4 boxes * 36 indices = 144
+        let mask = (1 << 5) | (1 << 1) | (1 << 2);
+        grid.set(5, 5, 5, Some(BlockCell::conduit_masked(TileId::EuCable as u16, RenderLayer::EuPower, mask)));
+        let meshes = mesh_subchunk(&grid, &atlas);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].indices.len(), 4 * 36);
+
+        // Auto-connect (mask == 0) between 2 adjacent GT pipes -> each gets hub + 1 arm = 2 boxes each = 4 * 36 = 144
+        let mut grid2 = SubchunkGrid::new(0, 0, 0, 0);
+        grid2.set(5, 5, 5, Some(BlockCell::conduit(TileId::GtSteelPipe as u16, RenderLayer::GtPipe)));
+        grid2.set(6, 5, 5, Some(BlockCell::conduit(TileId::GtSteelPipe as u16, RenderLayer::GtPipe)));
+        let meshes2 = mesh_subchunk(&grid2, &atlas);
+        assert_eq!(meshes2.len(), 1);
+        assert_eq!(meshes2[0].indices.len(), 4 * 36);
+    }
+
+    #[test]
+    fn all_non_cube_shapes_and_machine_front_emit_valid_geometry() {
+        let atlas = TextureAtlas::build(None, None).unwrap();
+        let shapes = [
+            BlockShape::Torch,
+            BlockShape::SlabBottom,
+            BlockShape::SlabTop,
+            BlockShape::Stair,
+            BlockShape::Fence,
+            BlockShape::Cross,
+            BlockShape::InsetBox,
+            BlockShape::ThinPlate,
+        ];
+        for (i, shape) in shapes.iter().enumerate() {
+            let mut grid = SubchunkGrid::new(0, 0, 0, 0);
+            grid.set(i + 1, 2, 2, Some(BlockCell::shaped(TileId::Planks as u16, RenderLayer::Cutout, *shape)));
+            let meshes = mesh_subchunk(&grid, &atlas);
+            assert_eq!(meshes.len(), 1, "shape {:?}", shape);
+            let m = &meshes[0];
+            assert!(!m.indices.is_empty());
+            assert_eq!(m.indices.len() % 3, 0);
+            assert!(m.indices.iter().all(|&idx| (idx as usize) < m.vertices.len()));
+        }
+
+        // Machine front face uses distinct UV tile on facing direction (dir 3 = +Z)
+        let mut mgrid = SubchunkGrid::new(0, 0, 0, 0);
+        mgrid.set(4, 4, 4, Some(BlockCell::machine(TileId::MachineHull as u16, 3, TileId::MachineFrontActive as u16)));
+        let mmeshes = mesh_subchunk(&mgrid, &atlas);
+        assert_eq!(mmeshes.len(), 1);
+        assert_eq!(mmeshes[0].layer, RenderLayer::EuPower);
+        let front_uv = atlas.tile_uv(TileId::MachineFrontActive as u16);
+        let has_front = mmeshes[0].vertices.iter().any(|v| {
+            (v.normal[2] - 1.0).abs() < 1e-4 && (v.uv[0] - front_uv.0).abs() < 1e-4
+        });
+        assert!(has_front, "Expected +Z face to carry MachineFrontActive UV");
+
+        // Out-of-bounds grid queries are safe
+        assert!(mgrid.get(-1, 0, 0).is_none());
+        assert!(mgrid.get(16, 0, 0).is_none());
+        assert_eq!(mgrid.get_light(-1, 16, 0), (15, 0));
+    }
 }

@@ -27,11 +27,19 @@ final class CustomDashboardStore: ObservableObject {
     private let maxHistorySamples = 60
     private let maxBlockSnapshots = 64
     private let ephemeral: Bool
+    private let defaults: UserDefaults
+    private let storageKey: String
     private var lastObservedDimension: Int32? = nil
     private var wailaThumbPollCursor: Int = 0
 
-    init(ephemeral: Bool = false) {
+    init(
+        ephemeral: Bool = false,
+        defaults: UserDefaults = .standard,
+        storageKey: String = CustomDashboardStore.persistenceKey
+    ) {
         self.ephemeral = ephemeral
+        self.defaults = defaults
+        self.storageKey = storageKey
         if !ephemeral {
             load()
         }
@@ -166,7 +174,10 @@ final class CustomDashboardStore: ObservableObject {
     }
 
     func recordPolledBlockMetrics(_ metrics: [AssignedBlockMetric]) {
-        let now = Date()
+        recordPolledBlockMetrics(metrics, at: Date())
+    }
+
+    func recordPolledBlockMetrics(_ metrics: [AssignedBlockMetric], at now: Date) {
         for m in metrics {
             polledBlockMetrics[m.coordKey] = m
             // Update Recent Blocks metadata if this block is already in the tray (e.g., drawer slot names indexed by slot 0..3!)
@@ -1005,12 +1016,12 @@ final class CustomDashboardStore: ObservableObject {
     private func save() {
         guard !ephemeral else { return }
         if let data = try? JSONEncoder().encode(dashboards) {
-            UserDefaults.standard.set(data, forKey: Self.persistenceKey)
+            defaults.set(data, forKey: storageKey)
         }
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: Self.persistenceKey),
+        guard let data = defaults.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([CustomDashboardSpec].self, from: data) else {
             return
         }

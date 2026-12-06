@@ -88,6 +88,36 @@ final class BridgeClient: ObservableObject {
         startConnection(isRetry: false)
     }
 
+    /// Normalizes user-entered host strings (`192.168.1.99:8765`, `ws://...`, `wss://...`, trailing `/ws` or `/`) into a WebSocket URL.
+    static func normalizeWebSocketURL(from rawHost: String) -> URL? {
+        var cleaned = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasPrefix("ws://") {
+            cleaned = String(cleaned.dropFirst(5))
+        } else if cleaned.lowercased().hasPrefix("wss://") {
+            cleaned = String(cleaned.dropFirst(6))
+        }
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        if cleaned.lowercased().hasSuffix("/ws") {
+            cleaned = String(cleaned.dropLast(3))
+        }
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleaned.isEmpty,
+              !cleaned.contains(where: { $0.isWhitespace }),
+              let url = URL(string: "ws://\(cleaned)/ws"),
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    /// Exponential backoff delay in seconds: 2s -> 4s -> 8s -> 15s cap.
+    static func reconnectDelaySeconds(attempt: Int) -> Int {
+        let clampedAttempt = max(1, attempt)
+        return min(15, 1 << min(clampedAttempt, 4))
+    }
+
     private func startConnection(isRetry: Bool) {
         teardownSocket(markManualDisconnect: false)
         connectionGen &+= 1
@@ -96,17 +126,7 @@ final class BridgeClient: ObservableObject {
         preAtlasPatchQueue.removeAll()
         sceneManager.clearWorld()
         sceneManager.resetWorldOriginLock()
-        var cleaned = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.lowercased().hasPrefix("ws://") {
-            cleaned = String(cleaned.dropFirst(5))
-        } else if cleaned.lowercased().hasPrefix("wss://") {
-            cleaned = String(cleaned.dropFirst(6))
-        }
-        if cleaned.hasSuffix("/ws") {
-            cleaned = String(cleaned.dropLast(3))
-        }
-        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !cleaned.isEmpty, let url = URL(string: "ws://\(cleaned)/ws") else {
+        guard let url = Self.normalizeWebSocketURL(from: hostAddress) else {
             statusText = "Invalid host"
             isConnecting = false
             isReconnecting = false
@@ -166,7 +186,7 @@ final class BridgeClient: ObservableObject {
         }
         reconnectAttempt += 1
         // Exponential backoff: 2s -> 4s -> 8s -> 15s cap (seamless recovery when restarting GTNH or switching saves!)
-        let delaySec = min(15, 1 << min(reconnectAttempt, 4))
+        let delaySec = Self.reconnectDelaySeconds(attempt: reconnectAttempt)
         isReconnecting = true
         statusText = "Reconnecting in \(delaySec)s…"
         reconnectTask?.cancel()

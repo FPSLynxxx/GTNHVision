@@ -818,4 +818,19 @@ public final class ActiveAtlasPacker {
     private static long packCell(int gx, int gy) {
         return (((long) gx) << 32) | (gy & 0xFFFFFFFFL);
     }
+
+    AtlasSlot allocateCustomPixelsForTest(
+            String key, int[] srcRgb, int w, int h, int scale,
+            float srcMinU, float srcMaxU, float srcMinV, float srcMaxV,
+            boolean queuePatch) {
+        return allocateCustomPixels(key, srcRgb, w, h, scale, srcMinU, srcMaxU, srcMinV, srcMaxV, null, queuePatch);
+    }
+
+    int getActivePixelForTest(int x, int y) {
+        return activePixels[y * ATLAS_SIZE + x];
+    }
+
+    static long packCellForTest(int gx, int gy) {
+        return packCell(gx, gy);
+    }
 }

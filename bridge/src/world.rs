@@ -818,3 +818,118 @@ fn read_nbt_string(cur: &mut Cursor<&[u8]>) -> Result<String> {
     cur.read_exact(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesher::mesh_subchunk;
+
+    #[test]
+    fn demo_gtnh_base_builds_multi_layer_subchunks_and_meshes_cleanly() {
+        let atlas = TextureAtlas::build(None, None).unwrap();
+        let world = build_demo_gtnh_base();
+        assert_eq!(world.mode, "demo");
+        assert_eq!(world.origin, [4, 8, 6]);
+        assert!(!world.subchunks.is_empty());
+
+        let mut seen_layers = std::collections::HashSet::new();
+        let mut total_tris = 0usize;
+        for grid in &world.subchunks {
+            for mesh in mesh_subchunk(grid, &atlas) {
+                seen_layers.insert(mesh.layer);
+                assert_eq!(mesh.indices.len() % 3, 0);
+                total_tris += mesh.indices.len() / 3;
+            }
+        }
+        assert!(seen_layers.contains(&RenderLayer::Opaque));
+        assert!(seen_layers.contains(&RenderLayer::Translucent));
+        assert!(seen_layers.contains(&RenderLayer::EuPower));
+        assert!(seen_layers.contains(&RenderLayer::GtPipe));
+        assert!(seen_layers.contains(&RenderLayer::Ae2Network));
+        assert!(total_tris > 1000);
+    }
+
+    #[test]
+    fn nibble_extracts_low_and_high_four_bits_with_signed_bytes() {
+        let arr: [i8; 2] = [0xABu8 as i8, 0x3Cu8 as i8];
+        assert_eq!(nibble(&arr, 0), 0x0B);
+        assert_eq!(nibble(&arr, 1), 0x0A);
+        assert_eq!(nibble(&arr, 2), 0x0C);
+        assert_eq!(nibble(&arr, 3), 0x03);
+    }
+
+    #[test]
+    fn parse_nbt_root_decodes_compound_types_and_rejects_malformed_inputs() {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        let mut raw = Vec::new();
+        raw.push(10); // TAG_Compound root
+        push_str(&mut raw, "");
+        // TAG_Byte "b" = -5
+        raw.push(1); push_str(&mut raw, "b"); raw.push((-5i8) as u8);
+        // TAG_Int "i" = 123456
+        raw.push(3); push_str(&mut raw, "i"); raw.extend_from_slice(&123456i32.to_be_bytes());
+        // TAG_String "s" = "GTNH"
+        raw.push(8); push_str(&mut raw, "s"); push_str(&mut raw, "GTNH");
+        // TAG_ByteArray "ba" = [1, 2, 3]
+        raw.push(7); push_str(&mut raw, "ba"); raw.extend_from_slice(&3i32.to_be_bytes()); raw.extend_from_slice(&[1, 2, 3]);
+        // TAG_IntArray "ia" = [42]
+        raw.push(11); push_str(&mut raw, "ia"); raw.extend_from_slice(&1i32.to_be_bytes()); raw.extend_from_slice(&42i32.to_be_bytes());
+        // TAG_End
+        raw.push(0);
+
+        let parsed = parse_nbt_root(&raw).expect("valid NBT compound");
+        assert!(matches!(parsed.get("b"), Some(NbtVal::Byte(-5))));
+        assert!(matches!(parsed.get("i"), Some(NbtVal::Int(123456))));
+        assert!(matches!(parsed.get("s"), Some(NbtVal::String(s)) if s == "GTNH"));
+        assert!(matches!(parsed.get("ba"), Some(NbtVal::ByteArray(v)) if v.len() == 3));
+        assert!(matches!(parsed.get("ia"), Some(NbtVal::IntArray(v)) if v == &vec![42]));
+
+        // Non-compound root rejected
+        assert!(parse_nbt_root(&[1, 0, 0]).is_err());
+
+        // Oversized ByteArray length exceeding remaining buffer rejected safely (no OOM!)
+        let mut oob = vec![10, 0, 0, 7, 0, 1, b'x'];
+        oob.extend_from_slice(&999_999i32.to_be_bytes());
+        assert!(parse_nbt_root(&oob).is_err());
+    }
+
+    #[test]
+    fn classify_block_handles_air_grass_and_gregtech_tile_entities() {
+        let atlas = TextureAtlas::build(None, None).unwrap();
+        let mut id_map = HashMap::new();
+        id_map.insert(1, "minecraft:stone".to_string());
+        id_map.insert(2, "minecraft:grass".to_string());
+        id_map.insert(500, "gregtech:gt.blockmachines".to_string());
+
+        assert!(classify_block(0, 0, &id_map, &atlas, None).is_none());
+        assert_eq!(classify_block(2, 0, &id_map, &atlas, None), Some(BlockCell::grass()));
+
+        // GT EU cable (mid 1500) -> EuPower conduit with exact mConnections mask
+        let cable_te = TileEntityInfo { id: "BaseMetaPipeEntity".into(), mid: Some(1500), connections: 0b001100, facing: 0, active: false };
+        let cable = classify_block(500, 0, &id_map, &atlas, Some(&cable_te)).unwrap();
+        assert_eq!(cable.layer, RenderLayer::EuPower);
+        assert_eq!(cable.shape, BlockShape::Conduit(0b001100));
+
+        // GT fluid pipe (mid 5500) -> GtPipe conduit
+        let pipe_te = TileEntityInfo { id: "BaseMetaPipeEntity".into(), mid: Some(5500), connections: 0b000011, facing: 0, active: false };
+        let pipe = classify_block(500, 0, &id_map, &atlas, Some(&pipe_te)).unwrap();
+        assert_eq!(pipe.layer, RenderLayer::GtPipe);
+        assert_eq!(pipe.shape, BlockShape::Conduit(0b000011));
+
+        // GT framebox/casing (mid 4200) -> Opaque cube
+        let frame_te = TileEntityInfo { id: "BaseMetaPipeEntity".into(), mid: Some(4200), connections: 0, facing: 0, active: false };
+        let frame = classify_block(500, 0, &id_map, &atlas, Some(&frame_te)).unwrap();
+        assert_eq!(frame.layer, RenderLayer::Opaque);
+        assert_eq!(frame.shape, BlockShape::Cube);
+
+        // GT active machine -> EuPower with MachineFrontActive on facing dir
+        let mach_te = TileEntityInfo { id: "BaseMetaTileEntity".into(), mid: Some(1000), connections: 0, facing: 3, active: true };
+        let mach = classify_block(500, 0, &id_map, &atlas, Some(&mach_te)).unwrap();
+        assert_eq!(mach.layer, RenderLayer::EuPower);
+        assert_eq!(mach.tile_front, Some((3, TileId::MachineFrontActive as u16)));
+    }
+}

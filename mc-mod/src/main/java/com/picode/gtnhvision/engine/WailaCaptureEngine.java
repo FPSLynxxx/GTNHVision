@@ -87,16 +87,44 @@ public final class WailaCaptureEngine {
      */
     public void requestOneShot(
             World world, int x, int y, int z, String json, LanWebSocketServer server, String cacheKey, boolean forceSend) {
-        if (world == null || server == null || pinnedQueue.size() >= 32) return;
-        if (cacheKey != null) {
+        if (world == null || server == null) return;
+        offerPinnedRequest(new Request(world, x, y, z, json, server, true, cacheKey, forceSend));
+    }
+
+    /** Package-private queue/dedup/capacity helper shared by production `requestOneShot` and unit tests. */
+    boolean offerPinnedRequest(Request req) {
+        if (req == null || pinnedQueue.size() >= 32) return false;
+        if (req.cacheKey != null) {
             // Avoid stacking duplicate pending refreshes for the exact same pinned card
             for (Request pending : pinnedQueue) {
-                if (cacheKey.equals(pending.cacheKey)) return;
+                if (req.cacheKey.equals(pending.cacheKey)) return false;
             }
             Request cur = activePinned;
-            if (cur != null && cacheKey.equals(cur.cacheKey)) return;
+            if (cur != null && req.cacheKey.equals(cur.cacheKey)) return false;
         }
-        pinnedQueue.offer(new Request(world, x, y, z, json, server, true, cacheKey, forceSend));
+        return pinnedQueue.offer(req);
+    }
+
+    boolean offerPinnedForTest(int x, int y, int z, String cacheKey, boolean forceSend) {
+        return offerPinnedRequest(new Request(null, x, y, z, "{}", null, true, cacheKey, forceSend));
+    }
+
+    void promoteNextPinnedForTest() {
+        if (activePinned == null && !pinnedQueue.isEmpty()) {
+            activePinned = pinnedQueue.poll();
+        }
+    }
+
+    int getPinnedQueueSizeForTest() {
+        return pinnedQueue.size();
+    }
+
+    boolean hasActivePrimaryForTest() {
+        return active != null;
+    }
+
+    boolean hasActivePinnedForTest() {
+        return activePinned != null;
     }
 
     public boolean isTargetingBlock(int x, int y, int z) {

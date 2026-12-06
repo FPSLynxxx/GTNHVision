@@ -193,4 +193,114 @@ public class WireProtocolTest {
         assertEquals(0f, bb.getFloat(), 1e-6f);
         assertEquals(0xFF48A36A, bb.getInt());
     }
+
+    @Test
+    public void testHelloAtlasMultiByteUtf8AndBoundaryValues() {
+        String worldName = "GTNH 2.9.0 — 工場ベース ★";
+        byte[] emptyPng = new byte[0];
+        byte[] frame = WireProtocol.encodeHelloAtlas(8192, 8192, 65535, 256, worldName, emptyPng);
+
+        ByteBuffer bb = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(WireProtocol.MSG_HELLO_ATLAS, bb.get());
+        int payloadLen = bb.getInt();
+        assertEquals(frame.length - 5, payloadLen);
+        assertEquals(WireProtocol.PROTOCOL_VERSION, bb.getInt());
+        assertEquals(8192, bb.getInt());
+        assertEquals(8192, bb.getInt());
+        assertEquals(65535, bb.getShort() & 0xFFFF);
+        assertEquals(256, bb.getShort() & 0xFFFF);
+
+        int nameLen = bb.getInt();
+        byte[] nameBytes = new byte[nameLen];
+        bb.get(nameBytes);
+        assertEquals(worldName, new String(nameBytes, StandardCharsets.UTF_8));
+        assertEquals(0, bb.getInt());
+        assertEquals(0, bb.remaining());
+    }
+
+    @Test
+    public void testAllRenderLayerConstantsAndZeroVertexSubchunk() {
+        byte[] layers = new byte[] {
+            WireProtocol.LAYER_OPAQUE,
+            WireProtocol.LAYER_CUTOUT,
+            WireProtocol.LAYER_TRANSLUCENT,
+            WireProtocol.LAYER_EU_POWER,
+            WireProtocol.LAYER_GT_PIPE,
+            WireProtocol.LAYER_AE2_NETWORK,
+            WireProtocol.LAYER_EMISSIVE,
+            WireProtocol.LAYER_OPAQUE_SHADED,
+            WireProtocol.LAYER_OPAQUE_TORCHLIT,
+            WireProtocol.LAYER_OPAQUE_DARK
+        };
+        for (int i = 0; i < layers.length; i++) {
+            assertEquals((byte) i, layers[i]);
+            byte[] emptyMesh = WireProtocol.encodeNearSubchunkMesh(
+                    Integer.MIN_VALUE, -1024, 0, 2048, layers[i],
+                    new float[0], new int[0], 0, new int[0], 0);
+            ByteBuffer bb = ByteBuffer.wrap(emptyMesh).order(ByteOrder.LITTLE_ENDIAN);
+            assertEquals(WireProtocol.MSG_NEAR_SUBCHUNK_MESH, bb.get());
+            assertEquals(25, bb.getInt());
+            assertEquals(Integer.MIN_VALUE, bb.getInt());
+            assertEquals(-1024, bb.getInt());
+            assertEquals(0, bb.getInt());
+            assertEquals(2048, bb.getInt());
+            assertEquals(layers[i], bb.get());
+            assertEquals(0, bb.getInt());
+            assertEquals(0, bb.getInt());
+            assertEquals(0, bb.remaining());
+        }
+    }
+
+    @Test
+    public void testCameraFocusUseBaseAnchorAndDhQualityRangeBitfields() {
+        // Verify exact 24-byte 0x07 CAMERA_FOCUS frame layout:
+        // byte 21 = modeByte (bit 0 = immersive, bit 1 = useBaseAnchor)
+        // byte 22 = nearRadius
+        // byte 23 = dhFlags (bits 0..3 = rangeLevel 0..6, bits 4..5 = qualityLevel 0..3)
+        for (int range = 0; range <= 6; range++) {
+            for (int quality = 0; quality <= 3; quality++) {
+                byte dhFlags = (byte) ((range & 0x0F) | ((quality & 0x03) << 4));
+                byte modeByte = (byte) (0x01 | 0x02); // immersive + useBaseAnchor
+                ByteBuffer frame = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+                frame.put(WireProtocol.MSG_CAMERA_FOCUS);
+                frame.putInt(19);
+                frame.putInt(-1);
+                frame.putFloat(-240.5f);
+                frame.putFloat(64.0f);
+                frame.putFloat(132.25f);
+                frame.put(modeByte);
+                frame.put((byte) 4);
+                frame.put(dhFlags);
+
+                ByteBuffer rd = ByteBuffer.wrap(frame.array()).order(ByteOrder.LITTLE_ENDIAN);
+                assertEquals(WireProtocol.MSG_CAMERA_FOCUS, rd.get());
+                assertEquals(19, rd.getInt());
+                assertEquals(-1, rd.getInt());
+                assertEquals(-240.5f, rd.getFloat(), 1e-6f);
+                assertEquals(64.0f, rd.getFloat(), 1e-6f);
+                assertEquals(132.25f, rd.getFloat(), 1e-6f);
+                int decodedMode = rd.get() & 0xFF;
+                assertTrue((decodedMode & 0x01) != 0);
+                assertTrue((decodedMode & 0x02) != 0);
+                assertEquals(4, rd.get() & 0xFF);
+                int decodedDh = rd.get() & 0xFF;
+                assertEquals(range, decodedDh & 0x0F);
+                assertEquals(quality, (decodedDh >> 4) & 0x03);
+            }
+        }
+    }
+
+    @Test
+    public void testEncodeMeshUnloadDhTileAndNegativeCoordinates() {
+        byte[] frame = WireProtocol.encodeMeshUnload((byte) 1, 7, -512, 6, -1024);
+        ByteBuffer bb = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(WireProtocol.MSG_MESH_UNLOAD, bb.get());
+        assertEquals(17, bb.getInt());
+        assertEquals((byte) 1, bb.get());
+        assertEquals(7, bb.getInt());
+        assertEquals(-512, bb.getInt());
+        assertEquals(6, bb.getInt());
+        assertEquals(-1024, bb.getInt());
+        assertEquals(0, bb.remaining());
+    }
 }

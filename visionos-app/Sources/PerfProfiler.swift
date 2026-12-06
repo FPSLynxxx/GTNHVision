@@ -68,6 +68,44 @@ final class PerfProfiler: ObservableObject {
         publishIfDue(force: false)
     }
 
+    /// Pure rolling frame-time statistics helper (100% deterministic for unit tests).
+    static func computeFrameStats(samplesMs: [Double]) -> (fps: Double, avgMs: Double, p95Ms: Double, maxMs: Double) {
+        let count = samplesMs.count
+        guard count > 0 else { return (0, 0, 0, 0) }
+        let sorted = samplesMs.sorted()
+        let total = sorted.reduce(0.0, +)
+        let avgMs = total / Double(count)
+        let p95Idx = min(count - 1, Int(Double(count) * 0.95))
+        let p95Ms = sorted[p95Idx]
+        let maxMs = sorted[count - 1]
+        let computedFps = avgMs > 0.001 ? min(120.0, 1000.0 / avgMs) : 0.0
+        return (computedFps, avgMs, p95Ms, maxMs)
+    }
+
+    /// Deterministic snapshot flush seam for unit tests (bypasses wall-clock throttle while exercising full snapshot generation).
+    @discardableResult
+    func flushSnapshotNow() -> ClientPerfSnapshot {
+        lastPublishTime = 0
+        var produced: ClientPerfSnapshot?
+        let previous = onSnapshot
+        onSnapshot = { snap in
+            produced = snap
+            previous?(snap)
+        }
+        publishIfDue(force: true)
+        onSnapshot = previous
+        return produced ?? ClientPerfSnapshot(
+            timestampMs: Int64(Date().timeIntervalSince1970 * 1000.0),
+            fps: 0, avgFrameMs: 0, p95FrameMs: 0, maxFrameMs: 0, rssMB: 0,
+            activeMeshes: lastSnapshotMeta.0, activeTriangles: lastSnapshotMeta.1,
+            pendingMeshes: lastSnapshotMeta.2, mode: lastSnapshotMeta.3 ? "immersive" : "diorama",
+            xrayFilter: lastSnapshotMeta.4, maxY: lastSnapshotMeta.5,
+            thermalState: Self.currentThermalStateString()
+        )
+    }
+
+    var bufferedSampleCount: Int { frameSamplesMs.count }
+
     private func publishIfDue(force: Bool) {
         let now = CACurrentMediaTime()
         if !force && now - lastPublishTime < 1.0 {
@@ -79,26 +117,7 @@ final class PerfProfiler: ObservableObject {
         lastPublishTime = now
         let (activeMeshes, activeTriangles, pendingMeshes, isImmersive, xrayFilter, maxY) = lastSnapshotMeta
 
-        let count = frameSamplesMs.count
-        let avgMs: Double
-        let p95Ms: Double
-        let maxMs: Double
-        let computedFps: Double
-
-        if count > 0 {
-            let sorted = frameSamplesMs.sorted()
-            let total = sorted.reduce(0.0, +)
-            avgMs = total / Double(count)
-            let p95Idx = min(count - 1, Int(Double(count) * 0.95))
-            p95Ms = sorted[p95Idx]
-            maxMs = sorted[count - 1]
-            computedFps = avgMs > 0.001 ? min(120.0, 1000.0 / avgMs) : 0.0
-        } else {
-            avgMs = 0
-            p95Ms = 0
-            maxMs = 0
-            computedFps = 0
-        }
+        let (computedFps, avgMs, p95Ms, maxMs) = Self.computeFrameStats(samplesMs: frameSamplesMs)
         frameSamplesMs.removeAll(keepingCapacity: true)
 
         let memMB = Self.currentRssMB()
