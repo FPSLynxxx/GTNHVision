@@ -4,10 +4,12 @@ import simd
 
 @MainActor
 private final class DioramaRenderState {
+    let instanceId = UUID()
     var activeWindowDragId: String? = nil
     var activeWindowResizeId: String? = nil
     var windowDragStartInWorkspace: SIMD3<Float>? = nil
     var isDraggingDockWorkspace: Bool = false
+    var isIgnoringChromeDrag: Bool = false
     var dockDragStartWorkspacePos: SIMD3<Float>? = nil
     var dockDragStartSceneLoc: SIMD3<Float>? = nil
     var lastPanTranslation: SIMD3<Float>? = nil
@@ -15,6 +17,7 @@ private final class DioramaRenderState {
     var lastRotateAngle: Float? = nil
     var isMagnifying: Bool = false
     var lastMagnification: Float? = nil
+    var reduceMotion: Bool = false
     var frameSub: EventSubscription? = nil
     var tabletopSun: DirectionalLight? = nil
     var tabletopFillLight: DirectionalLight? = nil
@@ -40,6 +43,7 @@ struct DioramaView: View {
 
     var body: some View {
         RealityView { content, attachments in
+            rs.reduceMotion = reduceMotion
             // Note: WMStore.init already guarantees `.tabletop` mode + open stage before first render; `.onAppear` re-validates after 1:1 transitions!
             sceneManager.attachToDiorama()
             sceneManager.applyDioramaTransform()
@@ -101,7 +105,7 @@ struct DioramaView: View {
                     isImmersive: false,
                     headWorldPos: nil,
                     sceneManager: sceneManager,
-                    reduceMotion: reduceMotion
+                    reduceMotion: rs.reduceMotion
                 )
                 if !sceneManager.isImmersiveOpen {
                     bridge.profiler.recordFrame(
@@ -116,6 +120,7 @@ struct DioramaView: View {
                 }
             }
         } update: { _, attachments in
+            rs.reduceMotion = reduceMotion
             if !sceneManager.isImmersiveOpen && !sceneManager.isTransitioningSpace
                 && sceneManager.worldRoot.parent !== sceneManager.dioramaContainer {
                 sceneManager.attachToDiorama()
@@ -143,6 +148,7 @@ struct DioramaView: View {
             }
         }
         .onAppear {
+            sceneManager.activeDioramaId = rs.instanceId
             sceneManager.isTabletopOpen = true
             sceneManager.isMixedTabletopMode = true
             sceneManager.dioramaContainer.isEnabled = true
@@ -167,30 +173,25 @@ struct DioramaView: View {
             }
             wm.onSummonControlHub = {
                 if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
-                    sceneManager.isControlHubOpenRequested = true
+                    sceneManager.markControlHubOpenRequested()
                     openWindow(id: "ControlHub")
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.5))
-                        if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
-                    }
                 }
             }
             wm.onEnterImmersiveFromTabletop = {
                 enterFullScaleSpace()
             }
             if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
-                sceneManager.isControlHubOpenRequested = true
+                sceneManager.markControlHubOpenRequested()
                 openWindow(id: "ControlHub")
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(1.5))
-                    if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
-                }
             }
             bridge.onInspectResult = { result in
                 wm.applyLiveWailaUpdate(result)
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
+                if let dim = tick.dim {
+                    dashboardStore.syncObservedDimension(dim)
+                }
                 let hasVisibleDash = wm.visibleWindows.contains { $0.kind == .dashboards }
                 let hasOpenDash = hasVisibleDash
                     || sceneManager.isCompanionWindowOpen
@@ -205,7 +206,7 @@ struct DioramaView: View {
                         dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
                     }
                 }
-                wm.pollNextLiveWaila(using: bridge)
+                wm.pollNextLiveWaila(using: bridge, currentDim: sceneManager.currentDimension)
             }
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
@@ -227,34 +228,26 @@ struct DioramaView: View {
                 dashboardStore.recordWailaThumbnailRefresh(result)
             }
             bridge.onConnected = {
-                wm.validateLockedWindows(using: bridge)
-                bridge.sendCameraFocus(
-                    dim: sceneManager.currentDimension,
-                    x: 0, y: 8, z: 0,
-                    immersive: false,
-                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                    dhEnabled: false
-                )
-                sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
+                wm.validateLockedWindows(using: bridge, currentDim: sceneManager.currentDimension)
+                bridge.sendActiveCameraFocus()
+                if !sceneManager.isImmersiveOpen {
+                    sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
+                }
             }
             if bridge.isConnected {
-                wm.validateLockedWindows(using: bridge)
-                bridge.sendCameraFocus(
-                    dim: sceneManager.currentDimension,
-                    x: 0, y: 8, z: 0,
-                    immersive: false,
-                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                    dhEnabled: false
-                )
+                wm.validateLockedWindows(using: bridge, currentDim: sceneManager.currentDimension)
+                bridge.sendActiveCameraFocus()
                 sceneManager.centerDioramaOnPlayer(preserveScaleAndYaw: true)
             } else {
-                bridge.connect()
+                bridge.connectIfIdle()
             }
         }
         .onDisappear {
             rs.frameSub?.cancel()
             rs.frameSub = nil
             windowRig.teardown()
+            guard sceneManager.activeDioramaId == rs.instanceId else { return }
+            sceneManager.activeDioramaId = nil
             sceneManager.dioramaContainer.removeFromParent()
             sceneManager.isTabletopOpen = false
             if wm.activeMode == .tabletop {
@@ -283,7 +276,20 @@ struct DioramaView: View {
             DragGesture()
                 .targetedToAnyEntity()
                 .onChanged { value in
-                    if rs.activeWindowDragId == nil && rs.activeWindowResizeId == nil && !rs.isDraggingDockWorkspace && rs.lastPanTranslation == nil {
+                    let panTranslation: () -> SIMD3<Float> = {
+                        if let parent = sceneManager.dioramaContainer.parent {
+                            let d = value.convert(value.translation3D, from: .local, to: parent)
+                            return SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        }
+                        let d = value.convert(value.translation3D, from: .local, to: .scene)
+                        return SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                    }
+
+                    if rs.activeWindowDragId == nil
+                        && rs.activeWindowResizeId == nil
+                        && !rs.isDraggingDockWorkspace
+                        && !rs.isIgnoringChromeDrag
+                        && rs.lastPanTranslation == nil {
                         if WMRig.isOrbitHandle(value.entity) {
                             rs.isDraggingDockWorkspace = true
                             rs.dockDragStartWorkspacePos = windowRig.workspaceRoot.position
@@ -300,13 +306,16 @@ struct DioramaView: View {
                             let loc = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
                             rs.windowDragStartInWorkspace = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
                             wm.beginResize(id: target.id, corner: target.corner)
+                        } else if WMRig.isChromeEntity(value.entity) {
+                            rs.isIgnoringChromeDrag = true
                         } else if !rs.isRotating && !rs.isMagnifying && !sceneManager.companionViewLocked {
-                            let d0 = value.convert(value.translation3D, from: .local, to: .scene)
-                            rs.lastPanTranslation = SIMD3<Float>(Float(d0.x), Float(d0.y), Float(d0.z))
+                            rs.lastPanTranslation = panTranslation()
                         }
                     }
 
-                    if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos, let startLoc = rs.dockDragStartSceneLoc {
+                    if rs.isIgnoringChromeDrag {
+                        // Ignore drags initiated on SwiftUI window attachments / chrome so scrolling or sliders never pan the diorama
+                    } else if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos, let startLoc = rs.dockDragStartSceneLoc {
                         let cur = value.convert(value.location3D, from: .local, to: .scene)
                         let d = SIMD3<Float>(Float(cur.x), Float(cur.y), Float(cur.z)) - startLoc
                         let proposed = startWs + d
@@ -322,8 +331,7 @@ struct DioramaView: View {
                         wm.updateResize(id: winId, deltaWorkspace: d)
                         windowRig.applyLiveTransforms(store: wm)
                     } else if !rs.isRotating && !rs.isMagnifying && !sceneManager.companionViewLocked {
-                        let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        let cur = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        let cur = panTranslation()
                         let prev = rs.lastPanTranslation ?? cur
                         let step = cur - prev
                         rs.lastPanTranslation = cur
@@ -338,8 +346,7 @@ struct DioramaView: View {
                         )
                     } else {
                         // Keep pan baseline synced while 2-hand rotate/magnify is active so releasing 1 hand never teleports!
-                        let d = value.convert(value.translation3D, from: .local, to: .scene)
-                        rs.lastPanTranslation = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
+                        rs.lastPanTranslation = panTranslation()
                     }
                 }
                 .onEnded { _ in
@@ -358,6 +365,7 @@ struct DioramaView: View {
                         rs.activeWindowResizeId = nil
                         rs.windowDragStartInWorkspace = nil
                     }
+                    rs.isIgnoringChromeDrag = false
                     rs.lastPanTranslation = nil
                 }
         )
@@ -367,6 +375,7 @@ struct DioramaView: View {
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if WMRig.isChromeEntity(value.entity) { return }
+                    if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace { return }
                     if sceneManager.companionViewLocked { return }
                     rs.isRotating = true
                     if sceneManager.companionHeadingUp {
@@ -376,7 +385,10 @@ struct DioramaView: View {
                     let curAngle = Float(value.rotation.angle.radians * sign)
                     let prevAngle = rs.lastRotateAngle ?? curAngle
                     rs.lastRotateAngle = curAngle
-                    sceneManager.yawRadians += (curAngle - prevAngle)
+                    var stepYaw = curAngle - prevAngle
+                    while stepYaw > .pi { stepYaw -= 2 * .pi }
+                    while stepYaw < -.pi { stepYaw += 2 * .pi }
+                    sceneManager.yawRadians += stepYaw
                 }
                 .onEnded { _ in
                     rs.isRotating = false
@@ -389,6 +401,7 @@ struct DioramaView: View {
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if WMRig.isChromeEntity(value.entity) { return }
+                    if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace { return }
                     if sceneManager.companionViewLocked { return }
                     rs.isMagnifying = true
                     let curMag = max(Float(value.magnification), 0.05)
@@ -427,7 +440,7 @@ struct DioramaView: View {
                         }
                         .foregroundStyle(Color.white)
                         .padding(.horizontal, 11)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
@@ -439,6 +452,7 @@ struct DioramaView: View {
                                 lineWidth: 1.6
                             )
                     )
+                    .contentShape(.hoverEffect, Capsule())
                     .hoverEffect(.highlight)
                     .help("Pause Follow, zoom 3D Desk Radar directly to \(topAlert.label), and inspect its live WAILA")
                 }
@@ -460,11 +474,12 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(sceneManager.companionFollowPlayer ? Color.black : Color.white)
                     .padding(.horizontal, 11)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.companionFollowPlayer ? Color.cyan : Color.gray.opacity(0.32))
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
                 .help("Live-track your Minecraft player in the 3D Desk Radar")
 
@@ -480,11 +495,12 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.companionHeadingUp ? Color.blue : Color.gray.opacity(0.32))
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
                 .help("Rotate 3D radar to match your Minecraft look direction")
 
@@ -500,11 +516,12 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.companionAutoYSlice ? Color.purple : Color.gray.opacity(0.32))
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
                 .help("Automatically peel roofs & surface terrain above your player Y")
 
@@ -520,11 +537,12 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(sceneManager.tabletopCompactUnderground ? Color.black : Color.white)
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.tabletopCompactUnderground ? Color.mint : Color.gray.opacity(0.32))
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
                 .help("Toggle Compact Underground (clean surface cutaway) vs Full Underground caves")
 
@@ -534,11 +552,12 @@ struct DioramaView: View {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.caption.bold())
                         .foregroundStyle(Color.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.circle)
                 .tint(Color.gray.opacity(0.32))
+                .contentShape(.hoverEffect, Circle())
                 .hoverEffect(.highlight)
                 .help("Reset Tabletop zoom, pan, and rotation")
 
@@ -554,11 +573,12 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.companionDeskTiltEnabled ? Color.teal : Color.gray.opacity(0.32))
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
                 .help("Toggle 20° desk-radar angle below your Virtual Monitor")
 
@@ -574,11 +594,12 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.xrayFilter == .off ? Color.gray.opacity(0.32) : Color.blue)
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
                 .help("Cycle X-Ray filter (Off / EU Power / GT Pipes / AE2)")
 
@@ -588,11 +609,12 @@ struct DioramaView: View {
                     Image(systemName: sceneManager.companionViewLocked ? "lock.fill" : "lock.open")
                         .font(.callout.bold())
                         .foregroundStyle(sceneManager.companionViewLocked ? Color.black : Color.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.circle)
                 .tint(sceneManager.companionViewLocked ? Color.yellow : Color.gray.opacity(0.32))
+                .contentShape(.hoverEffect, Circle())
                 .hoverEffect(.highlight)
                 .help("Lock Tabletop gestures while typing & mousing on your Virtual Monitor")
 
@@ -600,12 +622,8 @@ struct DioramaView: View {
                     if sceneManager.isCompanionWindowOpen {
                         dismissWindow(id: "ControlHub")
                     } else if !sceneManager.isControlHubOpenRequested {
-                        sceneManager.isControlHubOpenRequested = true
+                        sceneManager.markControlHubOpenRequested()
                         openWindow(id: "ControlHub")
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(1.5))
-                            if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
-                        }
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -617,11 +635,12 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 11)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(sceneManager.isCompanionWindowOpen ? Color.green.opacity(0.75) : Color.cyan)
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
                 .help("Open native XROS Control Hub window for Settings, GUI Maker, Presets & Window Management")
 
@@ -635,12 +654,13 @@ struct DioramaView: View {
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(Color.indigo)
                 .disabled(sceneManager.isTransitioningSpace)
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
             }
             .padding(.horizontal, 10)
@@ -650,22 +670,17 @@ struct DioramaView: View {
     }
 
     private func enterFullScaleSpace() {
-        guard !sceneManager.isTransitioningSpace else { return }
+        guard !sceneManager.isTransitioningSpace, !sceneManager.isImmersiveOpen else { return }
         sceneManager.isTransitioningSpace = true
         Task {
             defer { sceneManager.isTransitioningSpace = false }
             let res = await openImmersiveSpace(id: "FullScaleSpace")
             if case .opened = res {
                 sceneManager.isImmersiveOpen = true
-                bridge.sendCameraFocus(
-                    dim: sceneManager.currentDimension,
-                    x: 0, y: 8, z: 0,
-                    immersive: true,
-                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                    dhEnabled: sceneManager.dhLodEnabled
-                )
                 dismissWindow(id: "TabletopVolume")
-                sceneManager.isTabletopOpen = false
+                if sceneManager.activeDioramaId == rs.instanceId {
+                    sceneManager.isTabletopOpen = false
+                }
             }
         }
     }

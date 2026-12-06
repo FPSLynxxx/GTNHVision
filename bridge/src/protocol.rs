@@ -86,7 +86,9 @@ pub struct CameraFocus {
     pub y: f32,
     pub z: f32,
     pub mode: u8,
+    pub use_base_anchor: bool,
     pub near_radius: u8,
+    pub dh_flags: u8,
     pub dh_enabled: bool,
 }
 
@@ -170,9 +172,12 @@ pub struct ClientPerfSnapshot {
     pub mode: String,
     pub xray_filter: String,
     pub max_y: i32,
+    #[serde(default)]
+    pub thermal_state: Option<String>,
 }
 
-pub fn decode_client_perf(frame: &[u8]) -> Option<(ClientPerfSnapshot, String)> {
+/// Extracts raw UTF-8 JSON payload from any `0x0A` (`MSG_CLIENT_PERF` / `SelfTestReport`) frame.
+pub fn decode_client_perf_json(frame: &[u8]) -> Option<&str> {
     if frame.len() < 5 || frame[0] != MSG_CLIENT_PERF {
         return None;
     }
@@ -180,7 +185,11 @@ pub fn decode_client_perf(frame: &[u8]) -> Option<(ClientPerfSnapshot, String)> 
     if frame.len() < 5 + payload_len {
         return None;
     }
-    let raw = std::str::from_utf8(&frame[5..5 + payload_len]).ok()?;
+    std::str::from_utf8(&frame[5..5 + payload_len]).ok()
+}
+
+pub fn decode_client_perf(frame: &[u8]) -> Option<(ClientPerfSnapshot, String)> {
+    let raw = decode_client_perf_json(frame)?;
     let snap: ClientPerfSnapshot = serde_json::from_str(raw).ok()?;
     Some((snap, raw.to_string()))
 }
@@ -189,24 +198,32 @@ pub fn decode_camera_focus(frame: &[u8]) -> Option<CameraFocus> {
     if frame.len() < 5 || frame[0] != MSG_CAMERA_FOCUS {
         return None;
     }
-    let payload = &frame[5..];
-    if payload.len() < 19 {
+    let payload_len = u32::from_le_bytes(frame[1..5].try_into().ok()?) as usize;
+    if payload_len < 19 || frame.len() < 5 + payload_len {
         return None;
     }
+    let payload = &frame[5..5 + payload_len];
     let dim = i32::from_le_bytes(payload[0..4].try_into().ok()?);
     let x = f32::from_le_bytes(payload[4..8].try_into().ok()?);
     let y = f32::from_le_bytes(payload[8..12].try_into().ok()?);
     let z = f32::from_le_bytes(payload[12..16].try_into().ok()?);
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
     let mode = payload[16];
+    let use_base_anchor = (mode & 0x02) != 0;
     let near_radius = payload[17];
-    let dh_enabled = payload[18] != 0;
+    let dh_flags = payload[18];
+    let dh_enabled = (dh_flags & 0x0F) != 0;
     Some(CameraFocus {
         dim,
         x,
         y,
         z,
         mode,
+        use_base_anchor,
         near_radius,
+        dh_flags,
         dh_enabled,
     })
 }
@@ -313,7 +330,9 @@ mod tests {
         assert!((cf.y - 64.0).abs() < 1e-4);
         assert!((cf.z - 132.25).abs() < 1e-4);
         assert_eq!(cf.mode, 0x03);
+        assert!(cf.use_base_anchor);
         assert_eq!(cf.near_radius, 4);
+        assert_eq!(cf.dh_flags, 0x12);
         assert!(cf.dh_enabled);
 
         // Truncated or wrong opcode returns None
@@ -322,6 +341,45 @@ mod tests {
         let mut bad_op = frame.clone();
         bad_op[0] = MSG_TELEMETRY_TICK;
         assert!(decode_camera_focus(&bad_op).is_none());
+
+        // Declared payload_len < 19 or > actual frame length rejected
+        let mut short_hdr = frame.clone();
+        short_hdr[1..5].copy_from_slice(&18u32.to_le_bytes());
+        assert!(decode_camera_focus(&short_hdr).is_none());
+        let mut long_hdr = frame.clone();
+        long_hdr[1..5].copy_from_slice(&40u32.to_le_bytes());
+        assert!(decode_camera_focus(&long_hdr).is_none());
+
+        // Quality bits set with low-nibble range == 0 -> dh_enabled must be false while preserving dh_flags
+        let mut dh_off_payload = payload.clone();
+        dh_off_payload[16] = 0x01; // immersive, useBaseAnchor=false
+        dh_off_payload[18] = 0x20; // quality=2, range=0 (Off)
+        let cf_off = decode_camera_focus(&wrap_frame(MSG_CAMERA_FOCUS, &dh_off_payload)).expect("dh off focus");
+        assert!(!cf_off.use_base_anchor);
+        assert_eq!(cf_off.dh_flags, 0x20);
+        assert!(!cf_off.dh_enabled);
+
+        // Non-finite (NaN / Inf) coordinates must be rejected
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for offset in [4usize, 8, 12] {
+                let mut bad_coord = payload.clone();
+                bad_coord[offset..offset + 4].copy_from_slice(&bad_val.to_le_bytes());
+                assert!(decode_camera_focus(&wrap_frame(MSG_CAMERA_FOCUS, &bad_coord)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn client_perf_decodes_thermal_state_and_extracts_selftest_json() {
+        let with_thermal = r#"{"timestampMs":1700000000001,"fps":90.0,"avgFrameMs":11.1,"p95FrameMs":11.5,"maxFrameMs":12.0,"rssMB":380.0,"activeMeshes":20,"activeTriangles":50000,"pendingMeshes":0,"mode":"immersive","xrayFilter":"All","maxY":256,"thermalState":"fair"}"#;
+        let (snap, _) = decode_client_perf(&wrap_frame(MSG_CLIENT_PERF, with_thermal.as_bytes())).expect("thermalState decode");
+        assert_eq!(snap.thermal_state.as_deref(), Some("fair"));
+
+        // SelfTestReport sent on 0x0A does not match ClientPerfSnapshot, but decode_client_perf_json still extracts raw JSON
+        let self_test = r#"{"selfTestReport":true,"passed":true,"checks":12}"#;
+        let st_frame = wrap_frame(MSG_CLIENT_PERF, self_test.as_bytes());
+        assert!(decode_client_perf(&st_frame).is_none());
+        assert_eq!(decode_client_perf_json(&st_frame), Some(self_test));
     }
 
     #[test]

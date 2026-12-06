@@ -55,37 +55,19 @@ public final class OffscreenGlCaptureShim {
         GL11.glPushMatrix();
         try {
             if (framebuffer == null || framebuffer.framebufferWidth != width || framebuffer.framebufferHeight != height) {
-                if (framebuffer != null) framebuffer.deleteFramebuffer();
+                Framebuffer oldFb = framebuffer;
+                framebuffer = null;
+                blackPixels = null;
+                whitePixels = null;
+                if (oldFb != null) oldFb.deleteFramebuffer();
                 framebuffer = new Framebuffer(width, height, true);
                 blackPixels = BufferUtils.createByteBuffer(width * height * 4);
                 whitePixels = BufferUtils.createByteBuffer(width * height * 4);
             }
             framebuffer.bindFramebuffer(true);
-            GL11.glMatrixMode(GL11.GL_PROJECTION);
-            GL11.glLoadIdentity();
-            GL11.glOrtho(0, (double) width / guiScale, (double) height / guiScale, 0, 1000, 3000);
-            GL11.glMatrixMode(GL11.GL_MODELVIEW);
-            GL11.glLoadIdentity();
-            GL11.glTranslatef(0, 0, -2000);
-            GL11.glDisable(GL11.GL_SCISSOR_TEST);
-            GL11.glDisable(GL11.GL_CULL_FACE);
-            GL11.glDisable(GL11.GL_FOG);
-            GL11.glDisable(GL11.GL_LIGHTING);
-            GL11.glDisable(GL11.GL_DEPTH_TEST);
-            GL11.glEnable(GL11.GL_TEXTURE_2D);
-            GL11.glEnable(GL11.GL_ALPHA_TEST);
-            GL11.glAlphaFunc(GL11.GL_GREATER, 0.1f);
-            GL11.glEnable(GL11.GL_BLEND);
-            GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
-            GL11.glColorMask(true, true, true, true);
-            GL11.glDepthMask(true);
-            GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
-            GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
-            GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
-            GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
 
-            renderMatte(0.0f, scale, width, height, blackPixels, drawCallback);
-            renderMatte(1.0f, scale, width, height, whitePixels, drawCallback);
+            renderMatte(0.0f, scale, width, height, guiScale, blackPixels, drawCallback);
+            renderMatte(1.0f, scale, width, height, guiScale, whitePixels, drawCallback);
             return new ByteBuffer[] { blackPixels, whitePixels };
         } finally {
             OpenGlHelper.func_153171_g(OpenGlHelper.field_153198_e, oldFramebuffer);
@@ -100,18 +82,49 @@ public final class OffscreenGlCaptureShim {
         }
     }
 
+    private static void normalize2dGuiState(int width, int height, int guiScale) {
+        OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
+        GL11.glMatrixMode(GL11.GL_PROJECTION);
+        GL11.glLoadIdentity();
+        GL11.glOrtho(0, (double) width / guiScale, (double) height / guiScale, 0, 1000, 3000);
+        GL11.glMatrixMode(GL11.GL_MODELVIEW);
+        GL11.glLoadIdentity();
+        GL11.glTranslatef(0, 0, -2000);
+        GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        GL11.glDisable(GL11.GL_CULL_FACE);
+        GL11.glDisable(GL11.GL_FOG);
+        GL11.glDisable(GL11.GL_LIGHTING);
+        GL11.glDisable(GL11.GL_DEPTH_TEST);
+        GL11.glEnable(GL11.GL_TEXTURE_2D);
+        GL11.glEnable(GL11.GL_ALPHA_TEST);
+        GL11.glAlphaFunc(GL11.GL_GREATER, 0.1f);
+        GL11.glEnable(GL11.GL_BLEND);
+        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        GL11.glColorMask(true, true, true, true);
+        GL11.glDepthMask(true);
+        GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
+        GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
+        GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
+        GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
+    }
+
     private static void renderMatte(
-            float matte, float scale, int width, int height, ByteBuffer pixels, DrawCallback drawCallback)
+            float matte, float scale, int width, int height, int guiScale, ByteBuffer pixels, DrawCallback drawCallback)
             throws Exception {
+        normalize2dGuiState(width, height, guiScale);
         GL11.glClearColor(matte, matte, matte, 1.0f);
         GL11.glClear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT);
         GL11.glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
         GL11.glPushMatrix();
-        if (scale != 1.0f) {
-            GL11.glScalef(scale, scale, 1.0f);
+        try {
+            if (scale != 1.0f) {
+                GL11.glScalef(scale, scale, 1.0f);
+            }
+            drawCallback.draw();
+        } finally {
+            GL11.glMatrixMode(GL11.GL_MODELVIEW);
+            GL11.glPopMatrix();
         }
-        drawCallback.draw();
-        GL11.glPopMatrix();
         pixels.clear();
         GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
     }

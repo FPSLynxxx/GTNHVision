@@ -126,7 +126,12 @@ final class TesrModelExtractor {
         Class<?> tesrClass = tesr.getClass();
         CachedTemplate tpl = templateCache.get(tesrClass);
         if (tpl == null) {
-            tpl = buildTemplate(tesr, te);
+            try {
+                tpl = buildTemplate(tesr, te);
+            } catch (Throwable t) {
+                GTNHVisionMod.LOG.warn("TesrModelExtractor failed on {}: {}", tesrClass.getSimpleName(), t.getMessage());
+                tpl = EMPTY;
+            }
             templateCache.put(tesrClass, tpl);
             if (tpl.valid && loggedTemplateCount < 48) {
                 loggedTemplateCount++;
@@ -153,7 +158,7 @@ final class TesrModelExtractor {
         boolean isEmissive = block != null && block.getLightValue(world, wx, wy, wz) >= 12;
         ClientCaptureEngine.MeshBuilder mb = isEmissive ? emissiveMb : opaqueMb;
 
-        int brightness = 0;
+        int brightness = -1;
         try {
             brightness = world.getLightBrightnessForSkyBlocks(wx, wy, wz, 0);
         } catch (Throwable ignored) {}
@@ -254,9 +259,7 @@ final class TesrModelExtractor {
         }
 
         if (extracted.isEmpty()) return EMPTY;
-        if (extracted.size() > MAX_TRIS_PER_TESR) {
-            extracted = decimatePolys(extracted, MAX_TRIS_PER_TESR);
-        }
+        extracted = decimatePolys(extracted, MAX_TRIS_PER_TESR);
         return new CachedTemplate(true, extracted, bestTex, kind);
     }
 
@@ -525,6 +528,7 @@ final class TesrModelExtractor {
                     if ((idx++ % stride) != 0) continue;
                     if (f == null || f.vertices == null || f.vertices.length < 3) continue;
                     Vertex[] vs = f.vertices;
+                    if (vs[0] == null || vs[1] == null || vs[2] == null) continue;
                     TextureCoordinate[] tcs = f.textureCoordinates;
                     float u0 = (tcs != null && tcs.length > 0 && tcs[0] != null) ? tcs[0].u : 0f;
                     float v0 = (tcs != null && tcs.length > 0 && tcs[0] != null) ? tcs[0].v : 0f;
@@ -748,7 +752,7 @@ final class TesrModelExtractor {
         else if (Math.abs(nz) > Math.abs(ny)) dirShade = 0.82f;
 
         float lightMul = 1.0f;
-        if (!isEmissive && brightness != 0) {
+        if (!isEmissive && brightness >= 0) {
             int skyL = (brightness >>> 20) & 0xF;
             int blkL = (brightness >>> 4) & 0xF;
             int effL = Math.max(skyL, blkL);

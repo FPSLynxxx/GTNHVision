@@ -33,6 +33,7 @@ final class PerfProfiler: ObservableObject {
     private var heartbeatTimer: Timer?
     private var onSnapshot: ((ClientPerfSnapshot) -> Void)?
 
+    // Safe under Swift 5.9 (`Timer.invalidate()` is thread-safe; revisit with nonisolated storage if adopting Swift 6 strict concurrency).
     deinit {
         heartbeatTimer?.invalidate()
     }

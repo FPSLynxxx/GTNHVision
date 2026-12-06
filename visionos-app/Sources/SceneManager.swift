@@ -160,15 +160,76 @@ final class SceneManager: ObservableObject {
     }
     /// Tracks whether the detachable native 2D Control Hub (`ControlHub`) is currently open in Shared Space.
     @Published var isCompanionWindowOpen: Bool = false
+    /// Ref-count of mounted ControlHub scenes so overlapping dismiss/reopen transitions never clear `isCompanionWindowOpen` prematurely.
+    private var openControlHubCount: Int = 0
     /// Prevents async `openWindow(id: "ControlHub")` races from spawning duplicate Control Hubs on launch.
     var isControlHubOpenRequested: Bool = false
-    @Published var isTabletopOpen: Bool = false
+    private var controlHubOpenRequestTask: Task<Void, Never>? = nil
+    /// Prevents async `openWindow(id: "TabletopVolume")` races without prematurely flipping `isTabletopOpen`.
+    var isTabletopOpenRequested: Bool = false
+    private var tabletopOpenRequestTask: Task<Void, Never>? = nil
+    /// Active scene instance IDs so stale `.onDisappear` callbacks from a replaced scene never tear down the live one.
+    var activeDioramaId: UUID? = nil
+    var activeImmersiveId: UUID? = nil
+    /// Unified scale threshold separating Mixed-Reality Tabletop (`< 0.35`) from walk-inside 1:1 Immersive (`>= 0.35`).
+    static let mixedTabletopScaleThreshold: Float = 0.35
+    /// Latest ARKit HMD head position in world space (non-`@Published` to avoid 90 Hz SwiftUI invalidations).
+    var latestHeadWorldPos: SIMD3<Float> = SIMD3<Float>(0, 1.5, 0)
+
+    func markTabletopOpenRequested() {
+        isTabletopOpenRequested = true
+        tabletopOpenRequestTask?.cancel()
+        tabletopOpenRequestTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self, !self.isTabletopOpen else { return }
+            self.isTabletopOpenRequested = false
+            self.tabletopOpenRequestTask = nil
+        }
+    }
+
+    func markControlHubOpenRequested() {
+        isControlHubOpenRequested = true
+        controlHubOpenRequestTask?.cancel()
+        controlHubOpenRequestTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.isControlHubOpenRequested = false
+            self.controlHubOpenRequestTask = nil
+        }
+    }
+
+    func controlHubDidAppear() {
+        openControlHubCount += 1
+        isCompanionWindowOpen = openControlHubCount > 0
+        isControlHubOpenRequested = false
+        controlHubOpenRequestTask?.cancel()
+        controlHubOpenRequestTask = nil
+    }
+
+    func controlHubDidDisappear() {
+        openControlHubCount = max(0, openControlHubCount - 1)
+        isCompanionWindowOpen = openControlHubCount > 0
+    }
+
+    var shouldEnableDhLod: Bool {
+        isImmersiveOpen && dhLodEnabled && xrayFilter == .off && !isMixedTabletopMode
+    }
+
+    @Published var isTabletopOpen: Bool = false {
+        didSet {
+            if isTabletopOpen {
+                isTabletopOpenRequested = false
+                tabletopOpenRequestTask?.cancel()
+                tabletopOpenRequestTask = nil
+            }
+        }
+    }
     @Published var isControlPanelOpen: Bool = false
     @Published var isInspectorWindowOpen: Bool = false
     @Published var isImmersiveOpen: Bool = false {
         didSet {
             if oldValue != isImmersiveOpen {
-                dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off && !isMixedTabletopMode
+                dhLodRoot.isEnabled = shouldEnableDhLod
                 applyYCutaway()
                 rebindMaterialsOnLoadedEntities()
             }
@@ -182,7 +243,8 @@ final class SceneManager: ObservableObject {
     @Published var isMixedTabletopMode: Bool = true {
         didSet {
             if oldValue != isMixedTabletopMode {
-                dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off && !isMixedTabletopMode
+                dhLodRoot.isEnabled = shouldEnableDhLod
+                rebindMaterialsOnLoadedEntities()
             }
         }
     }
@@ -193,7 +255,7 @@ final class SceneManager: ObservableObject {
     /// Phase 3 Distant Horizons far-field LOD rings in 1:1 `ImmersiveSpace` (automatically disabled in Tabletop!).
     @Published var dhLodEnabled: Bool = true {
         didSet {
-            dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off && !isMixedTabletopMode
+            dhLodRoot.isEnabled = shouldEnableDhLod
         }
     }
     /// Distant Horizons multi-ring render distance preset (`Off`, `Near`, `Med`, `Far`, `Ultra`).
@@ -229,11 +291,17 @@ final class SceneManager: ObservableObject {
     @Published var hdAnchorToBase: Bool = false {
         didSet {
             UserDefaults.standard.set(hdAnchorToBase, forKey: "gtnh.hd.anchorToBase")
+            if oldValue != hdAnchorToBase {
+                refreshInteractiveColliders(inImmersive: isImmersiveOpen || (worldRoot.parent === immersiveContainer))
+            }
         }
     }
     @Published var baseAnchorDim: Int32 = 0 {
         didSet {
             UserDefaults.standard.set(Int(baseAnchorDim), forKey: "gtnh.hd.baseAnchorDim")
+            if oldValue != baseAnchorDim {
+                refreshInteractiveColliders(inImmersive: isImmersiveOpen || (worldRoot.parent === immersiveContainer))
+            }
         }
     }
     @Published var baseAnchorCoord: SIMD3<Int32>? = nil {
@@ -247,6 +315,9 @@ final class SceneManager: ObservableObject {
             } else {
                 ud.set(false, forKey: "gtnh.hd.hasBaseAnchor")
             }
+            if oldValue != baseAnchorCoord {
+                refreshInteractiveColliders(inImmersive: isImmersiveOpen || (worldRoot.parent === immersiveContainer))
+            }
         }
     }
 
@@ -257,10 +328,10 @@ final class SceneManager: ObservableObject {
     /// Locks the HD Base Anchor to the current Vision Pro 1:1 viewpoint (or live Minecraft player in Tabletop).
     func setBaseAnchorHere() {
         let worldPt: SIMD3<Float>
-        if isImmersiveOpen && mixedSpaceScale >= 0.45 {
-            // Convert current 1:1 camera world origin `(0, 1.5, 0)` into Minecraft world coordinates
+        if isImmersiveOpen && mixedSpaceScale >= Self.mixedTabletopScaleThreshold {
+            // Convert current 1:1 ARKit HMD head world position into Minecraft world coordinates
             let invRot = simd_quatf(angle: -immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0))
-            let local = invRot.act((SIMD3<Float>(0, 1.5, 0) - immersiveFlyOffset) / max(mixedSpaceScale, 0.001))
+            let local = invRot.act((latestHeadWorldPos - immersiveFlyOffset) / max(mixedSpaceScale, 0.001))
             worldPt = local + worldOrigin
         } else if hasReceivedPlayerBeacon {
             worldPt = lastPlayerWorldPos
@@ -384,8 +455,8 @@ final class SceneManager: ObservableObject {
     }
 
     var effectiveWeather: WeatherKind {
-        if let ov = manualWeatherOverride { return ov }
         if currentDimension != 0 { return .clear }
+        if let ov = manualWeatherOverride { return ov }
         if thunderStrength > 0.25 { return .storm }
         if rainStrength > 0.15 { return canSnow ? .snow : .rain }
         return .clear
@@ -449,6 +520,26 @@ final class SceneManager: ObservableObject {
 
     /// Computes continuous 90 fps directional sun position, color, and intensity for the live day/night cycle & weather.
     func computeSunLighting(distance: Float) -> (pos: SIMD3<Float>, color: UIColor, intensity: Float, fillColor: UIColor, fillIntensity: Float) {
+        if currentDimension == -1 {
+            // Warm dim static Nether illumination (zero solar cycle, zero storm lightning)
+            return (
+                SIMD3<Float>(0, distance, distance * 0.35),
+                UIColor(red: 0.96, green: 0.72, blue: 0.62, alpha: 1.0),
+                920.0,
+                UIColor(red: 0.72, green: 0.44, blue: 0.38, alpha: 1.0),
+                540.0
+            )
+        }
+        if currentDimension == 1 || currentDimension < -1 {
+            // Cool static End / Space illumination (zero solar cycle, zero storm lightning)
+            return (
+                SIMD3<Float>(0, distance, distance * 0.35),
+                UIColor(red: 0.80, green: 0.84, blue: 0.96, alpha: 1.0),
+                1050.0,
+                UIColor(red: 0.56, green: 0.60, blue: 0.78, alpha: 1.0),
+                520.0
+            )
+        }
         let angle = (effectiveTimeTicks / 24000.0) * Float.pi * 2.0
         let sunElev = sin(angle)
         let sunHoriz = cos(angle)
@@ -587,6 +678,7 @@ final class SceneManager: ObservableObject {
     private var hasPendingMirroredAtlasBlit: Bool = false
     private var hasPendingNewAtlasSlot: Bool = false
     private var pendingCollisionKeys: Set<SubchunkKey> = []
+    private var deferredCollisionDeadline: [SubchunkKey: TimeInterval] = [:]
     private var entityColorBuckets: [SubchunkKey: [UInt32]] = [:]
     private var tintedMaterialCache: [String: RealityKit.Material] = [:]
     private var triangleCounts: [SubchunkKey: Int] = [:]
@@ -594,7 +686,10 @@ final class SceneManager: ObservableObject {
     private var pendingByKey: [SubchunkKey: NearSubchunkPacket] = [:]
     private var pendingOrder: [SubchunkKey] = []
     private var collisionTasks: [SubchunkKey: Task<Void, Never>] = [:]
+    private var collisionTaskIds: [SubchunkKey: UInt64] = [:]
+    private var collisionTaskCounter: UInt64 = 0
     private var lastCollisionBuildTime: [SubchunkKey: TimeInterval] = [:]
+    private var lastInteractiveRefChunk: SIMD2<Int32>? = nil
     private var drainTimer: Timer?
     private var metalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
     private var metalCommandQueue: MTLCommandQueue?
@@ -608,7 +703,7 @@ final class SceneManager: ObservableObject {
     private var patchScratchHeight: Int = 0
     private var isAtlasBlitInFlight: Bool = false
     private var atlasBlitGeneration: UInt64 = 0
-    private var queuedAtlasPatches: [(Int, Int, Int, Int, CGImage)] = []
+    private var queuedAtlasPatchesBySlot: [Int: (Int, Int, Int, Int, CGImage)] = [:]
     private var atlasWidthPx: Int = 0
     private var atlasHeightPx: Int = 0
     private var seenAtlasPatchSlots: Set<Int> = []
@@ -616,6 +711,7 @@ final class SceneManager: ObservableObject {
     private var hasPendingNewTileFlush: Bool = false
     private var worldAnimTime: Float = 0.0
     private var worldGeneration: UInt64 = 0
+    private var dhGeneration: UInt64 = 0
     private var unloadedWhileAwaiting: Set<SubchunkKey> = []
     private var chunkLocalBounds: [SubchunkKey: BoundingBox] = [:]
     private(set) var cachedWorldChunkBounds: BoundingBox? = nil
@@ -626,6 +722,7 @@ final class SceneManager: ObservableObject {
     private var lastPlayerWorldPos: SIMD3<Float> = .zero
     private let alertBeaconsRoot = Entity()
     private var alertBeaconEntities: [String: Entity] = [:]
+    private var alertBeaconSeverities: [String: String] = [:]
     private let faultBeamMesh = MeshResource.generateBox(size: SIMD3<Float>(0.24, 6.0, 0.24), cornerRadius: 0.08)
     private let faultDiamondMesh = MeshResource.generateBox(size: SIMD3<Float>(0.78, 0.78, 0.78), cornerRadius: 0.12)
     private let faultMaterial = UnlitMaterial(color: UIColor(red: 1.0, green: 0.22, blue: 0.18, alpha: 0.92))
@@ -686,7 +783,7 @@ final class SceneManager: ObservableObject {
     }
 
     private var worldOrigin: SIMD3<Float> = .zero
-    private var hasLockedWorldOrigin: Bool = false
+    @Published private(set) var hasLockedWorldOrigin: Bool = false
 
     init() {
         worldRoot.name = "GTNHWorldRoot"
@@ -1073,29 +1170,30 @@ final class SceneManager: ObservableObject {
     }
 
     func snapImmersiveToPlayer() {
-        let local = lastPlayerWorldPos - worldOrigin
+        let local = playerLocalOffsetInWorldRoot
         immersiveTargetYawRadians = 0.0
-        if mixedSpaceTargetScale < 0.45 {
+        let s = mixedSpaceTargetScale
+        if s < Self.mixedTabletopScaleThreshold {
             // At tabletop scale, center the player's location cleanly in front of the user
-            let s = mixedSpaceTargetScale
             immersiveTargetFlyOffset = SIMD3<Float>(-local.x * s, 1.05 - local.y * s, -1.15 - local.z * s)
         } else {
             // VisionOS standing eye height is ~1.5m above real floor: place ground at -0.1m so player stands at true 1.6m Minecraft eye height!
-            immersiveTargetFlyOffset = SIMD3<Float>(-local.x, -local.y - 0.1, -local.z - 2.5)
+            immersiveTargetFlyOffset = SIMD3<Float>(-local.x * s, -local.y * s - 0.1, -local.z * s - 2.5)
         }
     }
 
     func flyImmersiveTo(x: Int, y: Int, z: Int) {
         let local = SIMD3<Float>(Float(x), Float(y), Float(z)) - worldOrigin
         immersiveTargetYawRadians = 0.0
-        if mixedSpaceTargetScale < 0.45 {
+        if mixedSpaceTargetScale < Self.mixedTabletopScaleThreshold {
             // Focus smoothly on the block at comfortable tabletop inspection scale (or dive closer!)
             let focusScale = max(mixedSpaceTargetScale, 0.045)
             mixedSpaceTargetScale = min(focusScale, 0.25)
             let s = mixedSpaceTargetScale
             immersiveTargetFlyOffset = SIMD3<Float>(-(local.x + 0.5) * s, 1.08 - (local.y + 0.5) * s, -1.05 - (local.z + 0.5) * s)
         } else {
-            immersiveTargetFlyOffset = SIMD3<Float>(-local.x - 0.5, -local.y - 0.1, -local.z - 3.0)
+            let s = mixedSpaceTargetScale
+            immersiveTargetFlyOffset = SIMD3<Float>(-(local.x + 0.5) * s, -local.y * s - 0.1, -(local.z + 0.5) * s - 2.5)
         }
     }
 
@@ -1218,6 +1316,7 @@ final class SceneManager: ObservableObject {
         for (id, entity) in alertBeaconEntities where !activeIds.contains(id) {
             entity.removeFromParent()
             alertBeaconEntities.removeValue(forKey: id)
+            alertBeaconSeverities.removeValue(forKey: id)
         }
         for alert in alerts {
             let pos = SIMD3<Float>(
@@ -1227,6 +1326,15 @@ final class SceneManager: ObservableObject {
             )
             if let existing = alertBeaconEntities[alert.id] {
                 existing.position = pos
+                if alertBeaconSeverities[alert.id] != alert.severity {
+                    alertBeaconSeverities[alert.id] = alert.severity
+                    let mat = alert.severity == "fault" ? faultMaterial : maintenanceMaterial
+                    for child in existing.children {
+                        if let modelChild = child as? ModelEntity {
+                            modelChild.model?.materials = [mat]
+                        }
+                    }
+                }
             } else {
                 let mat = alert.severity == "fault" ? faultMaterial : maintenanceMaterial
                 let group = Entity()
@@ -1246,6 +1354,7 @@ final class SceneManager: ObservableObject {
 
                 alertBeaconsRoot.addChild(group)
                 alertBeaconEntities[alert.id] = group
+                alertBeaconSeverities[alert.id] = alert.severity
             }
         }
     }
@@ -1275,15 +1384,26 @@ final class SceneManager: ObservableObject {
         if !hasCenteredTabletopOnPlayer && hasLockedWorldOrigin && !isImmersiveOpen {
             centerDioramaOnPlayer(preserveScaleAndYaw: true)
         }
+        if !isBaseAnchorActiveForCurrentDim {
+            let curChunk = SIMD2<Int32>(Int32(floor(x / 16.0)), Int32(floor(z / 16.0)))
+            if lastInteractiveRefChunk != curChunk {
+                lastInteractiveRefChunk = curChunk
+                refreshInteractiveColliders(inImmersive: isImmersiveOpen || (worldRoot.parent === immersiveContainer))
+            }
+        }
     }
 
     func unloadSubchunk(dim: Int32, cx: Int32, cy: Int32, cz: Int32) {
         var removed = false
         for layer in RenderLayer.allCases {
             let key = SubchunkKey(dim: dim, cx: cx, cy: cy, cz: cz, layer: layer)
-            unloadedWhileAwaiting.insert(key)
+            if isDrainingMeshes {
+                unloadedWhileAwaiting.insert(key)
+            }
             collisionTasks.removeValue(forKey: key)?.cancel()
+            collisionTaskIds.removeValue(forKey: key)
             pendingCollisionKeys.remove(key)
+            deferredCollisionDeadline.removeValue(forKey: key)
             lastCollisionBuildTime.removeValue(forKey: key)
             pendingByKey.removeValue(forKey: key)
             lowLevelMeshKeys.remove(key)
@@ -1299,8 +1419,8 @@ final class SceneManager: ObservableObject {
         }
         if removed {
             recomputeCachedWorldBounds()
-            activeEntitiesCount = entities.count
-            activeTriangles = runningTriangleTotal
+            activeEntitiesCount = entities.count + dhRingEntities.count
+            activeTriangles = runningTriangleTotal + runningDhTriangleTotal
         }
     }
 
@@ -1320,6 +1440,7 @@ final class SceneManager: ObservableObject {
             applyYCutaway()
             rebindMaterialsOnLoadedEntities()
         }
+        refreshInteractiveColliders(inImmersive: false)
     }
 
     func attachToImmersive() {
@@ -1327,7 +1448,7 @@ final class SceneManager: ObservableObject {
         if reparented {
             immersiveContainer.addChild(worldRoot)
         }
-        let wantDh = dhLodEnabled && xrayFilter == .off
+        let wantDh = shouldEnableDhLod
         if dhLodRoot.isEnabled != wantDh {
             dhLodRoot.isEnabled = wantDh
         }
@@ -1335,6 +1456,7 @@ final class SceneManager: ObservableObject {
             applyYCutaway()
             rebindMaterialsOnLoadedEntities()
         }
+        refreshInteractiveColliders(inImmersive: true)
     }
 
     func resetWorldOriginLock() {
@@ -1354,6 +1476,7 @@ final class SceneManager: ObservableObject {
             crosshairTargetBlock = nil
             hasReceivedPlayerBeacon = false
             hasCenteredTabletopOnPlayer = false
+            lastPlayerWorldPos = origin
             clearWorld()
             widgetAlertBeacons = []
             updateAlertBeacons([])
@@ -1361,7 +1484,20 @@ final class SceneManager: ObservableObject {
             hasLockedWorldOrigin = false
             currentDimension = dim
             dimensionName = name
+            if manualWeatherOverride != nil {
+                manualWeatherOverride = nil
+            }
             setWorldOrigin(origin, force: true)
+            if isImmersiveOpen {
+                snapImmersiveToPlayer()
+                immersiveFlyOffset = immersiveTargetFlyOffset
+                immersiveYawRadians = immersiveTargetYawRadians
+                immersiveContainer.transform = Transform(
+                    scale: SIMD3<Float>(repeating: mixedSpaceScale),
+                    rotation: simd_quatf(angle: immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0)),
+                    translation: immersiveFlyOffset
+                )
+            }
             applyTimeOfDayLighting(forceRebind: true)
             return
         }
@@ -1411,6 +1547,7 @@ final class SceneManager: ObservableObject {
             if let r = inspectedBlock, let sel = selectionHighlightEntity {
                 sel.position = localPositionInWorldRoot(x: r.x, y: r.y, z: r.z)
             }
+            updateCrosshairEntityVisibility()
             if let beacon = playerBeaconEntity, beacon.isEnabled {
                 beacon.position = SIMD3<Float>(
                     lastPlayerWorldPos.x - worldOrigin.x,
@@ -1484,15 +1621,16 @@ final class SceneManager: ObservableObject {
         hasPendingNewAtlasSlot = false
         pendingAtlasBlitWorkItem?.cancel()
         pendingAtlasBlitWorkItem = nil
-        queuedAtlasPatches.removeAll()
+        queuedAtlasPatchesBySlot.removeAll()
         var createdTexture: TextureResource? = nil
 
         if let dev = metalDevice, let ctx = tempCtx, let ctxData = ctx.data {
             if metalCommandQueue == nil {
                 metalCommandQueue = dev.makeCommandQueue()
             }
+            let ctxBytesPerRow = ctx.bytesPerRow
             // Convert CGContext premultiplied RGBA -> straight alpha before uploading to .rgba8Unorm_srgb
-            Self.unpremultiplyRGBA(ctxData, width: w, height: h, bytesPerRow: w * 4)
+            Self.unpremultiplyRGBA(ctxData, width: w, height: h, bytesPerRow: ctxBytesPerRow)
 
             let mirrorDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba8Unorm_srgb,
@@ -1523,7 +1661,7 @@ final class SceneManager: ObservableObject {
                     region: MTLRegionMake2D(0, 0, w, h),
                     mipmapLevel: 0,
                     withBytes: ctxData,
-                    bytesPerRow: w * 4
+                    bytesPerRow: ctxBytesPerRow
                 )
                 let dstTex = llt.replace(using: cmdBuf)
                 blit.copy(
@@ -1590,11 +1728,45 @@ final class SceneManager: ObservableObject {
     private func onAtlasBlitCompleted(gen: UInt64) {
         guard gen == atlasBlitGeneration else { return }
         isAtlasBlitInFlight = false
-        if !queuedAtlasPatches.isEmpty {
-            let batch = queuedAtlasPatches
-            queuedAtlasPatches.removeAll(keepingCapacity: true)
+        if !queuedAtlasPatchesBySlot.isEmpty {
+            let batch = Array(queuedAtlasPatchesBySlot.values)
+            queuedAtlasPatchesBySlot.removeAll(keepingCapacity: true)
             applyAtlasTilePatches(batch)
         }
+        if !isAtlasBlitInFlight && hasPendingMirroredAtlasBlit && (hasPendingNewAtlasSlot || animatedTexturesEnabled) {
+            scheduleMirroredAtlasBlit()
+        }
+    }
+
+    private func scheduleMirroredAtlasBlit() {
+        guard hasPendingMirroredAtlasBlit, !isAtlasBlitInFlight else { return }
+        let isLoadingMeshes = !pendingOrder.isEmpty || !dirtyDhRings.isEmpty
+        if !hasPendingNewAtlasSlot && (isLoadingMeshes || !animatedTexturesEnabled) {
+            return
+        }
+        let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 2.0
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastAtlasBlitSubmitTime
+        if elapsed < minInterval {
+            if pendingAtlasBlitWorkItem == nil {
+                let delay = max(0.05, minInterval - elapsed)
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.pendingAtlasBlitWorkItem = nil
+                        if self.hasPendingMirroredAtlasBlit && !self.isAtlasBlitInFlight {
+                            self.commitMirroredAtlasBlit()
+                        }
+                    }
+                }
+                pendingAtlasBlitWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+            return
+        }
+        pendingAtlasBlitWorkItem?.cancel()
+        pendingAtlasBlitWorkItem = nil
+        commitMirroredAtlasBlit()
     }
 
     private func commitMirroredAtlasBlit() {
@@ -1642,13 +1814,23 @@ final class SceneManager: ObservableObject {
         }
 
         // FAST PATH: Metal LowLevelTexture sub-rect blit (synchronized via isAtlasBlitInFlight to prevent CPU/GPU race!)
-        if let llt = lowLevelAtlasTexture,
+        if lowLevelAtlasTexture != nil,
            let mirror = mirrorAtlasTexture,
-           let queue = metalCommandQueue {
+           metalCommandQueue != nil {
             if isAtlasBlitInFlight {
-                // Coalesce patches while previous GPU blit is reading mirrorAtlasTexture (cap queue to prevent unbounded growth)
-                if queuedAtlasPatches.count < 512 {
-                    queuedAtlasPatches.append(contentsOf: patches)
+                // Coalesce patches by atlas slot while previous GPU blit is reading mirrorAtlasTexture
+                // (naturally bounded by atlas slot count — never drops newly allocated tiles on large GTNH bases!)
+                for patch in patches {
+                    let (dx, dy, w, h, _) = patch
+                    guard dx >= 0, dy >= 0, w > 0, h > 0,
+                          dx + w <= atlasWidthPx, dy + h <= atlasHeightPx else {
+                        continue
+                    }
+                    let slotKey = (dx << 16) | dy
+                    if !animatedTexturesEnabled && seenAtlasPatchSlots.contains(slotKey) {
+                        continue
+                    }
+                    queuedAtlasPatchesBySlot[slotKey] = patch
                 }
                 return
             }
@@ -1673,15 +1855,19 @@ final class SceneManager: ObservableObject {
                     let nh = max(h, patchScratchHeight, 64)
                     let cs = CGColorSpaceCreateDeviceRGB()
                     let bi = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-                    patchScratchContext = CGContext(
+                    if let newCtx = CGContext(
                         data: nil, width: nw, height: nh, bitsPerComponent: 8, bytesPerRow: nw * 4,
                         space: cs, bitmapInfo: bi.rawValue
-                    )
-                    patchScratchWidth = nw
-                    patchScratchHeight = nh
+                    ) {
+                        patchScratchContext = newCtx
+                        patchScratchWidth = nw
+                        patchScratchHeight = nh
+                    } else {
+                        continue
+                    }
                 }
                 guard let sCtx = patchScratchContext, let sData = sCtx.data else { continue }
-                let rowBytes = patchScratchWidth * 4
+                let rowBytes = sCtx.bytesPerRow
                 sCtx.interpolationQuality = .none
                 // Draw into top-left region of scratch buffer (CG origin is bottom-left, so y = patchScratchHeight - h)
                 let rect = CGRect(x: 0, y: patchScratchHeight - h, width: w, height: h)
@@ -1702,33 +1888,7 @@ final class SceneManager: ObservableObject {
                 if sawNewSlot {
                     hasPendingNewAtlasSlot = true
                 }
-                let isLoadingMeshes = !pendingOrder.isEmpty || !dirtyDhRings.isEmpty
-                if !hasPendingNewAtlasSlot && (isLoadingMeshes || !animatedTexturesEnabled) {
-                    return
-                }
-                let minInterval: CFTimeInterval = hasPendingNewAtlasSlot ? 0.15 : 2.0
-                let now = CACurrentMediaTime()
-                let elapsed = now - lastAtlasBlitSubmitTime
-                if elapsed < minInterval {
-                    if pendingAtlasBlitWorkItem == nil {
-                        let delay = max(0.05, minInterval - elapsed)
-                        let work = DispatchWorkItem { [weak self] in
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                self.pendingAtlasBlitWorkItem = nil
-                                if self.hasPendingMirroredAtlasBlit {
-                                    self.commitMirroredAtlasBlit()
-                                }
-                            }
-                        }
-                        pendingAtlasBlitWorkItem = work
-                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-                    }
-                    return
-                }
-                pendingAtlasBlitWorkItem?.cancel()
-                pendingAtlasBlitWorkItem = nil
-                commitMirroredAtlasBlit()
+                scheduleMirroredAtlasBlit()
             }
             return
         }
@@ -1787,8 +1947,11 @@ final class SceneManager: ObservableObject {
         unloadedWhileAwaiting.removeAll()
         for (_, task) in collisionTasks { task.cancel() }
         collisionTasks.removeAll()
+        collisionTaskIds.removeAll()
         pendingCollisionKeys.removeAll()
+        deferredCollisionDeadline.removeAll()
         lastCollisionBuildTime.removeAll()
+        lastInteractiveRefChunk = nil
         pendingByKey.removeAll()
         pendingOrder.removeAll()
         for (_, entity) in entities {
@@ -1845,6 +2008,7 @@ final class SceneManager: ObservableObject {
     }
 
     func clearDhLodTiles() {
+        dhGeneration &+= 1
         dirtyDhRings.removeAll()
         dirtyDhBatchChanges = 0
         for (_, entity) in dhRingEntities {
@@ -1866,6 +2030,7 @@ final class SceneManager: ObservableObject {
     func enqueueDhLodTile(_ packet: DhLodTilePacket) {
         let key = packet.key
         if hasSeenDimension && key.dim != currentDimension { return }
+        guard isImmersiveOpen && dhLodEnabled && !isMixedTabletopMode else { return }
 
         let triCount = packet.legacyIndices.map { $0.count / 3 } ?? (packet.quadCount * 2)
         if packet.vertices.isEmpty || triCount <= 0 {
@@ -1877,6 +2042,9 @@ final class SceneManager: ObservableObject {
                 dirtyDhRings.insert(dhRingKey(for: key))
                 dirtyDhBatchChanges += 1
                 lastDhTileArrivalTime = CACurrentMediaTime()
+                activeDhTileCount = dhTileStore.count
+                activeDhTriangles = runningDhTriangleTotal
+                activeTriangles = runningTriangleTotal + runningDhTriangleTotal
             }
             return
         }
@@ -2048,9 +2216,11 @@ final class SceneManager: ObservableObject {
 
     private func applyTimeOfDayLighting(forceRebind: Bool = false) {
         let ticks = effectiveTimeTicks
-        let bucket = Int(round(ticks / 750.0)) % 32
+        let isStaticDim = (currentDimension == -1 || currentDimension == 1 || currentDimension < -1)
+        let bucket = isStaticDim ? 0 : (Int(round(ticks / 750.0)) % 32)
+        let skyBucket = isStaticDim ? 0 : (Int(round(ticks / 1500.0)) % 16)
         let weather = effectiveWeather
-        let tintKey = "\(currentDimension)_\(bucket)_\(weather.rawValue)_\(atlasWidthPx)x\(atlasHeightPx)_\(isStockShaderReady)"
+        let tintKey = "\(currentDimension)_\(bucket)_\(skyBucket)_\(weather.rawValue)_\(atlasWidthPx)x\(atlasHeightPx)_\(isStockShaderReady)"
         if !forceRebind && tintKey == lastAppliedDayTintKey {
             return
         }
@@ -2067,6 +2237,15 @@ final class SceneManager: ObservableObject {
                     UIColor(red: 1.0, green: 0.86, blue: 0.68, alpha: 1.0),
                     0.30,
                     UIColor(red: 0.34, green: 0.26, blue: 0.26, alpha: 1.0)
+                )
+            }
+            if currentDimension == 1 || currentDimension < -1 {
+                return (
+                    UIColor(red: 0.85, green: 0.88, blue: 0.96, alpha: 1.0),
+                    UIColor(red: 0.58, green: 0.60, blue: 0.68, alpha: 1.0),
+                    UIColor(red: 1.0, green: 0.90, blue: 0.74, alpha: 1.0),
+                    0.28,
+                    UIColor(red: 0.29, green: 0.30, blue: 0.36, alpha: 1.0)
                 )
             }
             let bucketTicks = Float(bucket) * 750.0
@@ -2119,7 +2298,6 @@ final class SceneManager: ObservableObject {
         let atlasSizeVec = SIMD2<Float>(Float(max(1, atlasWidthPx > 0 ? atlasWidthPx : 2048)),
                                         Float(max(1, atlasHeightPx > 0 ? atlasHeightPx : 2048)))
         if isStockShaderReady {
-            let skyBucket = Int(round(ticks / 1500.0)) % 16
             let skyBucketTicks = Float(skyBucket) * 1500.0
             let fogColor = SkyDomeBuilder.horizonColor(forTicks: skyBucketTicks, weather: weather, dimension: currentDimension)
 
@@ -2241,10 +2419,12 @@ final class SceneManager: ObservableObject {
         guard !entities.isEmpty else { return }
         for (key, entity) in entities {
             if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
-                let ghost: RealityKit.Material = lowLevelMeshKeys.contains(key)
-                    ? resolvedStockGhostMaterial()
-                    : xrayDimmedMaterial
-                entity.model?.materials = [ghost]
+                if lowLevelMeshKeys.contains(key) {
+                    entity.model?.materials = [resolvedStockGhostMaterial()]
+                } else {
+                    let partCount = max(1, entityColorBuckets[key]?.count ?? 1)
+                    entity.model?.materials = Array(repeating: xrayDimmedMaterial, count: partCount)
+                }
             } else if lowLevelMeshKeys.contains(key), let sm = stockMaterial(for: key.layer) {
                 entity.model?.materials = [sm]
             } else if let buckets = entityColorBuckets[key], !buckets.isEmpty {
@@ -2268,7 +2448,8 @@ final class SceneManager: ObservableObject {
         // S6: Defer DH ring builds until worldOrigin locks so tiles never bake against (0, 0, 0)!
         // Use a 0.35s quiet-window (or 64-tile batch) + 1-ring-per-tick upload cap so streaming 64x64 DH tiles
         // NEVER stalls `@MainActor` with simultaneous multi-ring `LowLevelMesh` GPU allocations!
-        let dhReady = hasLockedWorldOrigin
+        let dhReady = shouldEnableDhLod
+            && hasLockedWorldOrigin
             && !dirtyDhRings.isEmpty
             && ((nowT - lastDhTileArrivalTime) >= 0.35 || dirtyDhBatchChanges >= 64)
 
@@ -2287,7 +2468,10 @@ final class SceneManager: ObservableObject {
         isDrainingMeshes = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.isDrainingMeshes = false }
+            defer {
+                self.isDrainingMeshes = false
+                self.unloadedWhileAwaiting.removeAll(keepingCapacity: true)
+            }
 
             var nearBatch: [NearSubchunkPacket] = []
             nearBatch.reserveCapacity(limit)
@@ -2319,6 +2503,7 @@ final class SceneManager: ObservableObject {
             }
 
             let gen = self.worldGeneration
+            let dhGen = self.dhGeneration
             let canStock = self.isStockShaderReady
 
             // Pack all queued near vertex buffers genuinely IN PARALLEL off the main thread, then fast-memcpy into LowLevelMesh!
@@ -2350,7 +2535,7 @@ final class SceneManager: ObservableObject {
             // Pack 24-byte DH quadrant ring buffers & UInt16/UInt32 indices IN PARALLEL off the main thread, then fast-memcpy!
             let snapOrigin = self.worldOrigin
             var prebuiltDhRings: [DhRingKey: (isEmpty: Bool, mesh: MeshResource?)] = [:]
-            if !ringsToRebuild.isEmpty {
+            if !ringsToRebuild.isEmpty && dhGen == self.dhGeneration && self.shouldEnableDhLod {
                 let ringPackets: [(DhRingKey, [DhLodTilePacket])] = ringsToRebuild.map { rk in
                     let pkts = self.dhTileStore.values.filter {
                         self.dhRingKey(for: $0.key) == rk
@@ -2372,14 +2557,18 @@ final class SceneManager: ObservableObject {
                         packedRings.append(item)
                     }
                 }
-                for (rk, isEmpty, packed) in packedRings {
-                    if isEmpty {
-                        prebuiltDhRings[rk] = (true, nil)
-                    } else if let packed {
-                        let mesh = await self.uploadMergedDhRingMesh(ringKey: rk, packed: packed)
-                        prebuiltDhRings[rk] = (false, mesh)
-                    } else {
-                        prebuiltDhRings[rk] = (false, nil)
+                if dhGen == self.dhGeneration && self.shouldEnableDhLod {
+                    for (rk, isEmpty, packed) in packedRings {
+                        guard dhGen == self.dhGeneration && self.shouldEnableDhLod else { break }
+                        if isEmpty {
+                            prebuiltDhRings[rk] = (true, nil)
+                        } else if let packed {
+                            let mesh = await self.uploadMergedDhRingMesh(ringKey: rk, packed: packed)
+                            guard dhGen == self.dhGeneration && self.shouldEnableDhLod else { break }
+                            prebuiltDhRings[rk] = (false, mesh)
+                        } else {
+                            prebuiltDhRings[rk] = (false, nil)
+                        }
                     }
                 }
             }
@@ -2391,7 +2580,7 @@ final class SceneManager: ObservableObject {
                 await self.applySubchunkPacket(pkt, prebuiltStock: prebuiltNear[pkt.key])
                 changed = true
             }
-            if !prebuiltDhRings.isEmpty {
+            if !prebuiltDhRings.isEmpty && dhGen == self.dhGeneration && self.shouldEnableDhLod {
                 for (ringKey, result) in prebuiltDhRings {
                     let dhMat = self.dhMaterial(forTier: ringKey.tier)
                     if let mesh = result.mesh {
@@ -2427,7 +2616,54 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    private func interactiveColliderReferenceChunk() -> SIMD2<Int32> {
+        let refX: Float
+        let refZ: Float
+        if isBaseAnchorActiveForCurrentDim, let anchor = baseAnchorCoord {
+            refX = Float(anchor.x)
+            refZ = Float(anchor.z)
+        } else {
+            refX = hasReceivedPlayerBeacon ? lastPlayerWorldPos.x : worldOrigin.x
+            refZ = hasReceivedPlayerBeacon ? lastPlayerWorldPos.z : worldOrigin.z
+        }
+        return SIMD2<Int32>(Int32(floor(refX / 16.0)), Int32(floor(refZ / 16.0)))
+    }
+
+    private func refreshInteractiveColliders(inImmersive: Bool) {
+        guard !entities.isEmpty else { return }
+        let ref = interactiveColliderReferenceChunk()
+        lastInteractiveRefChunk = ref
+        let maxDistSq: Int32 = inImmersive ? 10 : 32
+        for (key, entity) in entities {
+            let dcx = key.cx - ref.x
+            let dcz = key.cz - ref.y
+            let isNearInteractive = (dcx * dcx + dcz * dcz) <= maxDistSq
+            if isNearInteractive {
+                if entity.collision == nil && collisionTasks[key] == nil {
+                    pendingCollisionKeys.insert(key)
+                }
+            } else {
+                collisionTasks.removeValue(forKey: key)?.cancel()
+                collisionTaskIds.removeValue(forKey: key)
+                pendingCollisionKeys.remove(key)
+                deferredCollisionDeadline.removeValue(forKey: key)
+                if entity.collision != nil {
+                    entity.collision = nil
+                }
+            }
+        }
+    }
+
     private func drainDeferredCollisions(limit: Int) {
+        let now = CACurrentMediaTime()
+        if !deferredCollisionDeadline.isEmpty {
+            for (key, deadline) in deferredCollisionDeadline where now >= deadline {
+                deferredCollisionDeadline.removeValue(forKey: key)
+                if entities[key] != nil {
+                    pendingCollisionKeys.insert(key)
+                }
+            }
+        }
         guard !pendingCollisionKeys.isEmpty else { return }
         let gen = worldGeneration
         var started = 0
@@ -2438,6 +2674,10 @@ final class SceneManager: ObservableObject {
                 continue
             }
             collisionTasks.removeValue(forKey: key)?.cancel()
+            collisionTaskIds.removeValue(forKey: key)
+            collisionTaskCounter &+= 1
+            let taskId = collisionTaskCounter
+            collisionTaskIds[key] = taskId
             let detached = Task.detached(priority: .utility) { () -> ShapeResource? in
                 guard !Task.isCancelled else { return nil }
                 return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
@@ -2448,8 +2688,12 @@ final class SceneManager: ObservableObject {
                 } onCancel: {
                     detached.cancel()
                 }
-                guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
-                self.collisionTasks.removeValue(forKey: key)
+                guard let self else { return }
+                if self.collisionTaskIds[key] == taskId {
+                    self.collisionTaskIds.removeValue(forKey: key)
+                    self.collisionTasks.removeValue(forKey: key)
+                }
+                guard !Task.isCancelled, gen == self.worldGeneration, let shape else { return }
                 self.lastCollisionBuildTime[key] = CACurrentMediaTime()
                 targetEntity?.collision = CollisionComponent(
                     shapes: [shape],
@@ -2468,7 +2712,9 @@ final class SceneManager: ObservableObject {
         let key = packet.key
         let gen = worldGeneration
         if hasSeenDimension && key.dim != currentDimension { return }
+        guard !unloadedWhileAwaiting.contains(key) else { return }
         collisionTasks.removeValue(forKey: key)?.cancel()
+        collisionTaskIds.removeValue(forKey: key)
         pendingCollisionKeys.remove(key)
 
         if packet.indices.isEmpty {
@@ -2477,6 +2723,7 @@ final class SceneManager: ObservableObject {
             }
             entityColorBuckets.removeValue(forKey: key)
             lowLevelMeshKeys.remove(key)
+            deferredCollisionDeadline.removeValue(forKey: key)
             lastCollisionBuildTime.removeValue(forKey: key)
             if chunkLocalBounds.removeValue(forKey: key) != nil {
                 recomputeCachedWorldBounds()
@@ -2527,6 +2774,11 @@ final class SceneManager: ObservableObject {
         // FALLBACK PATH: Matte PhysicallyBasedMaterial (roughness=1.0, specular=0.0) + quantized buckets
         var fallbackBucketCount = 1
         if generatedMesh == nil {
+            guard gen == worldGeneration,
+                  (!hasSeenDimension || key.dim == currentDimension),
+                  !unloadedWhileAwaiting.contains(key) else {
+                return
+            }
             lowLevelMeshKeys.remove(key)
             var bucketIndices: [UInt32: [UInt32]] = [:]
             var bucketOrder: [UInt32] = []
@@ -2605,7 +2857,7 @@ final class SceneManager: ObservableObject {
             generatedMesh = m
             entityColorBuckets[key] = bucketOrder
             if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
-                mats = [stockGhostShader ?? xrayDimmedMaterial]
+                mats = Array(repeating: xrayDimmedMaterial, count: max(1, bucketOrder.count))
             }
             if !packet.positions.isEmpty {
                 var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
@@ -2650,28 +2902,20 @@ final class SceneManager: ObservableObject {
         }
         // Build 1-part static-mesh collision BVHs for all Tabletop chunks (so 100% of the base is clickable/pinnable)
         // and ~3.2-chunk radius (dcx² + dcz² <= 10) in 1:1 Immersive Space, anchored to Pin Base when active!
-        let refX: Float
-        let refZ: Float
-        if isBaseAnchorActiveForCurrentDim, let anchor = baseAnchorCoord {
-            refX = Float(anchor.x)
-            refZ = Float(anchor.z)
-        } else {
-            refX = hasReceivedPlayerBeacon ? lastPlayerWorldPos.x : worldOrigin.x
-            refZ = hasReceivedPlayerBeacon ? lastPlayerWorldPos.z : worldOrigin.z
-        }
-        let refCx = Int32(floor(refX / 16.0))
-        let refCz = Int32(floor(refZ / 16.0))
-        let dcx = key.cx - refCx
-        let dcz = key.cz - refCz
+        let refChunk = interactiveColliderReferenceChunk()
+        let dcx = key.cx - refChunk.x
+        let dcz = key.cz - refChunk.y
         let maxDistSq: Int32 = isImmersiveOpen ? 10 : 32
         let isNearInteractive = (dcx * dcx + dcz * dcz) <= maxDistSq
         let nowCol = CACurrentMediaTime()
         let prevColTime = lastCollisionBuildTime[key] ?? 0
         if !isNearInteractive {
+            deferredCollisionDeadline.removeValue(forKey: key)
             if targetEntity.collision != nil {
                 targetEntity.collision = nil
             }
         } else if targetEntity.collision == nil || (nowCol - prevColTime) >= 15.0 {
+            deferredCollisionDeadline.removeValue(forKey: key)
             if usedStockPath && (!pendingOrder.isEmpty || !dirtyDhRings.isEmpty) {
                 // Defer BVH compilation until initial mesh burst finishes so 100% of CPU goes to fast world loading!
                 pendingCollisionKeys.insert(key)
@@ -2685,6 +2929,9 @@ final class SceneManager: ObservableObject {
                 } else {
                     meshForCollision = mesh
                 }
+                collisionTaskCounter &+= 1
+                let taskId = collisionTaskCounter
+                collisionTaskIds[key] = taskId
                 let detached = Task.detached(priority: .utility) { () -> ShapeResource? in
                     guard !Task.isCancelled else { return nil }
                     return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
@@ -2695,8 +2942,12 @@ final class SceneManager: ObservableObject {
                     } onCancel: {
                         detached.cancel()
                     }
-                    guard !Task.isCancelled, let self, gen == self.worldGeneration, let shape else { return }
-                    self.collisionTasks.removeValue(forKey: key)
+                    guard let self else { return }
+                    if self.collisionTaskIds[key] == taskId {
+                        self.collisionTaskIds.removeValue(forKey: key)
+                        self.collisionTasks.removeValue(forKey: key)
+                    }
+                    guard !Task.isCancelled, gen == self.worldGeneration, let shape else { return }
                     self.lastCollisionBuildTime[key] = CACurrentMediaTime()
                     targetEntity?.collision = CollisionComponent(
                         shapes: [shape],
@@ -2705,6 +2956,9 @@ final class SceneManager: ObservableObject {
                     )
                 }
             }
+        } else {
+            // Subchunk edited within 15s collider cooldown: schedule deferred rebuild at `prevColTime + 15.0` instead of dropping it!
+            deferredCollisionDeadline[key] = prevColTime + 15.0
         }
         let newTris = packet.indices.count / 3
         let oldTris = triangleCounts[key] ?? 0
@@ -2819,6 +3073,9 @@ final class SceneManager: ObservableObject {
         case .emissive:
             return stockEmissiveShader
         default:
+            if !isImmersiveOpen || isMixedTabletopMode, let tabletop = stockOpaqueTabletopShader {
+                return tabletop
+            }
             return stockOpaqueShader
         }
     }
@@ -3033,7 +3290,12 @@ final class SceneManager: ObservableObject {
             let stockGhostMat = resolvedStockGhostMaterial()
             for (key, entity) in entities where isOpaqueLayer(key.layer) {
                 if wantGhost {
-                    entity.model?.materials = [lowLevelMeshKeys.contains(key) ? stockGhostMat : xrayDimmedMaterial]
+                    if lowLevelMeshKeys.contains(key) {
+                        entity.model?.materials = [stockGhostMat]
+                    } else {
+                        let partCount = max(1, entityColorBuckets[key]?.count ?? 1)
+                        entity.model?.materials = Array(repeating: xrayDimmedMaterial, count: partCount)
+                    }
                 } else if lowLevelMeshKeys.contains(key), let sm = stockMaterial(for: key.layer) {
                     entity.model?.materials = [sm]
                 } else if let buckets = entityColorBuckets[key], !buckets.isEmpty {
@@ -3042,7 +3304,7 @@ final class SceneManager: ObservableObject {
             }
         }
 
-        dhLodRoot.isEnabled = isImmersiveOpen && dhLodEnabled && xrayFilter == .off
+        dhLodRoot.isEnabled = shouldEnableDhLod
 
         switch xrayFilter {
         case .off:

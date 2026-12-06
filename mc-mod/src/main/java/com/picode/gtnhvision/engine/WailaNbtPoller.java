@@ -47,10 +47,12 @@ public final class WailaNbtPoller {
     private static final HashSet<String> WILDCARD_KEYS = new HashSet<>(Collections.singletonList("*"));
 
     private static final class CachedEntry {
+        final int dim;
         final NBTTagCompound tag;
         final long storedAtMs;
 
-        CachedEntry(NBTTagCompound tag, long storedAtMs) {
+        CachedEntry(int dim, NBTTagCompound tag, long storedAtMs) {
+            this.dim = dim;
             this.tag = tag;
             this.storedAtMs = storedAtMs;
         }
@@ -59,6 +61,7 @@ public final class WailaNbtPoller {
     private final ConcurrentHashMap<Long, CachedEntry> nbtCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Long> pendingWidgetPollKeys = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Long> lastRequestMs = new ConcurrentHashMap<>();
+    private volatile int activeDim = Integer.MIN_VALUE;
 
     private volatile boolean initialized = false;
     private volatile boolean unavailable = false;
@@ -80,6 +83,7 @@ public final class WailaNbtPoller {
     }
 
     public void clearCache() {
+        activeDim = Integer.MIN_VALUE;
         nbtCache.clear();
         pendingWidgetPollKeys.clear();
         lastRequestMs.clear();
@@ -100,10 +104,22 @@ public final class WailaNbtPoller {
     }
 
     public NBTTagCompound getCached(int x, int y, int z) {
-        CachedEntry e = nbtCache.get(packPos(x, y, z));
+        int dim = activeDim;
+        if (dim == Integer.MIN_VALUE) {
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc != null && mc.theWorld != null && mc.theWorld.provider != null) {
+                dim = mc.theWorld.provider.dimensionId;
+            }
+        }
+        return getCached(dim, x, y, z);
+    }
+
+    public NBTTagCompound getCached(int dim, int x, int y, int z) {
+        long key = packPos(x, y, z);
+        CachedEntry e = nbtCache.get(key);
         if (e == null) return null;
-        if (System.currentTimeMillis() - e.storedAtMs > CACHE_TTL_MS) {
-            nbtCache.remove(packPos(x, y, z));
+        if (e.dim != dim || System.currentTimeMillis() - e.storedAtMs > CACHE_TTL_MS) {
+            nbtCache.remove(key, e);
             return null;
         }
         return e.tag;
@@ -113,7 +129,12 @@ public final class WailaNbtPoller {
      * Requests fresh authoritative server NBT for `(x, y, z)` if all 5 server-safety invariants pass.
      */
     public void requestIfDue(World world, int x, int y, int z) {
-        if (unavailable || world == null || y < 0 || y >= 256) return;
+        if (unavailable || world == null || world.provider == null || y < 0 || y >= 256) return;
+        int dim = world.provider.dimensionId;
+        if (activeDim != dim) {
+            clearCache();
+            activeDim = dim;
+        }
         if (requestsThisTick >= MAX_REQUESTS_PER_TICK) return;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null || mc.theWorld != world) return;
@@ -227,9 +248,16 @@ public final class WailaNbtPoller {
                                 int wz = tag.getInteger("WailaZ");
                                 long key = packPos(wx, wy, wz);
                                 long now = System.currentTimeMillis();
-                                nbtCache.put(key, new CachedEntry((NBTTagCompound) tag.copy(), now));
-                                if (nbtCache.size() > MAX_CACHE_ENTRIES) {
-                                    pruneExpired(now);
+                                Minecraft mc = Minecraft.getMinecraft();
+                                int pktDim = (mc != null && mc.theWorld != null && mc.theWorld.provider != null)
+                                        ? mc.theWorld.provider.dimensionId
+                                        : Integer.MIN_VALUE;
+                                int expectedDim = activeDim;
+                                if (pktDim != Integer.MIN_VALUE && (expectedDim == Integer.MIN_VALUE || pktDim == expectedDim)) {
+                                    nbtCache.put(key, new CachedEntry(pktDim, (NBTTagCompound) tag.copy(), now));
+                                    if (nbtCache.size() > MAX_CACHE_ENTRIES) {
+                                        pruneExpired(now);
+                                    }
                                 }
 
                                 Long polledAt = pendingWidgetPollKeys.get(key);

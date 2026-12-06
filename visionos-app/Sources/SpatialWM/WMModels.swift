@@ -304,17 +304,84 @@ struct WMSnapCandidate: Equatable {
 enum WMWindowPayload: Equatable, Codable {
     /// Standard live window tracking the active stream (e.g., primary WAILA, Alerts, Environment).
     case live
-    /// Duplicated & locked WAILA snapshot with optional background live auto-updates and disk-cached PNG key.
+    /// Duplicated & locked WAILA snapshot with optional background live auto-updates, disk-cached PNG key, and dimension ID.
     case lockedWaila(
         snapshot: InspectResult,
         isLiveAutoUpdate: Bool,
         validationError: String?,
-        cachedImageKey: String?
+        cachedImageKey: String?,
+        dim: Int32? = nil
     )
     /// Popped-out Custom Dashboard bound to a specific `CustomDashboardSpec.id`.
     case poppedDashboard(dashboardId: String)
     /// General duplicated window copy preserving a link to the template window it was cloned from.
     case duplicated(originId: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case live, lockedWaila, poppedDashboard, duplicated
+    }
+
+    private enum EmptyKeys: String, CodingKey {}
+
+    private enum LockedWailaKeys: String, CodingKey {
+        case snapshot, isLiveAutoUpdate, validationError, cachedImageKey, dim
+    }
+
+    private enum PoppedDashboardKeys: String, CodingKey {
+        case dashboardId
+    }
+
+    private enum DuplicatedKeys: String, CodingKey {
+        case originId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.lockedWaila) {
+            let nested = try c.nestedContainer(keyedBy: LockedWailaKeys.self, forKey: .lockedWaila)
+            let snapshot = try nested.decode(InspectResult.self, forKey: .snapshot)
+            let isLive = try nested.decodeIfPresent(Bool.self, forKey: .isLiveAutoUpdate) ?? true
+            let err = try nested.decodeIfPresent(String.self, forKey: .validationError)
+            let key = try nested.decodeIfPresent(String.self, forKey: .cachedImageKey)
+            let dim = try nested.decodeIfPresent(Int32.self, forKey: .dim)
+            self = .lockedWaila(
+                snapshot: snapshot,
+                isLiveAutoUpdate: isLive,
+                validationError: err,
+                cachedImageKey: key,
+                dim: dim
+            )
+        } else if c.contains(.poppedDashboard) {
+            let nested = try c.nestedContainer(keyedBy: PoppedDashboardKeys.self, forKey: .poppedDashboard)
+            self = .poppedDashboard(dashboardId: try nested.decode(String.self, forKey: .dashboardId))
+        } else if c.contains(.duplicated) {
+            let nested = try c.nestedContainer(keyedBy: DuplicatedKeys.self, forKey: .duplicated)
+            self = .duplicated(originId: try nested.decode(String.self, forKey: .originId))
+        } else {
+            self = .live
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .live:
+            _ = c.nestedContainer(keyedBy: EmptyKeys.self, forKey: .live)
+        case .lockedWaila(let snapshot, let isLiveAutoUpdate, let validationError, let cachedImageKey, let dim):
+            var nested = c.nestedContainer(keyedBy: LockedWailaKeys.self, forKey: .lockedWaila)
+            try nested.encode(snapshot, forKey: .snapshot)
+            try nested.encode(isLiveAutoUpdate, forKey: .isLiveAutoUpdate)
+            try nested.encodeIfPresent(validationError, forKey: .validationError)
+            try nested.encodeIfPresent(cachedImageKey, forKey: .cachedImageKey)
+            try nested.encodeIfPresent(dim, forKey: .dim)
+        case .poppedDashboard(let dashboardId):
+            var nested = c.nestedContainer(keyedBy: PoppedDashboardKeys.self, forKey: .poppedDashboard)
+            try nested.encode(dashboardId, forKey: .dashboardId)
+        case .duplicated(let originId):
+            var nested = c.nestedContainer(keyedBy: DuplicatedKeys.self, forKey: .duplicated)
+            try nested.encode(originId, forKey: .originId)
+        }
+    }
 
     var isLockedWaila: Bool {
         if case .lockedWaila = self { return true }
@@ -327,22 +394,27 @@ enum WMWindowPayload: Equatable, Codable {
     }
 
     var isLiveAutoUpdateEnabled: Bool {
-        if case .lockedWaila(_, let live, _, _) = self { return live }
+        if case .lockedWaila(_, let live, _, _, _) = self { return live }
         return true
     }
 
     var lockedSnapshot: InspectResult? {
-        if case .lockedWaila(let snap, _, _, _) = self { return snap }
+        if case .lockedWaila(let snap, _, _, _, _) = self { return snap }
         return nil
     }
 
     var validationError: String? {
-        if case .lockedWaila(_, _, let err, _) = self { return err }
+        if case .lockedWaila(_, _, let err, _, _) = self { return err }
         return nil
     }
 
     var cachedImageKey: String? {
-        if case .lockedWaila(_, _, _, let key) = self { return key }
+        if case .lockedWaila(_, _, _, let key, _) = self { return key }
+        return nil
+    }
+
+    var lockedDim: Int32? {
+        if case .lockedWaila(_, _, _, _, let dim) = self { return dim }
         return nil
     }
 
@@ -367,12 +439,13 @@ enum WMWindowPayload: Equatable, Codable {
     /// Returns a lightweight copy stripping inline base64 `wailaImage` bytes so session persistence stays tiny.
     func strippingInlineImageData() -> WMWindowPayload {
         switch self {
-        case .lockedWaila(let snap, let live, let err, let key):
+        case .lockedWaila(let snap, let live, let err, let key, let dim):
             return .lockedWaila(
                 snapshot: Self.stripInlineImage(snap),
                 isLiveAutoUpdate: live,
                 validationError: err,
-                cachedImageKey: key
+                cachedImageKey: key,
+                dim: dim
             )
         default:
             return self
@@ -487,6 +560,40 @@ struct WMWindow: Identifiable, Equatable, Codable {
     }
 }
 
+extension WMWindow {
+    private enum DecodeKeys: String, CodingKey {
+        case id, kind, title, customName, baseWidthPt, baseHeightPt, userScale
+        case positionVec, isOpen, isMinimized, presentation, dock, lockGroupId
+        case isPositionLocked, payload, zOrder, isPopOutInstance
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DecodeKeys.self)
+        let decodedKind = try c.decodeIfPresent(WMWindowKind.self, forKey: .kind) ?? .custom("panel")
+        self.id = try c.decode(String.self, forKey: .id)
+        self.kind = decodedKind
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? decodedKind.defaultTitle
+        self.customName = try c.decodeIfPresent(String.self, forKey: .customName)
+        let rawW = try c.decodeIfPresent(Double.self, forKey: .baseWidthPt) ?? Double(decodedKind.defaultSizePt.width)
+        let rawH = try c.decodeIfPresent(Double.self, forKey: .baseHeightPt) ?? Double(decodedKind.defaultSizePt.height)
+        let rawScale = try c.decodeIfPresent(Double.self, forKey: .userScale) ?? 1.0
+        self.baseWidthPt = (rawW.isFinite && rawW > 0) ? rawW : Double(decodedKind.defaultSizePt.width)
+        self.baseHeightPt = (rawH.isFinite && rawH > 0) ? rawH : Double(decodedKind.defaultSizePt.height)
+        self.userScale = rawScale.isFinite ? min(max(rawScale, Double(Self.minScale)), Double(Self.maxScale)) : 1.0
+        self.positionVec = try c.decodeIfPresent(WMVEC3.self, forKey: .positionVec)
+            ?? WMVEC3(decodedKind.defaultSpawnPosition(for: .tabletop))
+        self.isOpen = try c.decodeIfPresent(Bool.self, forKey: .isOpen) ?? false
+        self.isMinimized = try c.decodeIfPresent(Bool.self, forKey: .isMinimized) ?? false
+        self.presentation = try c.decodeIfPresent(WMPresentationMode.self, forKey: .presentation) ?? .floating
+        self.dock = try c.decodeIfPresent(WMDockAttachment.self, forKey: .dock)
+        self.lockGroupId = try c.decodeIfPresent(String.self, forKey: .lockGroupId)
+        self.isPositionLocked = try c.decodeIfPresent(Bool.self, forKey: .isPositionLocked) ?? false
+        self.payload = try c.decodeIfPresent(WMWindowPayload.self, forKey: .payload) ?? .live
+        self.zOrder = try c.decodeIfPresent(Int.self, forKey: .zOrder) ?? 1
+        self.isPopOutInstance = try c.decodeIfPresent(Bool.self, forKey: .isPopOutInstance) ?? false
+    }
+}
+
 // MARK: - Immutable Workspace Snapshot (Undo/Redo, Presets, Session Persistence)
 
 struct WMLayoutSnapshot: Equatable, Codable {
@@ -509,6 +616,24 @@ struct WMLayoutSnapshot: Equatable, Codable {
     }
 }
 
+extension WMLayoutSnapshot {
+    private enum DecodeKeys: String, CodingKey {
+        case windows, lockGroups, globalUIScale, areAllHidden, syncDockedResize, workspaceAnchor
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DecodeKeys.self)
+        self.windows = try c.decodeIfPresent([WMWindow].self, forKey: .windows) ?? []
+        self.lockGroups = try c.decodeIfPresent([WMLockGroup].self, forKey: .lockGroups) ?? []
+        let rawScale = try c.decodeIfPresent(Double.self, forKey: .globalUIScale) ?? 1.0
+        self.globalUIScale = rawScale.isFinite ? min(max(rawScale, 0.70), 1.75) : 1.0
+        self.areAllHidden = try c.decodeIfPresent(Bool.self, forKey: .areAllHidden) ?? false
+        self.syncDockedResize = try c.decodeIfPresent(Bool.self, forKey: .syncDockedResize) ?? true
+        self.workspaceAnchor = try c.decodeIfPresent(WMVEC3.self, forKey: .workspaceAnchor)
+            ?? WMVEC3(x: 0, y: 0.04, z: -0.04)
+    }
+}
+
 struct WMPreset: Identifiable, Equatable, Codable {
     let id: String
     var name: String
@@ -526,4 +651,18 @@ struct WMPersistedStateV2: Equatable, Codable {
     var activeMode: WMViewMode = .tabletop
     var modeSnapshots: [String: WMLayoutSnapshot] = [:]
     var presets: [WMPreset] = []
+}
+
+extension WMPersistedStateV2 {
+    private enum DecodeKeys: String, CodingKey {
+        case schemaVersion, activeMode, modeSnapshots, presets
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DecodeKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.activeMode = try c.decodeIfPresent(WMViewMode.self, forKey: .activeMode) ?? .tabletop
+        self.modeSnapshots = try c.decodeIfPresent([String: WMLayoutSnapshot].self, forKey: .modeSnapshots) ?? [:]
+        self.presets = try c.decodeIfPresent([WMPreset].self, forKey: .presets) ?? []
+    }
 }

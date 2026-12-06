@@ -485,4 +485,113 @@ final class SpatialWMTests: XCTestCase {
 
         try? FileManager.default.removeItem(at: tmpDir)
     }
+
+    func testGhostTabletopInImmersiveFailedValidateAndCrossDimLockedWailaRegressions() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wm_d5_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let cache = WMImageCache(directory: tmpDir)
+        let store = WMStore(ephemeral: true, imageCache: cache)
+
+        // 1. Entering .immersive closes & undocks .tabletop and guards open/popOut/toggle/restore/focus
+        let alerts = store.open(.alerts)
+        store.setActiveMode(.immersive)
+        XCTAssertFalse(store.window(id: WMWindowKind.tabletop.id)?.isOpen ?? true)
+        XCTAssertFalse(store.openWindows.contains { $0.kind == .tabletop })
+        XCTAssertFalse(store.minimizedWindows.contains { $0.kind == .tabletop })
+        XCTAssertFalse(store.hasStatusBarWindows)
+
+        let attemptedOpen = store.open(.tabletop)
+        XCTAssertFalse(attemptedOpen.isOpen)
+        let attemptedPopOut = store.popOut(kind: .tabletop)
+        XCTAssertEqual(attemptedPopOut.id, WMWindowKind.tabletop.id)
+        XCTAssertFalse(attemptedPopOut.isOpen)
+        store.toggle(.tabletop)
+        XCTAssertFalse(store.window(id: WMWindowKind.tabletop.id)?.isOpen ?? true)
+        store.restore(id: WMWindowKind.tabletop.id)
+        XCTAssertFalse(store.window(id: WMWindowKind.tabletop.id)?.isOpen ?? true)
+        store.focus(id: WMWindowKind.tabletop.id)
+        XCTAssertFalse(store.window(id: WMWindowKind.tabletop.id)?.isOpen ?? true)
+
+        // 2. Failed validate on live locked WAILA preserves "Steam Tank" title/metadata & cached PNG (never overwrites with "Air")
+        let tinyPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        let steamTankInspect = InspectResult(
+            x: -244, y: 67, z: 143, meta: 0,
+            name: "Steam Tank", mod: "Railcraft", category: "Tank",
+            status: "Active", statusColor: "#22C55E",
+            progress: 0.65, progressText: "65%", euText: "120 EU/t",
+            lines: ["1,300,000 / 2,000,000 L"], items: [],
+            wailaImage: tinyPngB64, wailaImageWidth: 1, wailaImageHeight: 1,
+            wailaError: nil, validateId: nil, isValid: true
+        )
+        let steamCard = store.duplicateAndLockWaila(result: steamTankInspect, dim: 0)
+        if let cacheKey = steamCard.payload.cachedImageKey {
+            _ = cache.storeBase64Sync(tinyPngB64, forKey: cacheKey)
+        }
+        let failedValidate = InspectResult(
+            x: -244, y: 67, z: 143, meta: 0,
+            name: "Air", mod: "", category: "validate",
+            status: "Missing", statusColor: "#EF4444",
+            progress: -1, progressText: "", euText: "",
+            lines: [], items: [],
+            wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
+            wailaError: "Target block removed", validateId: steamCard.id, isValid: false
+        )
+        store.applyLiveWailaUpdate(failedValidate)
+        XCTAssertEqual(store.window(id: steamCard.id)?.title, "Steam Tank")
+        XCTAssertEqual(store.window(id: steamCard.id)?.payload.lockedSnapshot?.name, "Steam Tank")
+        XCTAssertEqual(store.window(id: steamCard.id)?.payload.lockedSnapshot?.euText, "120 EU/t")
+        XCTAssertEqual(store.window(id: steamCard.id)?.payload.validationError, "Target block removed")
+        if let cacheKey = steamCard.payload.cachedImageKey {
+            XCTAssertNotNil(cache.image(forKey: cacheKey))
+        }
+
+        // Lightweight category == "validate" success clears validationError while preserving rich metadata
+        let okValidate = InspectResult(
+            x: -244, y: 67, z: 143, meta: 0,
+            name: "Steam Tank", mod: "", category: "validate",
+            status: "Valid", statusColor: "#22C55E",
+            progress: -1, progressText: "", euText: "",
+            lines: [], items: [],
+            wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
+            wailaError: nil, validateId: steamCard.id, isValid: true
+        )
+        store.applyLiveWailaUpdate(okValidate)
+        XCTAssertNil(store.window(id: steamCard.id)?.payload.validationError)
+        XCTAssertEqual(store.window(id: steamCard.id)?.payload.lockedSnapshot?.lines, ["1,300,000 / 2,000,000 L"])
+
+        // 3. Cross-dim locked WAILA filtering skips cards from other dimensions while allowing nil-dim legacy cards
+        let netherCard = store.pinWailaInWorld(result: makeSampleInspect(x: 12, y: 40, z: 12, name: "Nether Pump"), dim: -1)
+        let legacyCard = store.duplicateAndLockWaila(result: makeSampleInspect(x: 1, y: 64, z: 1, name: "Legacy Tank"))
+        XCTAssertEqual(netherCard.payload.lockedDim, -1)
+        XCTAssertEqual(netherCard.presentation, .worldPinned(x: 12, y: 40, z: 12))
+
+        let overworldLiveIds = Set(store.eligibleLiveWailaWindows(forDim: 0).map(\.id))
+        XCTAssertTrue(overworldLiveIds.contains(steamCard.id))
+        XCTAssertTrue(overworldLiveIds.contains(legacyCard.id))
+        XCTAssertFalse(overworldLiveIds.contains(netherCard.id), "Nether card must be skipped while player is in Overworld (dim 0)")
+
+        let netherValIds = Set(store.eligibleLockedWailaWindowsForValidation(forDim: -1).map(\.id))
+        XCTAssertTrue(netherValIds.contains(netherCard.id))
+        XCTAssertTrue(netherValIds.contains(legacyCard.id))
+        XCTAssertFalse(netherValIds.contains(steamCard.id), "Overworld card must be skipped while player is in Nether (dim -1)")
+
+        // 4. Minimizing a lock group preserves it; tiny endResize still bumps layoutVersion; closing already-closed singleton is a no-op
+        let env = store.open(.environment)
+        guard let grp = store.lockWindowsTogether([alerts.id, env.id], name: "Pair") else {
+            return XCTFail("Expected lock group creation")
+        }
+        store.setLockGroupMinimized(id: grp.id, minimized: true)
+        XCTAssertNotNil(store.lockGroup(for: grp.id), "Minimizing a lock group must NOT prune it")
+        store.setLockGroupMinimized(id: grp.id, minimized: false)
+
+        let versionBeforeTinyResize = store.layoutVersion
+        store.beginResize(id: env.id, corner: .bottomRight)
+        store.endResize(id: env.id)
+        XCTAssertNotEqual(store.layoutVersion, versionBeforeTinyResize, "endResize must markDirty even on tiny <=0.002 resize")
+
+        store.close(.dashboards)
+        let undoBeforeNoOpClose = store.undoLabel
+        store.close(.dashboards)
+        XCTAssertEqual(store.undoLabel, undoBeforeNoOpClose, "Closing an already-closed singleton must not spam Undo")
+    }
 }

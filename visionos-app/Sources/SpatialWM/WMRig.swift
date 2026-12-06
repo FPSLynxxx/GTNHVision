@@ -55,7 +55,11 @@ final class WMRig {
     private var occlusionCheckAccum: Float = 0.08
     private var lastOcclusionHeadPos: SIMD3<Float> = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
     private var lastOcclusionWorldOffset: SIMD3<Float> = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+    private var lastOcclusionWorldYaw: Float = Float.greatestFiniteMagnitude
+    private var lastOcclusionWorldScale: Float = Float.greatestFiniteMagnitude
     private var lastOcclusionLayoutVersion: Int = -1
+    private var needsOcclusionSettleRecheck: Bool = false
+    private var lastSyncedOriginProbe: SIMD3<Float>? = nil
     private var targetOcclusionFactor: [String: Float] = [:]
     private var currentOcclusionFactor: [String: Float] = [:]
 
@@ -285,17 +289,23 @@ final class WMRig {
         }
 
         let needsTabletopPinTrack = !isImmersive && store.hasWorldPinnedWindows
-        let tabletopShouldRender = !isImmersive && !store.areAllHidden && (store.windows.first(where: { $0.kind == .tabletop })?.isVisibleInSpace ?? false)
+        let originProbe = sceneManager.localPositionInWorldRoot(x: 0, y: 0, z: 0)
+        let originShifted = store.hasWorldPinnedWindows && (lastSyncedOriginProbe.map { simd_distance($0, originProbe) > 0.001 } ?? true)
+        let tabletopShouldRender = !isImmersive && !store.areAllHidden && store.windows.contains(where: { $0.kind == .tabletop && $0.isVisibleInSpace && $0.presentation == .floating })
         let tabletopDetached = tabletopShouldRender && (sceneManager.dioramaContainer.parent !== tabletopOffsetCompensator || !sceneManager.dioramaContainer.isEnabled)
         let handleStateChanged = (store.draggingWindowId != lastDraggingId) || (store.resizingWindowId != lastResizingId)
-        if !force && !needsTabletopPinTrack && !tabletopDetached && !handleStateChanged && lastSyncedVersion == store.layoutVersion
+        if !force && !needsTabletopPinTrack && !originShifted && !tabletopDetached && !handleStateChanged && lastSyncedVersion == store.layoutVersion
             && store.draggingWindowId == nil && store.resizingWindowId == nil {
             let missingAttachment = store.visibleWindows.contains {
                 windowAttachments[$0.id] == nil && attachments.entity(for: $0.id) != nil
             }
             if !missingAttachment { return }
         }
+        if handleStateChanged && store.draggingWindowId == nil && store.resizingWindowId == nil {
+            lastOcclusionLayoutVersion = -1
+        }
         lastSyncedVersion = store.layoutVersion
+        lastSyncedOriginProbe = originProbe
 
         // Prune removed pop-out instances
         let activeIds = Set(store.windows.map(\.id))
@@ -399,6 +409,8 @@ final class WMRig {
             var snapNow = !initializedNodes.contains(win.id)
                 || store.draggingWindowId == win.id
                 || store.resizingWindowId == win.id
+                || store.livePositions[win.id] != nil
+                || store.liveScales[win.id] != nil
 
             switch win.presentation {
             case .floating:
@@ -498,16 +510,19 @@ final class WMRig {
     /// 90 Hz direct RealityKit transform update during active 3D drag or corner resize (zero SwiftUI re-renders).
     func applyLiveTransforms(store: WMStore) {
         for win in store.windows where win.isVisibleInSpace && win.presentation == .floating {
+            guard store.livePositions[win.id] != nil || store.liveScales[win.id] != nil else { continue }
             guard let node = windowNodes[win.id] else { continue }
             let pose = WMLayoutEngine.projectToOrbit(store.currentPosition(for: win))
             let zBias = Float(denseZRank(for: win.id, in: store)) * 0.0005
             let finalPos = SIMD3<Float>(pose.position.x, pose.position.y, pose.position.z + zBias)
+            let baseScale = targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
             node.position = finalPos
             node.orientation = pose.orientation
+            node.scale = baseScale
             targetPositions[win.id] = finalPos
             targetOrientations[win.id] = pose.orientation
             baseNodePositions[win.id] = finalPos
-            baseNodeScales[win.id] = targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
+            baseNodeScales[win.id] = baseScale
             currentOcclusionFactor[win.id] = 1.0
             targetOcclusionFactor[win.id] = 1.0
 
@@ -543,6 +558,7 @@ final class WMRig {
         let alpha: Float = reduceMotion ? 1.0 : (1.0 - exp(-14.0 * clampedDt))
 
         if hasActiveAnimations {
+            needsOcclusionSettleRecheck = true
             var stillMoving = false
 
             if let wsPos = workspaceTargetPos, let wsRot = workspaceTargetRot {
@@ -579,7 +595,12 @@ final class WMRig {
             }
 
             for win in store.windows where win.isVisibleInSpace {
-                if store.draggingWindowId == win.id || store.resizingWindowId == win.id { continue }
+                if store.draggingWindowId == win.id
+                    || store.resizingWindowId == win.id
+                    || store.livePositions[win.id] != nil
+                    || store.liveScales[win.id] != nil {
+                    continue
+                }
                 guard let node = windowNodes[win.id],
                       let tPos = targetPositions[win.id],
                       let tRot = targetOrientations[win.id],
@@ -621,7 +642,36 @@ final class WMRig {
             hasActiveAnimations = stillMoving
         }
 
-        if isImmersive, let headPos = headWorldPos {
+        // Reposition 1:1 `.worldPinned` cards & tethers immediately whenever `worldOrigin` locks or shifts!
+        if isImmersive, !store.areAllHidden, store.hasWorldPinnedWindows, let sm = sceneManager {
+            let originProbe = sm.localPositionInWorldRoot(x: 0, y: 0, z: 0)
+            let originShifted = lastSyncedOriginProbe.map { simd_distance($0, originProbe) > 0.001 } ?? true
+            if originShifted {
+                lastSyncedOriginProbe = originProbe
+                for win in store.windows where win.isVisibleInSpace {
+                    guard case .worldPinned(let bx, let by, let bz) = win.presentation,
+                          let node = windowNodes[win.id] else { continue }
+                    let worldLocal = sm.localPositionInWorldRoot(x: bx, y: by, z: bz)
+                    let effScale = store.effectiveScale(for: win)
+                    let hh = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter * 0.5
+                    let blockTop = worldLocal + SIMD3<Float>(0, 0.55, 0)
+                    let cardPos = blockTop + SIMD3<Float>(0, 0.85 + hh * 1.15, 0)
+                    node.position = cardPos
+                    baseNodePositions[win.id] = cardPos
+                    targetPositions[win.id] = cardPos
+                    syncWorldTether(
+                        id: win.id,
+                        parent: sm.immersiveContainer,
+                        from: blockTop,
+                        to: cardPos - SIMD3<Float>(0, hh * 1.15 + 0.04, 0),
+                        isImmersive: true
+                    )
+                }
+                needsOcclusionSettleRecheck = true
+            }
+        }
+
+        if isImmersive, !store.areAllHidden, let headPos = headWorldPos {
             if store.hasWorldPinnedWindows {
                 for win in store.windows where win.isVisibleInSpace {
                     guard case .worldPinned = win.presentation, let node = windowNodes[win.id] else { continue }
@@ -638,16 +688,30 @@ final class WMRig {
             // Detects any Minecraft wall/block/machine between your eyes and a spatial window and glides the window
             // forward along the eye ray with matching perspective scale so it is NEVER occluded and NEVER changes apparent size!
             occlusionCheckAccum += clampedDt
+            let curWorldYaw = sceneManager?.immersiveYawRadians ?? 0
+            let curWorldScale = sceneManager?.mixedSpaceScale ?? 1.0
             let headMoved = simd_distance(headPos, lastOcclusionHeadPos) > 0.015
             let worldMoved = simd_distance(worldOffset, lastOcclusionWorldOffset) > 0.05
+            let worldRotated = abs(curWorldYaw - lastOcclusionWorldYaw) > 0.015
+            let worldScaled = abs(curWorldScale - lastOcclusionWorldScale) > 0.005
             let layoutChanged = store.layoutVersion != lastOcclusionLayoutVersion
-            if occlusionCheckAccum >= 0.08, (headMoved || worldMoved || layoutChanged), let scene = workspaceRoot.scene {
+            if occlusionCheckAccum >= 0.08,
+               (headMoved || worldMoved || worldRotated || worldScaled || layoutChanged || needsOcclusionSettleRecheck),
+               let scene = workspaceRoot.scene {
                 occlusionCheckAccum = 0
                 lastOcclusionHeadPos = headPos
                 lastOcclusionWorldOffset = worldOffset
+                lastOcclusionWorldYaw = curWorldYaw
+                lastOcclusionWorldScale = curWorldScale
                 lastOcclusionLayoutVersion = store.layoutVersion
+                if !hasActiveAnimations {
+                    needsOcclusionSettleRecheck = false
+                }
                 for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
-                    if store.draggingWindowId == win.id || store.resizingWindowId == win.id {
+                    if store.draggingWindowId == win.id
+                        || store.resizingWindowId == win.id
+                        || store.livePositions[win.id] != nil
+                        || store.liveScales[win.id] != nil {
                         targetOcclusionFactor[win.id] = 1.0
                         continue
                     }
@@ -698,7 +762,12 @@ final class WMRig {
 
             let occAlpha: Float = reduceMotion ? 1.0 : (1.0 - exp(-16.0 * clampedDt))
             for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
-                if store.draggingWindowId == win.id || store.resizingWindowId == win.id { continue }
+                if store.draggingWindowId == win.id
+                    || store.resizingWindowId == win.id
+                    || store.livePositions[win.id] != nil
+                    || store.liveScales[win.id] != nil {
+                    continue
+                }
                 guard let node = windowNodes[win.id], let parent = node.parent else { continue }
                 let tgtF = targetOcclusionFactor[win.id] ?? 1.0
                 let prevF = currentOcclusionFactor[win.id] ?? 1.0
@@ -722,7 +791,7 @@ final class WMRig {
                     node.scale = baseScale
                 }
             }
-        } else if !isImmersive, store.hasWorldPinnedWindows, let sm = sceneManager {
+        } else if !isImmersive, !store.areAllHidden, store.hasWorldPinnedWindows, let sm = sceneManager {
             // Keep Tabletop `.worldPinned` cards & tether rods locked smoothly onto blocks during 90 Hz pan/rotate/zoom!
             for win in store.windows where win.isVisibleInSpace {
                 guard case .worldPinned(let bx, let by, let bz) = win.presentation,
@@ -745,19 +814,6 @@ final class WMRig {
         }
     }
 
-    private func isOwnUiOrHelperEntity(_ entity: Entity) -> Bool {
-        var cur: Entity? = entity
-        while let e = cur {
-            if e === workspaceRoot || e === statusBarRoot { return true }
-            let n = e.name
-            if n.hasPrefix("WM") || n == "ImmersiveGestureTarget" || n.hasPrefix("TabletopFrontPill") {
-                return true
-            }
-            cur = e.parent
-        }
-        return false
-    }
-
     func teardown() {
         for id in Array(windowNodes.keys) { removeWindowEntities(id: id) }
         targetPositions.removeAll()
@@ -770,10 +826,28 @@ final class WMRig {
         initializedNodes.removeAll()
         orbitHandle?.removeFromParent()
         orbitHandle = nil
+        tabletopOffsetCompensator.removeFromParent()
+        tabletopStageHost.removeFromParent()
         snapSeamEntity.isEnabled = false
         snapGhostRoot.isEnabled = false
         workspaceRoot.removeFromParent()
         statusBarRoot.removeFromParent()
+        workspaceTargetPos = nil
+        workspaceTargetRot = nil
+        statusBarTargetPos = nil
+        statusBarTargetRot = nil
+        lastStatusBarYaw = nil
+        lastDraggingId = nil
+        lastResizingId = nil
+        isOrbitingWorkspace = false
+        occlusionCheckAccum = 0.08
+        lastOcclusionHeadPos = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        lastOcclusionWorldOffset = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        lastOcclusionWorldYaw = Float.greatestFiniteMagnitude
+        lastOcclusionWorldScale = Float.greatestFiniteMagnitude
+        lastOcclusionLayoutVersion = -1
+        needsOcclusionSettleRecheck = false
+        lastSyncedOriginProbe = nil
         lastSyncedVersion = -1
         hasActiveAnimations = false
     }
@@ -1006,6 +1080,10 @@ final class WMRig {
         targetPositions.removeValue(forKey: id)
         targetOrientations.removeValue(forKey: id)
         targetScales.removeValue(forKey: id)
+        baseNodePositions.removeValue(forKey: id)
+        baseNodeScales.removeValue(forKey: id)
+        targetOcclusionFactor.removeValue(forKey: id)
+        currentOcclusionFactor.removeValue(forKey: id)
         initializedNodes.remove(id)
     }
 }

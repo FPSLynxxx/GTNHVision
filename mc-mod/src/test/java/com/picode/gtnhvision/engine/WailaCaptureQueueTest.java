@@ -66,4 +66,30 @@ public class WailaCaptureQueueTest {
             engine.shutdown();
         }
     }
+
+    @Test
+    public void testInvalidatePinnedHashAndLruCapAt256() {
+        WailaCaptureEngine engine = new WailaCaptureEngine();
+        try {
+            engine.putPinnedHashForTest("card-1", 12345);
+            engine.putPinnedHashForTest("card-2", 67890);
+            assertTrue(engine.hasPinnedHashForTest("card-1"));
+            assertTrue(engine.hasPinnedHashForTest("card-2"));
+
+            // invalidatePinnedHash removes only the requested card (P1-1.1)
+            engine.invalidatePinnedHash("card-1");
+            assertFalse(engine.hasPinnedHashForTest("card-1"));
+            assertTrue(engine.hasPinnedHashForTest("card-2"));
+
+            // LRU map caps strictly at 256 entries, evicting oldest entries
+            for (int i = 0; i < 300; i++) {
+                engine.putPinnedHashForTest("lru-" + i, i);
+            }
+            assertEquals(256, engine.getPinnedHashCountForTest());
+            assertFalse("Oldest entry should have been evicted by 256-entry LRU cap", engine.hasPinnedHashForTest("lru-0"));
+            assertTrue("Newest entry should remain cached", engine.hasPinnedHashForTest("lru-299"));
+        } finally {
+            engine.shutdown();
+        }
+    }
 }

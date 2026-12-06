@@ -3,9 +3,9 @@ import Foundation
 /// Single atomic, versioned JSON persistence store for `WMStore` (`Application Support/GTNHVision/wm_state_v2.json`).
 /// Replaces scattered `UserDefaults` keys with clean schema versioning, zero base64 PNG bloat, and safe atomic writes.
 final class WMPersistence {
+    private static let ioQueue = DispatchQueue(label: "com.picode.gtnhvision.wmpersistence", qos: .utility)
+
     private let fileURL: URL
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
 
     init(fileURL: URL? = nil) {
         if let fileURL {
@@ -17,22 +17,30 @@ final class WMPersistence {
                 .appendingPathComponent("GTNHVision", isDirectory: true)
                 .appendingPathComponent("wm_state_v2.json")
         }
+    }
+
+    private static func makeEncoder() -> JSONEncoder {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.sortedKeys]
-        self.encoder = enc
+        return enc
+    }
 
+    private static func makeDecoder() -> JSONDecoder {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
-        self.decoder = dec
+        return dec
     }
 
     func load() -> WMPersistedStateV2? {
-        guard let data = try? Data(contentsOf: fileURL),
-              let state = try? decoder.decode(WMPersistedStateV2.self, from: data) else {
-            return nil
+        let url = fileURL
+        return Self.ioQueue.sync {
+            guard let data = try? Data(contentsOf: url),
+                  let state = try? Self.makeDecoder().decode(WMPersistedStateV2.self, from: data) else {
+                return nil
+            }
+            return state
         }
-        return state
     }
 
     @discardableResult
@@ -48,18 +56,22 @@ final class WMPersistence {
             return copy
         }
 
-        do {
-            let dir = fileURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let data = try encoder.encode(sanitized)
-            try data.write(to: fileURL, options: .atomic)
-            return true
-        } catch {
+        guard let data = try? Self.makeEncoder().encode(sanitized) else {
             return false
         }
+        let url = fileURL
+        Self.ioQueue.async {
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+        return true
     }
 
     func deleteStore() {
-        try? FileManager.default.removeItem(at: fileURL)
+        let url = fileURL
+        Self.ioQueue.sync {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

@@ -674,10 +674,25 @@ def Xform "Root"
             float outputs:out
         }
 
+        def Shader "TileIdBias"
+        {
+            uniform token info:id = "ND_add_float"
+            float inputs:in1.connect = </Root/StockDhLod/SplitUV0.outputs:outy>
+            float inputs:in2 = 0.5
+            float outputs:out
+        }
+
+        def Shader "TileId"
+        {
+            uniform token info:id = "ND_floor_float"
+            float inputs:in.connect = </Root/StockDhLod/TileIdBias.outputs:out>
+            float outputs:out
+        }
+
         def Shader "TileRowF"
         {
             uniform token info:id = "ND_multiply_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitUV0.outputs:outy>
+            float inputs:in1.connect = </Root/StockDhLod/TileId.outputs:out>
             float inputs:in2 = 0.0625
             float outputs:out
         }
@@ -700,7 +715,7 @@ def Xform "Root"
         def Shader "TileCol"
         {
             uniform token info:id = "ND_subtract_float"
-            float inputs:in1.connect = </Root/StockDhLod/SplitUV0.outputs:outy>
+            float inputs:in1.connect = </Root/StockDhLod/TileId.outputs:out>
             float inputs:in2.connect = </Root/StockDhLod/TileRow16.outputs:out>
             float outputs:out
         }

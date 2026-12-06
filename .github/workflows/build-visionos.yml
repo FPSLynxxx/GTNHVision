@@ -8,6 +8,10 @@ on:
     branches: [main, master]
     paths:
       - "visionos-app/**"
+      - "tests/**"
+      - "mc-mod/**"
+      - "bridge/**"
+      - "scripts/**"
       - ".github/workflows/build-visionos.yml"
   workflow_dispatch:
     inputs:
@@ -28,6 +32,10 @@ on:
     branches: [main, master]
     paths:
       - "visionos-app/**"
+      - "tests/**"
+      - "mc-mod/**"
+      - "bridge/**"
+      - "scripts/**"
       - ".github/workflows/build-visionos.yml"
 
 concurrency:
@@ -93,7 +101,7 @@ jobs:
 
   test-simulator:
     name: Unit & Launch Tests (xrsimulator)
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_simulator_tests)
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_simulator_tests)
     runs-on: ${{ inputs.runner || 'macos-26' }}
 
     steps:
@@ -106,6 +114,14 @@ jobs:
 
       - name: Install XcodeGen
         run: brew install xcodegen
+
+      - name: Ensure visionOS SDK is available
+        run: |
+          xcodebuild -showsdks
+          if ! xcodebuild -showsdks | grep -q "xrsimulator"; then
+            echo "visionOS Simulator SDK not preinstalled; downloading..."
+            xcodebuild -downloadPlatform visionOS
+          fi
 
       - name: Generate Xcode project
         working-directory: visionos-app
@@ -127,26 +143,76 @@ jobs:
                           sys.exit(0)
           " || true)
 
-          if [ -n "$SIM_ID" ]; then
-            echo "Found visionOS Simulator device: $SIM_ID — running full XCTest + host launch suite!"
-            xcodebuild test \
-              -project GTNHVision.xcodeproj \
-              -scheme GTNHVision \
-              -sdk xrsimulator \
-              -destination "platform=visionOS Simulator,id=$SIM_ID" \
-              -derivedDataPath build-sim \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY=""
-          else
-            echo "No visionOS Simulator runtime mounted on runner — compiling GTNHVisionTests for xrsimulator instead."
-            xcodebuild build-for-testing \
-              -project GTNHVision.xcodeproj \
-              -scheme GTNHVision \
-              -sdk xrsimulator \
-              -destination 'generic/platform=visionOS Simulator' \
-              -derivedDataPath build-sim \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY=""
+          if [ -z "$SIM_ID" ]; then
+            echo "::error::No visionOS Simulator runtime mounted on runner — failing loudly instead of skipping XCTest!"
+            exit 1
           fi
+
+          echo "Found visionOS Simulator device: $SIM_ID — running full XCTest + host launch suite!"
+          xcodebuild test \
+            -project GTNHVision.xcodeproj \
+            -scheme GTNHVision \
+            -sdk xrsimulator \
+            -destination "platform=visionOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+  test-bun:
+    name: Protocol & Invariant Tests (Bun)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (SHA-256 & PR compatible)
+        run: |
+          git init .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run Bun test suite
+        run: bun test
+
+  test-mc-mod:
+    name: Minecraft 1.7.10 Mod Tests (Gradle / Java 25)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (SHA-256 & PR compatible)
+        run: |
+          git init .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Run Gradle unit tests
+        working-directory: mc-mod
+        run: |
+          chmod +x gradlew
+          ./gradlew test
+
+  test-bridge:
+    name: Rust Bridge Tests (Cargo)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (SHA-256 & PR compatible)
+        run: |
+          git init .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Run Cargo unit tests
+        working-directory: bridge
+        run: cargo test

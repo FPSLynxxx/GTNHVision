@@ -101,6 +101,20 @@ struct ControlPanelView: View {
             .buttonBorderShape(.capsule)
             .tint(bridge.isConnected ? Color.red : ((bridge.isReconnecting || bridge.isConnecting) ? Color.orange : Color.blue))
             .hoverEffect(.highlight)
+
+            if !bridge.isConnected && !bridge.isConnecting && !bridge.isReconnecting
+                && !bridge.statusText.isEmpty && bridge.statusText != "Disconnected" {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Color.orange)
+                    Text(bridge.statusText)
+                        .font(.caption2)
+                        .foregroundStyle(Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
@@ -466,7 +480,10 @@ struct ControlPanelView: View {
     }
 
     private var renderRadiusSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let isFullScale = sceneManager.isImmersiveOpen && !sceneManager.isMixedTabletopMode
+        let canSetAnchorHere = bridge.isConnected && sceneManager.hasLockedWorldOrigin
+        let hasAnchorForCurrentDim = sceneManager.baseAnchorCoord != nil && sceneManager.baseAnchorDim == sceneManager.currentDimension
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Render Sphere Radius")
                     .font(.caption.bold())
@@ -482,13 +499,7 @@ struct ControlPanelView: View {
                     let active = sceneManager.nearChunkRadius == preset.0
                     Button {
                         sceneManager.nearChunkRadius = preset.0
-                        bridge.sendCameraFocus(
-                            dim: sceneManager.currentDimension,
-                            x: 0, y: 8, z: 0,
-                            immersive: sceneManager.isImmersiveOpen,
-                            nearRadius: UInt8(clamping: preset.0),
-                            dhEnabled: sceneManager.isImmersiveOpen && sceneManager.dhLodEnabled
-                        )
+                        bridge.sendActiveCameraFocus()
                     } label: {
                         Text(preset.1)
                             .font(.subheadline.bold())
@@ -522,13 +533,7 @@ struct ControlPanelView: View {
                 HStack(spacing: 8) {
                     Button {
                         sceneManager.hdAnchorToBase = false
-                        bridge.sendCameraFocus(
-                            dim: sceneManager.currentDimension,
-                            x: 0, y: 8, z: 0,
-                            immersive: sceneManager.isImmersiveOpen,
-                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                            dhFlags: sceneManager.activeDhWireFlags(immersive: sceneManager.isImmersiveOpen)
-                        )
+                        bridge.sendActiveCameraFocus()
                     } label: {
                         Text("Player")
                             .font(.caption.bold())
@@ -541,18 +546,12 @@ struct ControlPanelView: View {
                     .hoverEffect(.highlight)
 
                     Button {
-                        if sceneManager.baseAnchorCoord == nil || sceneManager.baseAnchorDim != sceneManager.currentDimension {
+                        if !hasAnchorForCurrentDim {
                             sceneManager.setBaseAnchorHere()
                         } else {
                             sceneManager.hdAnchorToBase = true
                         }
-                        bridge.sendCameraFocus(
-                            dim: sceneManager.currentDimension,
-                            x: 0, y: 8, z: 0,
-                            immersive: sceneManager.isImmersiveOpen,
-                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                            dhFlags: sceneManager.activeDhWireFlags(immersive: sceneManager.isImmersiveOpen)
-                        )
+                        bridge.sendActiveCameraFocus()
                     } label: {
                         Text("Pin Base")
                             .font(.caption.bold())
@@ -562,17 +561,13 @@ struct ControlPanelView: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(sceneManager.isBaseAnchorActiveForCurrentDim ? Color.mint : Color.gray.opacity(0.32))
+                    .disabled(!hasAnchorForCurrentDim && !canSetAnchorHere)
+                    .opacity((!hasAnchorForCurrentDim && !canSetAnchorHere) ? 0.45 : 1.0)
                     .hoverEffect(.highlight)
 
                     Button {
                         sceneManager.setBaseAnchorHere()
-                        bridge.sendCameraFocus(
-                            dim: sceneManager.currentDimension,
-                            x: 0, y: 8, z: 0,
-                            immersive: sceneManager.isImmersiveOpen,
-                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                            dhFlags: sceneManager.activeDhWireFlags(immersive: sceneManager.isImmersiveOpen)
-                        )
+                        bridge.sendActiveCameraFocus()
                     } label: {
                         Text("Set Here")
                             .font(.caption.bold())
@@ -583,11 +578,13 @@ struct ControlPanelView: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(Color.indigo.opacity(0.8))
+                    .disabled(!canSetAnchorHere)
+                    .opacity(canSetAnchorHere ? 1.0 : 0.45)
                     .hoverEffect(.highlight)
                 }
             }
             .padding(.top, 2)
-            if sceneManager.isImmersiveOpen {
+            if isFullScale {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Distant Horizons Range")
@@ -602,13 +599,7 @@ struct ControlPanelView: View {
                             let active = sceneManager.dhDistancePreset == preset
                             Button {
                                 sceneManager.dhDistancePreset = preset
-                                bridge.sendCameraFocus(
-                                    dim: sceneManager.currentDimension,
-                                    x: 0, y: 8, z: 0,
-                                    immersive: true,
-                                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                                    dhFlags: sceneManager.activeDhWireFlags(immersive: true)
-                                )
+                                bridge.sendActiveCameraFocus()
                             } label: {
                                 Text(preset.shortLabel)
                                     .font(.caption.bold())
@@ -635,13 +626,7 @@ struct ControlPanelView: View {
                                     let activeTint: Color = q.isThermalWarningTier ? Color.orange : Color.mint
                                     Button {
                                         sceneManager.dhQualityPreset = q
-                                        bridge.sendCameraFocus(
-                                            dim: sceneManager.currentDimension,
-                                            x: 0, y: 8, z: 0,
-                                            immersive: true,
-                                            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                                            dhFlags: sceneManager.activeDhWireFlags(immersive: true)
-                                        )
+                                        bridge.sendActiveCameraFocus()
                                     } label: {
                                         Text(q.shortLabel)
                                             .font(.caption2.bold())
@@ -835,25 +820,17 @@ struct ControlPanelView: View {
             defer { sceneManager.isTransitioningSpace = false }
             if sceneManager.isImmersiveOpen {
                 sceneManager.isIntentionalImmersiveDismiss = true
-                if !sceneManager.isTabletopOpen {
-                    sceneManager.isTabletopOpen = true
+                if !sceneManager.isTabletopOpen && !sceneManager.isTabletopOpenRequested {
+                    sceneManager.markTabletopOpenRequested()
                     openWindow(id: "TabletopVolume")
                 }
                 await dismissImmersiveSpace()
                 sceneManager.isImmersiveOpen = false
                 sceneManager.attachToDiorama()
-                bridge.sendCameraFocus(
-                    dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
-                    immersive: false, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: false
-                )
             } else {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {
                     sceneManager.isImmersiveOpen = true
-                    bridge.sendCameraFocus(
-                        dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
-                        immersive: true, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: sceneManager.dhLodEnabled
-                    )
                     dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false
                 }
@@ -872,13 +849,14 @@ private struct ControlPerfBadgeView: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(Color.secondary)
             if profiler.thermalState != "nominal" {
+                let isCritical = profiler.thermalState == "critical"
                 Text(profiler.thermalState.uppercased())
                     .font(.caption2.bold())
-                    .foregroundStyle(Color.black)
+                    .foregroundStyle(isCritical ? Color.white : Color.black)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
-                        (profiler.thermalState == "fair" ? Color.yellow : Color.orange),
+                        (isCritical ? Color.red : (profiler.thermalState == "fair" ? Color.yellow : Color.orange)),
                         in: Capsule()
                     )
             }

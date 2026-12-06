@@ -31,8 +31,8 @@ import net.minecraft.util.ResourceLocation;
 /**
  * Compact, demand-driven Active Texture Atlas packer (2048x2048, ~16 MB VRAM instead of 341 MB).
  * - Packs ONLY sprites actually used by visible blocks, TileEntities, fluids, and chests.
- * - Upscales 16x16 pixel-art sprites 2x (32x32) with a 2px extruded edge-clamp gutter (36x36 cell)
- *   for zero neighbor texture bleeding; preserves native HD sprites (32x, 64x, 128x) at full clarity.
+ * - Upscales 16x16 pixel-art sprites 2x (32x32) with a 4px extruded edge-clamp gutter (40x40 8px-aligned cell)
+ *   for zero neighbor texture bleeding through Mip 3; preserves native HD sprites (32x, 64x, 128x) at full clarity.
  * - Remaps arbitrary sub-tile UVs (slabs, stairs, Ender IO conduits, GT covers, pipes) 1:1.
  * - Streams newly allocated tiles and live `mcmeta` animation frames via `0x0C ATLAS_TILE_PATCH`.
  */
@@ -42,6 +42,7 @@ public final class ActiveAtlasPacker {
     public static final int ATLAS_SIZE = 2048;
     // 4px edge-clamp gutter + 8px-aligned cells (40x40 = 2,601 slots) guarantee ZERO cross-tile bleed through Mip 3 (256x256)!
     private static final int GUTTER = 4;
+    private static final int MAX_FAILED_RESOURCES = 4096;
 
     private int srcW = 0;
     private int srcH = 0;
@@ -269,13 +270,13 @@ public final class ActiveAtlasPacker {
             try (InputStream is = mc.getResourceManager().getResource(rl).getInputStream()) {
                 BufferedImage img = ImageIO.read(is);
                 if (img == null) {
-                    failedResources.add(resourceLocation);
+                    recordFailedResource(resourceLocation);
                     return null;
                 }
                 int w = img.getWidth();
                 int h = img.getHeight();
                 if (w <= 0 || h <= 0) {
-                    failedResources.add(resourceLocation);
+                    recordFailedResource(resourceLocation);
                     return null;
                 }
                 int[] rgb;
@@ -304,9 +305,16 @@ public final class ActiveAtlasPacker {
                 return allocateCustomPixels(resourceLocation, rgb, w, h, 1, 0f, 1f, 0f, 1f, null, true);
             }
         } catch (Throwable ignored) {
-            failedResources.add(resourceLocation);
+            recordFailedResource(resourceLocation);
             return null;
         }
+    }
+
+    private void recordFailedResource(String resourceLocation) {
+        if (failedResources.size() >= MAX_FAILED_RESOURCES) {
+            failedResources.clear();
+        }
+        failedResources.add(resourceLocation);
     }
 
     /**
@@ -367,7 +375,7 @@ public final class ActiveAtlasPacker {
 
     /**
      * Loads an item PNG from `mc.getResourceManager()`, crops animated vertical strips to their
-     * first square frame (`w x w`), and packs 16x16 icons at 2x scale with 2px gutter.
+     * first square frame (`w x w`), and packs 16x16 icons at 2x scale with a 4px gutter.
      */
     private AtlasSlot ensureItemResourceSprite(Minecraft mc, String cacheKey, String resourceLocation) {
         if (failedResources.contains(resourceLocation)) return null;
@@ -376,13 +384,13 @@ public final class ActiveAtlasPacker {
             try (InputStream is = mc.getResourceManager().getResource(rl).getInputStream()) {
                 BufferedImage img = ImageIO.read(is);
                 if (img == null) {
-                    failedResources.add(resourceLocation);
+                    recordFailedResource(resourceLocation);
                     return null;
                 }
                 int w = img.getWidth();
                 int h = img.getHeight();
                 if (w <= 0 || h <= 0 || w > 256) {
-                    failedResources.add(resourceLocation);
+                    recordFailedResource(resourceLocation);
                     return null;
                 }
                 // Animated item strips (e.g. 16x512 compass/clock/GregTech cells) -> take first square frame (w x w)
@@ -397,7 +405,7 @@ public final class ActiveAtlasPacker {
                 return allocateCustomPixels(cacheKey, rgb, w, h, scale, 0f, 1f, 0f, 1f, null, true);
             }
         } catch (Throwable ignored) {
-            failedResources.add(resourceLocation);
+            recordFailedResource(resourceLocation);
             return null;
         }
     }
@@ -527,14 +535,14 @@ public final class ActiveAtlasPacker {
         AtlasSlot existing = allocatedSlots.get(key);
         if (existing != null) return existing;
 
-        // Upscale 16x16 pixel art 2x (32x32 + 2px gutter = 36x36, ~3,136 slots in 2048x2048) -> zero overflow!
+        // Upscale 16x16 pixel art 2x (32x32 + 4px gutter = 40x40 8px-aligned cell, ~2,601 slots in 2048x2048)
         int scale = (w <= 16 && h <= 16) ? 2 : 1;
         int[] pixels = extractSpritePixels(sp, w, h);
         AtlasSlot slot = allocateCustomPixels(
                 key, pixels, w, h, scale,
                 sp.getMinU(), sp.getMaxU(), sp.getMinV(), sp.getMaxV(),
                 sp, true);
-        if (slot != null && sp.hasAnimationMetadata() && sp.getFrameCount() > 1) {
+        if (slot != null && slot.sprite == sp && sp.hasAnimationMetadata() && sp.getFrameCount() > 1) {
             slot.lastFrameIndex = readSpriteFrameIndex(sp);
             animatedSlots.add(slot);
         }
@@ -709,7 +717,7 @@ public final class ActiveAtlasPacker {
 
     /**
      * Writes `srcRgb` (w x h) into `activePixels` at `slot` with nearest-neighbor `slot.scale`
-     * and a 2px edge-clamped gutter so filtering never bleeds across neighbors.
+     * and a 4px edge-clamped gutter so filtering never bleeds across neighbors.
      */
     private byte[] blitPaddedTile(AtlasSlot slot, int[] srcRgb, int w, int h, boolean queuePatch) {
         int cw = slot.cellW;

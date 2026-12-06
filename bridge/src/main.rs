@@ -8,11 +8,15 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
+
+const MAX_CLIENTS: usize = 8;
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser, Debug)]
 #[command(name = "gtnh-bridge", about = "GTNH 2.9.0 LAN WebSocket bridge for Apple Vision Pro")]
@@ -63,6 +67,61 @@ struct BridgeState {
     mesh_frames: Vec<Vec<u8>>,
     telemetry: protocol::TelemetryTick,
     telemetry_log: Option<PathBuf>,
+    active_clients: Arc<AtomicUsize>,
+}
+
+struct ClientSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_client_slot(counter: &Arc<AtomicUsize>) -> Option<ClientSlotGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CLIENTS {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(ClientSlotGuard {
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+async fn send_with_timeout<S>(tx: &mut S, msg: Message) -> Result<()>
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    tokio::time::timeout(SEND_TIMEOUT, tx.send(msg))
+        .await
+        .map_err(|_| anyhow::anyhow!("WebSocket send timed out after {}s", SEND_TIMEOUT.as_secs()))??;
+    Ok(())
+}
+
+fn append_telemetry_log(log_path: &Option<PathBuf>, line: String) {
+    if let Some(path) = log_path.clone() {
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", line);
+                let _ = f.flush();
+            }
+        });
+    }
 }
 
 #[tokio::main]
@@ -132,6 +191,7 @@ async fn main() -> Result<()> {
         mesh_frames,
         telemetry,
         telemetry_log: args.telemetry_log,
+        active_clients: Arc::new(AtomicUsize::new(0)),
     });
 
     let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
@@ -141,8 +201,17 @@ async fn main() -> Result<()> {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let Some(slot_guard) = try_acquire_client_slot(&state.active_clients) else {
+                    warn!("Rejecting {}: max clients ({}) reached", peer, MAX_CLIENTS);
+                    drop(stream);
+                    continue;
+                };
+                if let Err(e) = stream.set_nodelay(true) {
+                    warn!("Failed to set TCP_NODELAY for {}: {}", peer, e);
+                }
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
+                    let _guard = slot_guard;
                     if let Err(e) = handle_client(stream, peer, state).await {
                         warn!("Client {} disconnected: {}", peer, e);
                     }
@@ -162,16 +231,16 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
     let (mut tx, mut rx) = ws.split();
 
     // 1. Send shared texture atlas first
-    tx.send(Message::Binary(state.hello_frame.clone().into())).await?;
+    send_with_timeout(&mut tx, Message::Binary(state.hello_frame.clone().into())).await?;
 
     // 2. Stream all near-field subchunk meshes
     for frame in &state.mesh_frames {
-        tx.send(Message::Binary(frame.clone().into())).await?;
+        send_with_timeout(&mut tx, Message::Binary(frame.clone().into())).await?;
     }
 
     // 3. Send initial telemetry tick
     let tick_bytes = protocol::encode_telemetry(&state.telemetry);
-    tx.send(Message::Binary(tick_bytes.clone().into())).await?;
+    send_with_timeout(&mut tx, Message::Binary(tick_bytes.clone().into())).await?;
 
     let mut interval = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(1),
@@ -180,19 +249,19 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                tx.send(Message::Binary(tick_bytes.clone().into())).await?;
+                send_with_timeout(&mut tx, Message::Binary(tick_bytes.clone().into())).await?;
             }
             msg = rx.next() => {
                 match msg {
                     Some(Ok(Message::Binary(data))) => {
                         if let Some(focus) = protocol::decode_camera_focus(&data) {
                             info!(
-                                "Camera focus from {}: dim={} ({:.1}, {:.1}, {:.1}) mode={}",
-                                peer, focus.dim, focus.x, focus.y, focus.z, focus.mode
+                                "Camera focus from {}: dim={} ({:.1}, {:.1}, {:.1}) mode={:#04x} baseAnchor={} nearR={} dhFlags={:#04x}",
+                                peer, focus.dim, focus.x, focus.y, focus.z, focus.mode, focus.use_base_anchor, focus.near_radius, focus.dh_flags
                             );
                         } else if let Some((perf, raw_json)) = protocol::decode_client_perf(&data) {
                             info!(
-                                "AVP Perf | {:.1} fps ({:.1}ms, p95 {:.1}ms, max {:.1}ms) | {:.0} MB RSS | {} meshes ({}k tris, {} queued) | mode={} xray={} Y<={}",
+                                "AVP Perf | {:.1} fps ({:.1}ms, p95 {:.1}ms, max {:.1}ms) | {:.0} MB RSS | {} meshes ({}k tris, {} queued) | mode={} xray={} Y<={} thermal={}",
                                 perf.fps,
                                 perf.avg_frame_ms,
                                 perf.p95_frame_ms,
@@ -203,22 +272,13 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
                                 perf.pending_meshes,
                                 perf.mode,
                                 perf.xray_filter,
-                                perf.max_y
+                                perf.max_y,
+                                perf.thermal_state.as_deref().unwrap_or("unknown")
                             );
-                            if let Some(log_path) = state.telemetry_log.clone() {
-                                let line = raw_json;
-                                tokio::task::spawn_blocking(move || {
-                                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                                        .create(true)
-                                        .append(true)
-                                        .open(&log_path)
-                                    {
-                                        use std::io::Write;
-                                        let _ = writeln!(f, "{}", line);
-                                        let _ = f.flush();
-                                    }
-                                });
-                            }
+                            append_telemetry_log(&state.telemetry_log, raw_json);
+                        } else if let Some(raw_json) = protocol::decode_client_perf_json(&data) {
+                            info!("AVP 0x0A Report from {}: {}", peer, raw_json);
+                            append_telemetry_log(&state.telemetry_log, raw_json.to_string());
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -231,4 +291,28 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, state: Arc<BridgeSta
 
     info!("Vision Pro {} closed cleanly", peer);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_slot_guard_enforces_max_clients_and_releases_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CLIENTS {
+            guards.push(try_acquire_client_slot(&counter).expect("slot within MAX_CLIENTS"));
+        }
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CLIENTS);
+        assert!(try_acquire_client_slot(&counter).is_none(), "must reject client above MAX_CLIENTS");
+
+        guards.pop();
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CLIENTS - 1);
+        let extra = try_acquire_client_slot(&counter).expect("slot freed after drop");
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CLIENTS);
+        drop(extra);
+        drop(guards);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
 }

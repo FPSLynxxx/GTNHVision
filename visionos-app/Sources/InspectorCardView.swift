@@ -7,6 +7,7 @@ struct InspectorCardView: View {
     let result: InspectResult
     let isImmersive: Bool
     var isLockedCopy: Bool = false
+    var isLiveAutoUpdate: Bool = true
     var hasExternalCachedImage: Bool = false
     var validationError: String? = nil
     let onFlyHere: () -> Void
@@ -62,7 +63,7 @@ struct InspectorCardView: View {
                                     .fixedSize()
                             }
                             .padding(.horizontal, 8)
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
@@ -82,7 +83,7 @@ struct InspectorCardView: View {
                                     .fixedSize()
                             }
                             .padding(.horizontal, 8)
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 44)
                         }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
@@ -103,7 +104,7 @@ struct InspectorCardView: View {
                                 .fixedSize()
                         }
                         .padding(.horizontal, 9)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
@@ -143,7 +144,7 @@ struct InspectorCardView: View {
                         Label("Retry", systemImage: "arrow.clockwise")
                             .font(.caption.bold())
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
@@ -186,7 +187,7 @@ struct InspectorCardView: View {
                             .font(.caption.bold())
                             .foregroundStyle(Color.black)
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
@@ -211,14 +212,26 @@ struct InspectorCardView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Color.green)
             }
-            HStack(spacing: 6) {
-                ProgressView()
-                    .scaleEffect(0.75)
-                Text("Refreshing live 1:1 WAILA tooltip…")
-                    .font(.caption2)
-                    .foregroundStyle(Color.secondary)
+            if isLiveAutoUpdate {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                    Text("Refreshing live 1:1 WAILA tooltip…")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                }
+                .padding(.top, 2)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "snowflake")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                    Text("Frozen snapshot — tap Refresh to capture")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                }
+                .padding(.top, 2)
             }
-            .padding(.top, 2)
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -257,6 +270,7 @@ struct InspectorCardView: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(Color.cyan.opacity(0.85))
+                    .contentShape(.hoverEffect, Capsule())
                     .hoverEffect(.highlight)
                 }
 
@@ -272,6 +286,7 @@ struct InspectorCardView: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(Color.red.opacity(0.80))
+                .contentShape(.hoverEffect, Capsule())
                 .hoverEffect(.highlight)
             }
         }

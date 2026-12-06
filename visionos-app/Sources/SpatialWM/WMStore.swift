@@ -113,6 +113,8 @@ final class WMStore: ObservableObject {
                 windows[idx].presentation = .floating
             }
         }
+        // Cold-launch Tabletop visibility invariant: never boot with an invisible hidden workspace.
+        areAllHidden = false
         WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         syncHistoryFlags()
     }
@@ -171,7 +173,7 @@ final class WMStore: ObservableObject {
             }
         }
         if added {
-            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: mode)
         }
     }
 
@@ -203,7 +205,11 @@ final class WMStore: ObservableObject {
     }
 
     var minimizedWindows: [WMWindow] {
-        windows.filter { $0.isOpen && $0.isMinimized }
+        windows.filter { win in
+            guard win.isOpen && win.isMinimized else { return false }
+            if activeMode == .immersive && win.kind == .tabletop { return false }
+            return true
+        }
     }
 
     var lockedWailaWindows: [WMWindow] {
@@ -214,6 +220,7 @@ final class WMStore: ObservableObject {
         guard !areAllHidden else { return false }
         return windows.contains { win in
             guard win.isVisibleInSpace else { return false }
+            if activeMode == .immersive && win.kind == .tabletop { return false }
             if case .worldPinned = win.presentation { return true }
             return false
         }
@@ -221,7 +228,11 @@ final class WMStore: ObservableObject {
 
     var hasStatusBarWindows: Bool {
         guard !areAllHidden else { return false }
-        return windows.contains { $0.isVisibleInSpace && $0.presentation == .statusBar }
+        return windows.contains { win in
+            guard win.isVisibleInSpace && win.presentation == .statusBar else { return false }
+            if activeMode == .immersive && win.kind == .tabletop { return false }
+            return true
+        }
     }
 
     func currentPosition(for win: WMWindow) -> SIMD3<Float> {
@@ -263,17 +274,23 @@ final class WMStore: ObservableObject {
 
     func setActiveMode(_ nextMode: WMViewMode) {
         guard nextMode != activeMode else { return }
+        cancelActiveGesture()
         modeSnapshots[activeMode] = captureSnapshot()
         activeMode = nextMode
         if let saved = modeSnapshots[nextMode] {
             applySnapshot(saved)
         } else {
+            enforceTabletopHiddenInImmersive()
+            pruneEmptyLockGroups()
             WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: nextMode)
         }
         ensureBuiltInSingletons(for: nextMode)
         if nextMode == .tabletop {
             forceTabletopSingletonVisible()
+        } else {
+            enforceTabletopHiddenInImmersive()
         }
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: nextMode)
         history.clear()
         syncHistoryFlags()
         bumpAndPersist()
@@ -314,6 +331,24 @@ final class WMStore: ObservableObject {
         return changed
     }
 
+    private func enforceTabletopHiddenInImmersive() {
+        guard activeMode == .immersive else { return }
+        let tabletopIds = Set(windows.filter { $0.kind == .tabletop }.map(\.id))
+        guard !tabletopIds.isEmpty else { return }
+        for i in windows.indices {
+            if tabletopIds.contains(windows[i].id) {
+                windows[i].isOpen = false
+                windows[i].isMinimized = false
+                windows[i].presentation = .floating
+                windows[i].dock = nil
+                windows[i].lockGroupId = nil
+            } else if let pid = windows[i].dock?.parentId, tabletopIds.contains(pid) {
+                windows[i].dock = nil
+            }
+        }
+        pruneEmptyLockGroups()
+    }
+
     func setSyncDockedResize(_ enabled: Bool) {
         guard syncDockedResize != enabled else { return }
         syncDockedResize = enabled
@@ -331,7 +366,10 @@ final class WMStore: ObservableObject {
                 // Tabletop 3D diorama only lives in Tabletop mode; 1:1 Space renders worldRoot at full scale.
                 copy.isOpen = (targetMode == .tabletop)
                 if targetMode == .immersive {
+                    copy.isMinimized = false
+                    copy.presentation = .floating
                     copy.dock = nil
+                    copy.lockGroupId = nil
                 }
             }
             if copy.presentation == .floating {
@@ -342,11 +380,16 @@ final class WMStore: ObservableObject {
         }
         if targetMode == .immersive {
             // Undock any children that were docked to the tabletop stage when syncing into 1:1 Space
-            for i in syncedWindows.indices where syncedWindows[i].dock?.parentId == WMWindowKind.tabletop.id {
-                syncedWindows[i].dock = nil
+            let tabletopIds = Set(syncedWindows.filter { $0.kind == .tabletop }.map(\.id))
+            for i in syncedWindows.indices {
+                if let pid = syncedWindows[i].dock?.parentId, tabletopIds.contains(pid) {
+                    syncedWindows[i].dock = nil
+                }
             }
         }
-        WMLayoutEngine.resolveDockedLayout(&syncedWindows, globalScale: globalUIScale)
+        var syncedGroups = lockGroups
+        Self.pruneEmptyLockGroups(in: &syncedWindows, lockGroups: &syncedGroups, mode: targetMode)
+        WMLayoutEngine.resolveDockedLayout(&syncedWindows, globalScale: globalUIScale, clampMode: targetMode)
         WMLayoutEngine.resolveNonDockedOverlaps(
             movingClusterIds: [],
             windows: &syncedWindows,
@@ -356,7 +399,7 @@ final class WMStore: ObservableObject {
         let targetAnchor = workspaceAnchor(for: targetMode)
         modeSnapshots[targetMode] = WMLayoutSnapshot(
             windows: syncedWindows,
-            lockGroups: lockGroups,
+            lockGroups: syncedGroups,
             globalUIScale: Double(globalUIScale),
             areAllHidden: areAllHidden,
             syncDockedResize: syncDockedResize,
@@ -386,6 +429,7 @@ final class WMStore: ObservableObject {
 
     @discardableResult
     func undo() -> Bool {
+        cancelActiveGesture()
         guard let restored = history.undo(current: captureSnapshot()) else { return false }
         applySnapshot(restored)
         onWorkspaceAnchorChanged?(activeMode, restored.workspaceAnchor.simd)
@@ -396,6 +440,7 @@ final class WMStore: ObservableObject {
 
     @discardableResult
     func redo() -> Bool {
+        cancelActiveGesture()
         guard let restored = history.redo(current: captureSnapshot()) else { return false }
         applySnapshot(restored)
         onWorkspaceAnchorChanged?(activeMode, restored.workspaceAnchor.simd)
@@ -405,14 +450,18 @@ final class WMStore: ObservableObject {
     }
 
     private func applySnapshot(_ snap: WMLayoutSnapshot) {
-        windows = snap.windows
-        lockGroups = snap.lockGroups
-        globalUIScale = min(max(CGFloat(snap.globalUIScale), 0.70), 1.75)
-        areAllHidden = snap.areAllHidden
-        syncDockedResize = snap.syncDockedResize
-        workspaceAnchors[activeMode] = snap.workspaceAnchor.simd
+        cancelActiveGesture()
+        let clean = Self.sanitizedSnapshot(snap, for: activeMode)
+        windows = clean.windows
+        lockGroups = clean.lockGroups
+        globalUIScale = min(max(CGFloat(clean.globalUIScale), 0.70), 1.75)
+        areAllHidden = clean.areAllHidden
+        syncDockedResize = clean.syncDockedResize
+        workspaceAnchors[activeMode] = clean.workspaceAnchor.simd
         nextZOrder = max(nextZOrder, (windows.map(\.zOrder).max() ?? 0) + 1)
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        enforceTabletopHiddenInImmersive()
+        pruneEmptyLockGroups()
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         exceedsComfortableFov = WMLayoutEngine.exceedsComfortableFov(windows: windows, globalScale: globalUIScale)
     }
 
@@ -442,10 +491,24 @@ final class WMStore: ObservableObject {
 
     @discardableResult
     func open(_ kind: WMWindowKind) -> WMWindow {
+        if activeMode == .immersive && kind == .tabletop {
+            if let existing = primaryWindow(kind: .tabletop) {
+                return existing
+            }
+            return Self.makeDefaultSingletonWindows(for: .immersive).first(where: { $0.kind == .tabletop })!
+        }
         recordUndoPoint("Open \(kind.shortTitle)")
         if let idx = index(of: kind.id) {
+            let wasClosed = !windows[idx].isOpen
             windows[idx].isOpen = true
             windows[idx].isMinimized = false
+            if wasClosed {
+                windows[idx].presentation = .floating
+                windows[idx].lockGroupId = nil
+                windows[idx].dock = nil
+                let half = windows[idx].halfSizeMeters(globalScale: globalUIScale)
+                windows[idx].position = WMLayoutEngine.clampPosition(windows[idx].position, halfSize: half, mode: activeMode)
+            }
             windows[idx].zOrder = bumpZ()
             if areAllHidden { areAllHidden = false }
             WMLayoutEngine.resolveNonDockedOverlaps(
@@ -472,6 +535,17 @@ final class WMStore: ObservableObject {
         sizePt: CGSize? = nil,
         recordUndo: Bool = true
     ) -> WMWindow {
+        if kind == .tabletop {
+            if activeMode == .immersive {
+                if let existing = primaryWindow(kind: .tabletop) {
+                    return existing
+                }
+                return Self.makeDefaultSingletonWindows(for: .immersive).first(where: { $0.kind == .tabletop })!
+            }
+            if let existing = primaryWindow(kind: .tabletop) {
+                return existing.isOpen ? existing : open(.tabletop)
+            }
+        }
         if recordUndo {
             recordUndoPoint("Pop Out \(title ?? kind.shortTitle)")
         }
@@ -479,9 +553,9 @@ final class WMStore: ObservableObject {
         let id = "pop.\(kind.id).\(instanceCounter).\(UUID().uuidString.prefix(6))"
         let baseSize = sizePt ?? kind.defaultSizePt
         let stagger = Float((instanceCounter % 5) - 2) * 0.055
-        let spawnPos = position ?? (kind.defaultSpawnPosition(for: activeMode) + SIMD3<Float>(stagger, -abs(stagger) * 0.5, 0.02))
+        var spawnPos = position ?? (kind.defaultSpawnPosition(for: activeMode) + SIMD3<Float>(stagger, -abs(stagger) * 0.5, 0.02))
 
-        let newWin = WMWindow(
+        var newWin = WMWindow(
             id: id,
             kind: kind,
             title: title ?? kind.defaultTitle,
@@ -499,6 +573,14 @@ final class WMStore: ObservableObject {
             zOrder: bumpZ(),
             isPopOutInstance: true
         )
+        if presentation == .floating {
+            spawnPos = WMLayoutEngine.clampPosition(
+                spawnPos,
+                halfSize: newWin.halfSizeMeters(globalScale: globalUIScale),
+                mode: activeMode
+            )
+            newWin.position = spawnPos
+        }
         windows.append(newWin)
         if areAllHidden { areAllHidden = false }
 
@@ -517,6 +599,12 @@ final class WMStore: ObservableObject {
     func close(id: String) {
         guard let idx = index(of: id) else { return }
         let target = windows[idx]
+        if !target.isPopOutInstance && !target.isOpen {
+            return
+        }
+        if draggingWindowId == id || resizingWindowId == id || dragMovedClusterIds.contains(id) {
+            cancelActiveGesture()
+        }
         recordUndoPoint("Close \(target.displayTitle)")
 
         // Detach any docked children so closing a parent never orphans them offscreen.
@@ -531,11 +619,13 @@ final class WMStore: ObservableObject {
         } else {
             windows[idx].isOpen = false
             windows[idx].isMinimized = false
+            windows[idx].presentation = .floating
             windows[idx].dock = nil
+            windows[idx].lockGroupId = nil
             onPrimaryWindowClosed?(target.kind)
         }
         pruneEmptyLockGroups()
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         bumpAndPersist()
     }
 
@@ -544,6 +634,7 @@ final class WMStore: ObservableObject {
     }
 
     func toggle(_ kind: WMWindowKind) {
+        if activeMode == .immersive && kind == .tabletop { return }
         guard let win = primaryWindow(kind: kind) else {
             _ = open(kind)
             return
@@ -557,18 +648,22 @@ final class WMStore: ObservableObject {
 
     func minimize(id: String) {
         guard let idx = index(of: id), windows[idx].isOpen, !windows[idx].isMinimized else { return }
+        if draggingWindowId == id || resizingWindowId == id || dragMovedClusterIds.contains(id) {
+            cancelActiveGesture()
+        }
         recordUndoPoint("Minimize \(windows[idx].displayTitle)")
         for i in windows.indices where windows[i].dock?.parentId == id {
             windows[i].dock = nil
         }
         windows[idx].dock = nil
         windows[idx].isMinimized = true
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         bumpAndPersist()
     }
 
     func restore(id: String) {
         guard let idx = index(of: id) else { return }
+        if activeMode == .immersive && windows[idx].kind == .tabletop { return }
         recordUndoPoint("Restore \(windows[idx].displayTitle)")
         windows[idx].isOpen = true
         windows[idx].isMinimized = false
@@ -585,8 +680,9 @@ final class WMStore: ObservableObject {
         bumpAndPersist()
     }
 
-    func focus(id: String) {
+    func focus(id: String, persist: Bool = true) {
         guard let idx = index(of: id) else { return }
+        if activeMode == .immersive && windows[idx].kind == .tabletop { return }
         var didMutate = false
         if windows[idx].isMinimized {
             windows[idx].isMinimized = false
@@ -602,7 +698,11 @@ final class WMStore: ObservableObject {
             didMutate = true
         }
         if didMutate {
-            bumpAndPersist()
+            if persist {
+                bumpAndPersist()
+            } else {
+                markDirty()
+            }
         }
     }
 
@@ -643,12 +743,12 @@ final class WMStore: ObservableObject {
         recordUndoPoint("Duplicate \(source.displayTitle)")
 
         var nextPayload = source.payload
-        if case .lockedWaila(let snap, let live, let err, let oldKey) = source.payload {
+        if case .lockedWaila(let snap, let live, let err, let oldKey, let dim) = source.payload {
             let newKey = "waila_dup_\(UUID().uuidString.prefix(8))"
             if let oldKey, let existingImg = imageCache.image(forKey: oldKey), let png = existingImg.pngData() {
                 imageCache.store(pngData: png, forKey: newKey)
             }
-            nextPayload = .lockedWaila(snapshot: snap, isLiveAutoUpdate: live, validationError: err, cachedImageKey: newKey)
+            nextPayload = .lockedWaila(snapshot: snap, isLiveAutoUpdate: live, validationError: err, cachedImageKey: newKey, dim: dim)
         } else if case .live = source.payload {
             nextPayload = .duplicated(originId: source.id)
         }
@@ -672,7 +772,8 @@ final class WMStore: ObservableObject {
     func duplicateAndLockWaila(
         result: InspectResult,
         presentation: WMPresentationMode = .floating,
-        liveAutoUpdate: Bool = true
+        liveAutoUpdate: Bool = true,
+        dim: Int32? = nil
     ) -> WMWindow {
         recordUndoPoint("Duplicate & Lock \(result.name)")
         let cacheKey = "waila_\(result.x)_\(result.y)_\(result.z)_\(UUID().uuidString.prefix(6))"
@@ -685,7 +786,8 @@ final class WMStore: ObservableObject {
             snapshot: stripped,
             isLiveAutoUpdate: liveAutoUpdate,
             validationError: nil,
-            cachedImageKey: cacheKey
+            cachedImageKey: cacheKey,
+            dim: dim
         )
         let baseAnchor = primaryWindow(kind: .waila)?.position ?? WMWindowKind.waila.defaultSpawnPosition(for: activeMode)
         return popOut(
@@ -700,37 +802,95 @@ final class WMStore: ObservableObject {
         )
     }
 
+    @discardableResult
+    func pinWailaInWorld(result: InspectResult, dim: Int32? = nil) -> WMWindow {
+        duplicateAndLockWaila(
+            result: result,
+            presentation: .worldPinned(x: result.x, y: result.y, z: result.z),
+            liveAutoUpdate: true,
+            dim: dim
+        )
+    }
+
     func toggleLiveAutoUpdate(id: String) {
         guard let idx = index(of: id),
-              case .lockedWaila(let snap, let isLive, let err, let key) = windows[idx].payload else { return }
+              case .lockedWaila(let snap, let isLive, let err, let key, let dim) = windows[idx].payload else { return }
         recordUndoPoint(isLive ? "Freeze Live Updates" : "Enable Live Updates")
         windows[idx].payload = .lockedWaila(
             snapshot: snap,
             isLiveAutoUpdate: !isLive,
             validationError: err,
-            cachedImageKey: key
+            cachedImageKey: key,
+            dim: dim
         )
         bumpAndPersist()
     }
 
-    /// Updates any locked WAILA window matching `(result.x, result.y, result.z)` with fresh telemetry & PNG image.
-    /// Respects Frozen state: frozen cards only accept an explicit validation response targeting their own `window.id`.
+    /// Updates locked WAILA windows with fresh telemetry & PNG image.
+    /// - When `result.validateId != nil`, strictly targets ONLY `windows[i].id == result.validateId`.
+    /// - Frozen cards (`!isLive`) reject `validateId == nil` and on matching `validateId` update ONLY `validationError`.
+    /// - Invalid responses (`result.isValid == false`) NEVER overwrite `snapshot`/`title`/PNG (only `validationError`).
+    /// - Lightweight `category == "validate"` responses preserve all existing snapshot metadata and only store PNG + clear `validationError`.
     func applyLiveWailaUpdate(_ result: InspectResult) {
         var changed = false
         for i in windows.indices {
-            guard case .lockedWaila(let snap, let isLive, _, let key) = windows[i].payload,
-                  snap.x == result.x, snap.y == result.y, snap.z == result.z else { continue }
-            let isExplicitTarget = (result.validateId == windows[i].id)
-            guard isLive || isExplicitTarget else { continue }
+            guard case .lockedWaila(let snap, let isLive, _, let key, let cardDim) = windows[i].payload else { continue }
+            if let targetId = result.validateId {
+                guard windows[i].id == targetId else { continue }
+            } else {
+                guard isLive, snap.x == result.x, snap.y == result.y, snap.z == result.z else { continue }
+            }
 
-            let resolvedKey = key ?? "waila_\(result.x)_\(result.y)_\(result.z)_\(windows[i].id)"
+            let resolvedKey = key ?? "waila_\(snap.x)_\(snap.y)_\(snap.z)_\(windows[i].id)"
+
+            // Frozen card with matching validateId: update ONLY validationError (never touch snapshot/title/PNG).
+            if !isLive {
+                let validationErr: String? = (result.isValid == false)
+                    ? (result.wailaError ?? "Target block changed or removed")
+                    : nil
+                windows[i].payload = .lockedWaila(
+                    snapshot: snap,
+                    isLiveAutoUpdate: false,
+                    validationError: validationErr,
+                    cachedImageKey: resolvedKey,
+                    dim: cardDim
+                )
+                changed = true
+                continue
+            }
+
+            // Live card receiving an invalid result: preserve existing snapshot, title, and cached PNG; only set validationError.
+            if result.isValid == false {
+                let validationErr = result.wailaError ?? "Target block changed or removed"
+                windows[i].payload = .lockedWaila(
+                    snapshot: snap,
+                    isLiveAutoUpdate: true,
+                    validationError: validationErr,
+                    cachedImageKey: resolvedKey,
+                    dim: cardDim
+                )
+                changed = true
+                continue
+            }
+
             if let b64 = result.wailaImage, !b64.isEmpty {
                 imageCache.store(base64: b64, forKey: resolvedKey)
             }
-            let validationErr: String? = (result.isValid == false)
-                ? (result.wailaError ?? "Target block changed or removed")
-                : nil
-            // Preserve existing fallback status/EU/progress text when a lightweight validation ack returns empty fields
+
+            // Lightweight validate ack: preserve ALL rich existing snapshot metadata, only store PNG + clear validationError.
+            if result.category.caseInsensitiveCompare("validate") == .orderedSame {
+                windows[i].payload = .lockedWaila(
+                    snapshot: snap,
+                    isLiveAutoUpdate: true,
+                    validationError: nil,
+                    cachedImageKey: resolvedKey,
+                    dim: cardDim
+                )
+                changed = true
+                continue
+            }
+
+            // Preserve existing fallback status/EU/progress text when a lightweight validation ack returns empty fields.
             let mergedSnap: InspectResult = {
                 let stripped = WMWindowPayload.stripInlineImage(result)
                 if stripped.euText.isEmpty && stripped.progressText.isEmpty && (!snap.euText.isEmpty || !snap.progressText.isEmpty) {
@@ -754,11 +914,14 @@ final class WMStore: ObservableObject {
             }()
             windows[i].payload = .lockedWaila(
                 snapshot: mergedSnap,
-                isLiveAutoUpdate: isLive,
-                validationError: validationErr,
-                cachedImageKey: resolvedKey
+                isLiveAutoUpdate: true,
+                validationError: nil,
+                cachedImageKey: resolvedKey,
+                dim: cardDim
             )
-            windows[i].title = mergedSnap.name
+            if !mergedSnap.name.isEmpty {
+                windows[i].title = mergedSnap.name
+            }
             changed = true
         }
         if changed {
@@ -766,37 +929,65 @@ final class WMStore: ObservableObject {
         }
     }
 
+    func eligibleLiveWailaWindows(forDim currentDim: Int32? = nil) -> [WMWindow] {
+        guard !areAllHidden else { return [] }
+        return windows.filter { win in
+            guard win.isOpen, !win.isMinimized,
+                  case .lockedWaila(_, let isLive, _, _, let cardDim) = win.payload,
+                  isLive else { return false }
+            if let currentDim, let cardDim, cardDim != currentDim {
+                return false
+            }
+            return true
+        }
+    }
+
     /// Round-robin live WAILA poller (called on a gentle cadence from the active scene) for visible locked cards with `isLiveAutoUpdate`.
     func pollNextLiveWaila(using bridge: BridgeClient) {
+        pollNextLiveWaila(using: bridge, currentDim: nil)
+    }
+
+    func pollNextLiveWaila(using bridge: BridgeClient, currentDim: Int32?) {
         guard bridge.isConnected, !areAllHidden else { return }
-        let eligible = windows.filter {
-            $0.isOpen && !$0.isMinimized && $0.payload.isLockedWaila && $0.payload.isLiveAutoUpdateEnabled
-        }
+        let eligible = eligibleLiveWailaWindows(forDim: currentDim)
         guard !eligible.isEmpty else { return }
         let target = eligible[livePollCursor % eligible.count]
         livePollCursor &+= 1
-        guard let snap = target.payload.lockedSnapshot else { return }
+        guard case .lockedWaila(let snap, _, let validationErr, let key, let cardDim) = target.payload else { return }
+        let hasCachedImg = key.flatMap { imageCache.image(forKey: $0) } != nil
         bridge.sendValidateRequest(
             validateId: target.id,
             x: snap.x,
             y: snap.y,
             z: snap.z,
             expectedName: snap.name,
-            liveRefresh: true
+            liveRefresh: validationErr == nil && hasCachedImg,
+            dim: cardDim
         )
     }
 
-    func validateLockedWindows(using bridge: BridgeClient) {
+    func eligibleLockedWailaWindowsForValidation(forDim currentDim: Int32? = nil) -> [WMWindow] {
+        lockedWailaWindows.filter { win in
+            guard case .lockedWaila(_, _, _, _, let cardDim) = win.payload else { return false }
+            if let currentDim, let cardDim, cardDim != currentDim {
+                return false
+            }
+            return true
+        }
+    }
+
+    func validateLockedWindows(using bridge: BridgeClient, currentDim: Int32? = nil) {
         guard bridge.isConnected else { return }
-        for win in lockedWailaWindows {
-            guard let snap = win.payload.lockedSnapshot else { continue }
+        for win in eligibleLockedWailaWindowsForValidation(forDim: currentDim) {
+            guard case .lockedWaila(let snap, _, _, _, let cardDim) = win.payload else { continue }
             bridge.sendValidateRequest(
                 validateId: win.id,
                 x: snap.x,
                 y: snap.y,
                 z: snap.z,
                 expectedName: snap.name,
-                liveRefresh: false
+                liveRefresh: false,
+                dim: cardDim
             )
         }
     }
@@ -810,11 +1001,26 @@ final class WMStore: ObservableObject {
             if needsRestore {
                 recordUndoPoint("Focus \(windows[existingIdx].displayTitle)")
                 windows[existingIdx].isMinimized = false
+                let transitioningToFloating = (windows[existingIdx].presentation != .floating)
                 if windows[existingIdx].presentation == .statusBar {
                     windows[existingIdx].presentation = .floating
                 }
                 if areAllHidden { areAllHidden = false }
                 windows[existingIdx].zOrder = bumpZ()
+                if transitioningToFloating && windows[existingIdx].presentation == .floating {
+                    let half = windows[existingIdx].halfSizeMeters(globalScale: globalUIScale)
+                    windows[existingIdx].position = WMLayoutEngine.clampPosition(
+                        windows[existingIdx].position,
+                        halfSize: half,
+                        mode: activeMode
+                    )
+                    WMLayoutEngine.resolveNonDockedOverlaps(
+                        movingClusterIds: [windows[existingIdx].id],
+                        windows: &windows,
+                        globalScale: globalUIScale,
+                        mode: activeMode
+                    )
+                }
                 bumpAndPersist()
             } else {
                 focus(id: windows[existingIdx].id)
@@ -846,7 +1052,10 @@ final class WMStore: ObservableObject {
                     snap.windows[i].customName = nil
                     snapChanged = true
                 }
-                if snapChanged { modeSnapshots[mode] = snap }
+                if snapChanged {
+                    modeSnapshots[mode] = snap
+                    changed = true
+                }
             }
         }
         if changed { bumpAndPersist() }
@@ -857,14 +1066,25 @@ final class WMStore: ObservableObject {
         for wid in boundIds {
             close(id: wid)
         }
-        for mode in WMViewMode.allCases {
+        var inactiveChanged = false
+        for mode in WMViewMode.allCases where mode != activeMode {
             if var snap = modeSnapshots[mode] {
-                let before = snap.windows.count
-                snap.windows.removeAll { $0.payload.dashboardId == dashboardId }
-                if snap.windows.count != before {
-                    modeSnapshots[mode] = snap
+                let removedIds = Set(snap.windows.filter { $0.payload.dashboardId == dashboardId }.map(\.id))
+                guard !removedIds.isEmpty else { continue }
+                snap.windows.removeAll { removedIds.contains($0.id) }
+                for i in snap.windows.indices {
+                    if let pid = snap.windows[i].dock?.parentId, removedIds.contains(pid) {
+                        snap.windows[i].dock = nil
+                    }
                 }
+                Self.pruneEmptyLockGroups(in: &snap.windows, lockGroups: &snap.lockGroups, mode: mode)
+                WMLayoutEngine.resolveDockedLayout(&snap.windows, globalScale: CGFloat(snap.globalUIScale), clampMode: mode)
+                modeSnapshots[mode] = snap
+                inactiveChanged = true
             }
+        }
+        if inactiveChanged {
+            bumpAndPersist()
         }
     }
 
@@ -876,15 +1096,35 @@ final class WMStore: ObservableObject {
         if windows[idx].kind == .tabletop, case .worldPinned = mode {
             return
         }
+        if activeMode == .immersive && windows[idx].kind == .tabletop {
+            return
+        }
+        if draggingWindowId == id || resizingWindowId == id || dragMovedClusterIds.contains(id) {
+            cancelActiveGesture()
+        }
         recordUndoPoint("Set \(mode.label) Mode")
         if mode != .floating {
             windows[idx].dock = nil
+            windows[idx].lockGroupId = nil
             for i in windows.indices where windows[i].dock?.parentId == id {
                 windows[i].dock = nil
             }
         }
         windows[idx].presentation = mode
+        if mode == .floating {
+            let half = windows[idx].halfSizeMeters(globalScale: globalUIScale)
+            windows[idx].position = WMLayoutEngine.clampPosition(windows[idx].position, halfSize: half, mode: activeMode)
+        }
+        pruneEmptyLockGroups()
         WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
+        if mode == .floating {
+            WMLayoutEngine.resolveNonDockedOverlaps(
+                movingClusterIds: [id],
+                windows: &windows,
+                globalScale: globalUIScale,
+                mode: activeMode
+            )
+        }
         bumpAndPersist()
     }
 
@@ -957,8 +1197,10 @@ final class WMStore: ObservableObject {
     /// Links `ids` into a named, color-coded lock group so dragging any member moves the entire group together (#4).
     @discardableResult
     func lockWindowsTogether(_ ids: [String], name: String? = nil, color: WMGroupColor? = nil) -> WMLockGroup? {
+        var seen: Set<String> = []
         let validIds = ids.filter { wid in
-            windows.contains { $0.id == wid && $0.isOpen && $0.presentation == .floating && !(activeMode == .immersive && $0.kind == .tabletop) }
+            guard seen.insert(wid).inserted else { return false }
+            return windows.contains { $0.id == wid && $0.isOpen && $0.presentation == .floating && !(activeMode == .immersive && $0.kind == .tabletop) }
         }
         guard validIds.count >= 2 else { return nil }
         recordUndoPoint("Lock Group")
@@ -1012,17 +1254,39 @@ final class WMStore: ObservableObject {
     }
 
     func setLockGroupMinimized(id: String, minimized: Bool) {
+        let hasChange = (!minimized && areAllHidden) || windows.contains {
+            $0.lockGroupId == id && $0.isOpen && $0.isMinimized != minimized
+        }
+        guard hasChange else { return }
+        if minimized {
+            let groupIds = Set(windows.filter { $0.lockGroupId == id }.map(\.id))
+            if (draggingWindowId.map { groupIds.contains($0) } ?? false)
+                || (resizingWindowId.map { groupIds.contains($0) } ?? false)
+                || !dragMovedClusterIds.isDisjoint(with: groupIds) {
+                cancelActiveGesture()
+            }
+        }
         recordUndoPoint(minimized ? "Minimize Group" : "Restore Group")
         if !minimized && areAllHidden { areAllHidden = false }
         for i in windows.indices where windows[i].lockGroupId == id && windows[i].isOpen {
             windows[i].isMinimized = minimized
             if !minimized { windows[i].zOrder = bumpZ() }
         }
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         bumpAndPersist()
     }
 
     func setLockGroupPositionLocked(id: String, locked: Bool) {
+        let hasChange = windows.contains { $0.lockGroupId == id && $0.isPositionLocked != locked }
+        guard hasChange else { return }
+        if locked {
+            let groupIds = Set(windows.filter { $0.lockGroupId == id }.map(\.id))
+            if (draggingWindowId.map { groupIds.contains($0) } ?? false)
+                || (resizingWindowId.map { groupIds.contains($0) } ?? false)
+                || !dragMovedClusterIds.isDisjoint(with: groupIds) {
+                cancelActiveGesture()
+            }
+        }
         recordUndoPoint(locked ? "Pin Group Positions" : "Unpin Group Positions")
         for i in windows.indices where windows[i].lockGroupId == id {
             windows[i].isPositionLocked = locked
@@ -1051,6 +1315,9 @@ final class WMStore: ObservableObject {
     /// Toggles per-window Position & Size Lock (#7) so overlap-repulsion and accidental drags never move this window.
     func togglePositionLocked(id: String) {
         guard let idx = index(of: id) else { return }
+        if !windows[idx].isPositionLocked && (draggingWindowId == id || resizingWindowId == id || dragMovedClusterIds.contains(id)) {
+            cancelActiveGesture()
+        }
         recordUndoPoint(windows[idx].isPositionLocked ? "Unpin Position" : "Pin Position")
         windows[idx].isPositionLocked.toggle()
         bumpAndPersist()
@@ -1068,7 +1335,7 @@ final class WMStore: ObservableObject {
         recordUndoPoint("Match Neighbor Height")
         windows[idx].userScale = Double(targetScale)
         windows[idx].dock?.slideOffset = 0
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         WMLayoutEngine.resolveNonDockedOverlaps(
             movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: id, in: windows),
             windows: &windows,
@@ -1078,42 +1345,123 @@ final class WMStore: ObservableObject {
         bumpAndPersist()
     }
 
+    private static func pruneEmptyLockGroups(
+        in windows: inout [WMWindow],
+        lockGroups: inout [WMLockGroup],
+        mode: WMViewMode
+    ) {
+        var counts: [String: Int] = [:]
+        for w in windows {
+            guard let gid = w.lockGroupId,
+                  w.isOpen,
+                  w.presentation == .floating,
+                  !(mode == .immersive && w.kind == .tabletop) else { continue }
+            counts[gid, default: 0] += 1
+        }
+        let validGroupIds = Set(counts.filter { $0.value >= 2 }.keys)
+        lockGroups.removeAll { !validGroupIds.contains($0.id) }
+        for i in windows.indices {
+            if let gid = windows[i].lockGroupId {
+                let eligible = windows[i].isOpen
+                    && windows[i].presentation == .floating
+                    && !(mode == .immersive && windows[i].kind == .tabletop)
+                if !eligible || !validGroupIds.contains(gid) {
+                    windows[i].lockGroupId = nil
+                }
+            }
+        }
+    }
+
     private func pruneEmptyLockGroups() {
-        let used = Set(windows.compactMap(\.lockGroupId))
-        lockGroups.removeAll { !used.contains($0.id) }
+        Self.pruneEmptyLockGroups(in: &windows, lockGroups: &lockGroups, mode: activeMode)
     }
 
     func undock(id: String) {
         guard let idx = index(of: id), windows[idx].dock != nil else { return }
         recordUndoPoint("Undock \(windows[idx].displayTitle)")
         windows[idx].dock = nil
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         bumpAndPersist()
     }
 
     /// Post-snap magnetic adjustment: slides a docked window cleanly along its parent seam while preventing overlap.
     func adjustDockedSlide(id: String, delta: Float) {
         guard let idx = index(of: id), !windows[idx].isPositionLocked, var dock = windows[idx].dock else { return }
+        let nextSlide = min(max(dock.slideOffset + delta, -0.45), 0.45)
+        guard abs(nextSlide - dock.slideOffset) > 0.0005 else { return }
         recordUndoPoint("Adjust Snap Alignment")
-        dock.slideOffset = min(max(dock.slideOffset + delta, -0.45), 0.45)
+        dock.slideOffset = nextSlide
         windows[idx].dock = dock
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         bumpAndPersist()
     }
 
-    // MARK: - 3D Dragging (Moves Subtrees & Locked Groups Together + Magnetic Snap)
+    // MARK: - Active Gesture Cancellation & 3D Dragging (Moves Subtrees & Locked Groups Together + Magnetic Snap)
+
+    func cancelActiveGesture() {
+        let hadActive = draggingWindowId != nil
+            || resizingWindowId != nil
+            || !livePositions.isEmpty
+            || !liveScales.isEmpty
+            || liveSnapPreview != nil
+            || activeSnapPreview != nil
+        draggingWindowId = nil
+        resizingWindowId = nil
+        dragStartPositions.removeAll()
+        dragMovedClusterIds.removeAll()
+        dragWasDockedChild = false
+        dragDidBreakaway = false
+        livePositions.removeAll()
+        liveScales.removeAll()
+        liveSnapPreview = nil
+        activeSnapPreview = nil
+        gestureBeforeSnapshot = nil
+        if hadActive {
+            markDirty()
+        }
+    }
+
+    private func dockedSubtreeIds(of rootId: String) -> Set<String> {
+        var visited: Set<String> = [rootId]
+        var frontier: [String] = [rootId]
+        while let cur = frontier.popLast() {
+            for w in windows where w.dock?.parentId == cur && visited.insert(w.id).inserted {
+                frontier.append(w.id)
+            }
+        }
+        return visited
+    }
 
     func beginDrag(id: String) {
         guard let win = window(id: id), win.presentation == .floating, !win.isPositionLocked else { return }
+        // Reject dragging if any docked descendant of `id` is position-locked (prevents self-snap cycles & locked-child teleports).
+        let ownSubtree = dockedSubtreeIds(of: id)
+        if ownSubtree.contains(where: { cid in cid != id && (window(id: cid)?.isPositionLocked ?? false) }) {
+            return
+        }
+
         gestureBeforeSnapshot = captureSnapshot()
-        focus(id: id)
+        focus(id: id, persist: false)
 
         draggingWindowId = id
         dragWasDockedChild = (win.dock != nil)
         dragDidBreakaway = false
-        dragMovedClusterIds = WMLayoutEngine.collectMoveCluster(rootId: id, in: windows).filter { cid in
-            cid == id || !(window(id: cid)?.isPositionLocked ?? false)
+
+        var cluster = ownSubtree
+        if let rootGroup = win.lockGroupId {
+            for sibling in windows where sibling.id != id
+                && sibling.lockGroupId == rootGroup
+                && sibling.isVisibleInSpace
+                && sibling.presentation == .floating {
+                let siblingSubtree = dockedSubtreeIds(of: sibling.id)
+                if siblingSubtree.contains(where: { window(id: $0)?.isPositionLocked ?? false }) {
+                    continue
+                }
+                cluster.formUnion(siblingSubtree)
+            }
         }
+        dragMovedClusterIds = cluster
+
         dragStartPositions.removeAll(keepingCapacity: true)
         for cid in dragMovedClusterIds {
             if let cw = window(id: cid) {
@@ -1139,7 +1487,7 @@ final class WMStore: ObservableObject {
                     let axisDelta = dock.edge.isHorizontalNeighbor ? deltaWorkspace.y : deltaWorkspace.x
                     var adjusted = windows
                     adjusted[idx].dock?.slideOffset = dock.slideOffset + axisDelta
-                    WMLayoutEngine.resolveDockedLayout(&adjusted, globalScale: globalUIScale)
+                    WMLayoutEngine.resolveDockedLayout(&adjusted, globalScale: globalUIScale, clampMode: activeMode)
                     for cid in dragMovedClusterIds {
                         if let updated = adjusted.first(where: { $0.id == cid }) {
                             livePositions[cid] = updated.position
@@ -1150,9 +1498,25 @@ final class WMStore: ObservableObject {
             }
         }
 
+        // Clamp the entire moving cluster rigidly within `activeMode` bounds (falling back to root clamp if cluster exceeds span).
         let rootHalf = rootWin.halfSizeMeters(globalScale: globalUIScale, scaleOverride: liveScales[id])
-        let proposedRoot = WMLayoutEngine.clampPosition(rootStart + deltaWorkspace, halfSize: rootHalf, mode: activeMode)
-        let appliedDelta = proposedRoot - rootStart
+        let rootFallbackDelta = WMLayoutEngine.clampPosition(rootStart + deltaWorkspace, halfSize: rootHalf, mode: activeMode) - rootStart
+
+        var lo = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+        var hi = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        for cid in dragMovedClusterIds {
+            guard let cw = window(id: cid), let startPos = dragStartPositions[cid] else { continue }
+            let half = cw.halfSizeMeters(globalScale: globalUIScale, scaleOverride: liveScales[cid])
+            let b = WMLayoutEngine.positionBounds(halfSize: half, mode: activeMode)
+            lo = simd_max(lo, b.min - startPos)
+            hi = simd_min(hi, b.max - startPos)
+        }
+
+        let appliedX: Float = (lo.x <= hi.x) ? min(max(deltaWorkspace.x, lo.x), hi.x) : rootFallbackDelta.x
+        let appliedY: Float = (lo.y <= hi.y) ? min(max(deltaWorkspace.y, lo.y), hi.y) : rootFallbackDelta.y
+        let appliedZ: Float = (lo.z <= hi.z) ? min(max(deltaWorkspace.z, lo.z), hi.z) : rootFallbackDelta.z
+        let appliedDelta = SIMD3<Float>(appliedX, appliedY, appliedZ)
+        let proposedRoot = rootStart + appliedDelta
 
         for cid in dragMovedClusterIds {
             if let startPos = dragStartPositions[cid] {
@@ -1160,11 +1524,12 @@ final class WMStore: ObservableObject {
             }
         }
 
+        let snapMovingIds = dragMovedClusterIds.union(dockedSubtreeIds(of: id))
         let snap = WMLayoutEngine.findSnapCandidate(
             sourceId: id,
             proposedPos: proposedRoot,
             windows: windows,
-            movingClusterIds: dragMovedClusterIds,
+            movingClusterIds: snapMovingIds,
             globalScale: globalUIScale,
             livePositions: livePositions,
             liveScales: liveScales
@@ -1177,14 +1542,20 @@ final class WMStore: ObservableObject {
 
     func endDrag(id: String) {
         guard draggingWindowId == id else { return }
+        var didPersist = false
         defer {
             draggingWindowId = nil
             dragStartPositions.removeAll()
             dragMovedClusterIds.removeAll()
+            dragWasDockedChild = false
+            dragDidBreakaway = false
             livePositions.removeAll()
             liveSnapPreview = nil
             activeSnapPreview = nil
             gestureBeforeSnapshot = nil
+            if !didPersist {
+                markDirty()
+            }
         }
 
         let before = gestureBeforeSnapshot
@@ -1196,12 +1567,24 @@ final class WMStore: ObservableObject {
                 let newSlide = dock.edge.isHorizontalNeighbor
                     ? (livePos.y - parent.position.y)
                     : (livePos.x - parent.position.x)
+                guard abs(newSlide - dock.slideOffset) > 0.001 else { return }
                 if let before { history.record(label: "Adjust Docked Slide", before: before) }
                 windows[idx].dock?.slideOffset = newSlide
-                WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+                WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
                 syncHistoryFlags()
                 bumpAndPersist()
+                didPersist = true
             }
+            return
+        }
+
+        let movedDist: Float = {
+            if let s = dragStartPositions[id], let e = livePositions[id] {
+                return simd_length(e - s)
+            }
+            return 0
+        }()
+        if snap == nil && !dragDidBreakaway && movedDist < 0.001 {
             return
         }
 
@@ -1227,7 +1610,7 @@ final class WMStore: ObservableObject {
                     windows[cIdx].position += deltaToSnap
                 }
             }
-            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         } else {
             WMLayoutEngine.resolveNonDockedOverlaps(
                 movingClusterIds: dragMovedClusterIds,
@@ -1239,6 +1622,7 @@ final class WMStore: ObservableObject {
 
         syncHistoryFlags()
         bumpAndPersist()
+        didPersist = true
     }
 
     // MARK: - 3D Corner Resizing & Global UI Scale
@@ -1246,7 +1630,7 @@ final class WMStore: ObservableObject {
     func beginResize(id: String, corner: WMResizeCorner = .bottomRight) {
         guard let win = window(id: id), win.presentation == .floating, !win.isPositionLocked else { return }
         gestureBeforeSnapshot = captureSnapshot()
-        focus(id: id)
+        focus(id: id, persist: false)
 
         resizingWindowId = id
         resizeCorner = corner
@@ -1280,11 +1664,15 @@ final class WMStore: ObservableObject {
 
     func endResize(id: String) {
         guard resizingWindowId == id else { return }
+        var didPersist = false
         defer {
             resizingWindowId = nil
             liveScales.removeAll()
             livePositions.removeAll()
             gestureBeforeSnapshot = nil
+            if !didPersist {
+                markDirty()
+            }
         }
         guard let idx = index(of: id) else { return }
         let finalScale = liveScales[id] ?? CGFloat(windows[idx].userScale)
@@ -1299,23 +1687,25 @@ final class WMStore: ObservableObject {
             if windows[idx].dock == nil {
                 windows[idx].position = finalPos
             }
+            let clusterRootId = dockMasterWindow(for: id)?.id ?? id
             // Smart Seam Resize (#2): optionally scale docked siblings in unison to preserve flush walls!
             if syncDockedResize {
-                let cluster = WMLayoutEngine.collectMoveCluster(rootId: id, in: windows)
+                let cluster = WMLayoutEngine.collectMoveCluster(rootId: clusterRootId, in: windows)
                 for i in windows.indices where i != idx && cluster.contains(windows[i].id) && !windows[i].isPositionLocked {
                     let nextS = min(max(windows[i].userScale * ratio, Double(WMWindow.minScale)), Double(WMWindow.maxScale))
                     windows[i].userScale = nextS
                 }
             }
-            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+            WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
             WMLayoutEngine.resolveNonDockedOverlaps(
-                movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: id, in: windows),
+                movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: clusterRootId, in: windows),
                 windows: &windows,
                 globalScale: globalUIScale,
                 mode: activeMode
             )
             syncHistoryFlags()
             bumpAndPersist()
+            didPersist = true
         }
     }
 
@@ -1338,7 +1728,7 @@ final class WMStore: ObservableObject {
                 )
             }
         }
-        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale)
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         for win in windows where win.isVisibleInSpace && win.presentation == .floating && win.dock == nil {
             WMLayoutEngine.resolveNonDockedOverlaps(
                 movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: win.id, in: windows),
@@ -1357,6 +1747,7 @@ final class WMStore: ObservableObject {
     // MARK: - Auto-Tidy Arc / Stacking
 
     func autoTidy(style: WMArrangeStyle = .curvedArc) {
+        cancelActiveGesture()
         let hasMovableFloating = windows.contains { $0.isVisibleInSpace && $0.presentation == .floating && !$0.isPositionLocked }
         guard hasMovableFloating else { return }
         recordUndoPoint("Auto-Tidy \(style.label)")
@@ -1401,19 +1792,24 @@ final class WMStore: ObservableObject {
     @discardableResult
     func loadPreset(id: String) -> Bool {
         guard let preset = presets.first(where: { $0.id == id }) else { return false }
+        cancelActiveGesture()
         recordUndoPoint("Load Preset \(preset.name)")
-        var safeSnap = preset.snapshot
+        var safeSnap = Self.sanitizedSnapshot(preset.snapshot, for: activeMode)
         if preset.mode != activeMode {
             // Preserve current mode's workspace anchor and adapt windows safely so cross-mode presets never clip!
             safeSnap.workspaceAnchor = WMVEC3(workspaceAnchor(for: activeMode))
             let gScale = CGFloat(safeSnap.globalUIScale)
+            let tabletopIds = Set(safeSnap.windows.filter { $0.kind == .tabletop }.map(\.id))
             for i in safeSnap.windows.indices {
                 if safeSnap.windows[i].kind == .tabletop {
                     safeSnap.windows[i].isOpen = (activeMode == .tabletop)
                     if activeMode == .immersive {
+                        safeSnap.windows[i].isMinimized = false
+                        safeSnap.windows[i].presentation = .floating
                         safeSnap.windows[i].dock = nil
+                        safeSnap.windows[i].lockGroupId = nil
                     }
-                } else if activeMode == .immersive && safeSnap.windows[i].dock?.parentId == WMWindowKind.tabletop.id {
+                } else if activeMode == .immersive, let pid = safeSnap.windows[i].dock?.parentId, tabletopIds.contains(pid) {
                     safeSnap.windows[i].dock = nil
                 }
                 if safeSnap.windows[i].presentation == .floating {
@@ -1425,6 +1821,7 @@ final class WMStore: ObservableObject {
                     )
                 }
             }
+            Self.pruneEmptyLockGroups(in: &safeSnap.windows, lockGroups: &safeSnap.lockGroups, mode: activeMode)
             WMLayoutEngine.resolveDockedLayout(&safeSnap.windows, globalScale: gScale, clampMode: activeMode)
             WMLayoutEngine.resolveNonDockedOverlaps(
                 movingClusterIds: [],
@@ -1438,7 +1835,10 @@ final class WMStore: ObservableObject {
         ensureBuiltInSingletons(for: activeMode)
         if activeMode == .tabletop {
             forceTabletopSingletonVisible()
+        } else {
+            enforceTabletopHiddenInImmersive()
         }
+        WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         onWorkspaceAnchorChanged?(activeMode, safeSnap.workspaceAnchor.simd)
         bumpAndPersist()
         return true
@@ -1462,11 +1862,58 @@ final class WMStore: ObservableObject {
 
     // MARK: - Persistence & Helpers
 
+    private static func sanitizedWindows(_ raw: [WMWindow], mode: WMViewMode) -> [WMWindow] {
+        var seen: Set<String> = []
+        var result: [WMWindow] = []
+        result.reserveCapacity(raw.count)
+        for var win in raw {
+            guard seen.insert(win.id).inserted else { continue }
+            let defSize = win.kind.defaultSizePt
+            if !win.baseWidthPt.isFinite || win.baseWidthPt <= 0 {
+                win.baseWidthPt = Double(defSize.width)
+            } else {
+                win.baseWidthPt = min(max(win.baseWidthPt, 120.0), 2048.0)
+            }
+            if !win.baseHeightPt.isFinite || win.baseHeightPt <= 0 {
+                win.baseHeightPt = Double(defSize.height)
+            } else {
+                win.baseHeightPt = min(max(win.baseHeightPt, 80.0), 2048.0)
+            }
+            if !win.userScale.isFinite {
+                win.userScale = 1.0
+            } else {
+                win.userScale = min(max(win.userScale, Double(WMWindow.minScale)), Double(WMWindow.maxScale))
+            }
+            let p = win.positionVec
+            if !p.x.isFinite || !p.y.isFinite || !p.z.isFinite {
+                win.positionVec = WMVEC3(win.kind.defaultSpawnPosition(for: mode))
+            }
+            result.append(win)
+        }
+        return result
+    }
+
+    private static func sanitizedSnapshot(_ snap: WMLayoutSnapshot, for mode: WMViewMode) -> WMLayoutSnapshot {
+        var copy = snap
+        copy.windows = sanitizedWindows(snap.windows, mode: mode)
+        if !copy.globalUIScale.isFinite {
+            copy.globalUIScale = 1.0
+        } else {
+            copy.globalUIScale = min(max(copy.globalUIScale, 0.70), 1.75)
+        }
+        let a = copy.workspaceAnchor
+        if !a.x.isFinite || !a.y.isFinite || !a.z.isFinite {
+            copy.workspaceAnchor = WMVEC3(mode == .tabletop ? WMLayoutEngine.defaultTabletopAnchor : WMLayoutEngine.defaultImmersiveAnchor)
+        }
+        return copy
+    }
+
     private func restoreFromPersistedState(_ state: WMPersistedStateV2) {
         activeMode = state.activeMode
         let needsV3Migration = state.schemaVersion < WMPersistedStateV2.currentSchemaVersion
         presets = state.presets.map { preset in
             var copy = preset
+            copy.snapshot = Self.sanitizedSnapshot(preset.snapshot, for: preset.mode)
             if needsV3Migration && copy.mode == .tabletop && copy.snapshot.workspaceAnchor.simd.z > 0.08 {
                 copy.snapshot.workspaceAnchor = WMVEC3(WMLayoutEngine.defaultTabletopAnchor)
             }
@@ -1474,8 +1921,8 @@ final class WMStore: ObservableObject {
         }
         for (rawMode, snap) in state.modeSnapshots {
             if let mode = WMViewMode(rawValue: rawMode) {
-                var migratedSnap = snap
-                if mode == .tabletop && (needsV3Migration || snap.workspaceAnchor.simd.z < -0.30 || snap.workspaceAnchor.simd.z > 0.36) {
+                var migratedSnap = Self.sanitizedSnapshot(snap, for: mode)
+                if mode == .tabletop && (needsV3Migration || migratedSnap.workspaceAnchor.simd.z < -0.30 || migratedSnap.workspaceAnchor.simd.z > 0.36) {
                     // Schema v3 migration: align Tabletop anchor & non-overlapping volume bounds (1.64 × 1.08 × 1.00 m)
                     migratedSnap.workspaceAnchor = WMVEC3(WMLayoutEngine.defaultTabletopAnchor)
                     let gScale = CGFloat(migratedSnap.globalUIScale)

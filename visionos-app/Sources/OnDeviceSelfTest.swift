@@ -19,8 +19,8 @@ struct SelfTestReport: Codable {
 }
 
 /// Tier C: On-device Apple Vision Pro (M2) self-test runner triggered remotely via `0x09 {"runSelfTest":true}`.
-/// Exercises live Metal GPU, LowLevelTexture blit, WindowManager pop-out/tabbing, CustomDashboardStore
-/// 60-sample sparkline ring buffer, and SkyDome procedural generation without disturbing user data.
+/// Exercises live Metal GPU, LowLevelTexture blit, WMStore pop-out/undo/close lifecycle, CustomDashboardStore
+/// 60-sample sparkline ring buffer, and SceneManager active dimension state without disturbing user data.
 @MainActor
 enum OnDeviceSelfTest {
     static func run(
@@ -51,7 +51,7 @@ enum OnDeviceSelfTest {
                 ))
             }
 
-            // 2. Async off-main-thread CGContext upload + LowLevelTexture Metal Blit Smoke Test
+            // 2. Off-main-thread CGContext rasterization + @MainActor LowLevelTexture Metal Blit Smoke Test
             let texOk: (Bool, String) = await runAsyncMetalBlitCheck()
             checks.append(SelfTestCheckResult(name: "low_level_texture_blit", passed: texOk.0, detail: texOk.1))
 
@@ -127,22 +127,36 @@ enum OnDeviceSelfTest {
         }
     }
 
+    /// Off-main-thread 32×32 RGBA `CGContext` smoke rasterizer returning a `Sendable` pixel buffer.
+    nonisolated private static func rasterizeSmokeTestRgbaPixels() async -> [UInt8]? {
+        let width = 32
+        let height = 32
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ok: Bool = pixels.withUnsafeMutableBytes { buf in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.setFillColor(red: 0, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            return ctx.makeImage() != nil
+        }
+        return ok ? pixels : nil
+    }
+
+    /// Runs `CGContext` rasterization off-main and performs `@MainActor` `LowLevelTexture` + `MTLBlitCommandEncoder` upload.
     private static func runAsyncMetalBlitCheck() async -> (Bool, String) {
         guard let dev = MTLCreateSystemDefaultDevice(),
               let queue = dev.makeCommandQueue() else {
             return (false, "No Metal device")
         }
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 32 * 4,
-            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let ctxData = ctx.data else {
-            return (false, "CGContext premultipliedLast failed")
-        }
-        ctx.setFillColor(UIColor.cyan.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
-        guard ctx.makeImage() != nil else {
-            return (false, "makeImage() returned nil")
+        guard let pixels = await rasterizeSmokeTestRgbaPixels() else {
+            return (false, "CGContext premultipliedLast or makeImage() failed")
         }
         let desc = LowLevelTexture.Descriptor(
             textureType: .type2D,
@@ -164,12 +178,15 @@ enum OnDeviceSelfTest {
                   let blit = cmdBuf.makeBlitCommandEncoder() else {
                 return (false, "Failed to allocate staging texture or blit encoder")
             }
-            srcTex.replace(
-                region: MTLRegionMake2D(0, 0, 32, 32),
-                mipmapLevel: 0,
-                withBytes: ctxData,
-                bytesPerRow: 32 * 4
-            )
+            pixels.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                srcTex.replace(
+                    region: MTLRegionMake2D(0, 0, 32, 32),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: 32 * 4
+                )
+            }
             let dstTex = llt.replace(using: cmdBuf)
             blit.copy(
                 from: srcTex, sourceSlice: 0, sourceLevel: 0,

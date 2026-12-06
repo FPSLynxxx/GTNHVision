@@ -22,7 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -54,6 +54,8 @@ public final class WailaCaptureEngine {
                 .put((byte) 0x09).putInt(payload.length).put(payload).array();
     }
 
+    private static final int MAX_PINNED_PIXEL_HASHES = 256;
+
     private final ExecutorService encoder = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "GTNHVision-Waila-PNG");
         thread.setDaemon(true);
@@ -61,7 +63,12 @@ public final class WailaCaptureEngine {
     });
     private final AtomicBoolean encoding = new AtomicBoolean();
     private final ConcurrentLinkedQueue<Request> pinnedQueue = new ConcurrentLinkedQueue<>();
-    private final Map<String, Integer> pinnedPixelHashes = new HashMap<>();
+    private final Map<String, Integer> pinnedPixelHashes = new LinkedHashMap<String, Integer>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+            return size() > MAX_PINNED_PIXEL_HASHES;
+        }
+    };
     private volatile Request active;
     private volatile Request activePinned;
     private long pinnedStartedNanos = 0;
@@ -125,6 +132,27 @@ public final class WailaCaptureEngine {
 
     boolean hasActivePinnedForTest() {
         return activePinned != null;
+    }
+
+    /** Removes any cached pixel hash for a pinned card (e.g. when the block becomes invalid or changes dimension). */
+    public synchronized void invalidatePinnedHash(String cacheKey) {
+        if (cacheKey != null) {
+            pinnedPixelHashes.remove(cacheKey);
+        }
+    }
+
+    synchronized void putPinnedHashForTest(String cacheKey, int hash) {
+        if (cacheKey != null) {
+            pinnedPixelHashes.put(cacheKey, hash);
+        }
+    }
+
+    synchronized boolean hasPinnedHashForTest(String cacheKey) {
+        return cacheKey != null && pinnedPixelHashes.containsKey(cacheKey);
+    }
+
+    synchronized int getPinnedHashCountForTest() {
+        return pinnedPixelHashes.size();
     }
 
     public boolean isTargetingBlock(int x, int y, int z) {
@@ -235,12 +263,12 @@ public final class WailaCaptureEngine {
             nextCapture = now + 250_000_000L;
         }
         try {
-            if (!OffscreenGlCaptureShim.isFramebufferSupported()) {
-                throw new IllegalStateException("Minecraft framebuffer support is disabled");
-            }
             if (api == null) {
                 if (apiInitFailed) {
                     encoding.set(false);
+                    if (request.oneShot && activePinned == request) {
+                        activePinned = null;
+                    }
                     return;
                 }
                 try {
@@ -249,6 +277,20 @@ public final class WailaCaptureEngine {
                     apiInitFailed = true;
                     throw new IllegalStateException("WAILA API unavailable: " + initErr.getMessage(), initErr);
                 }
+            }
+            // Pass 1 of liveRefresh (oneShot && !retiringPinned && !forceSend):
+            // Run NBT warmup ONLY — skip FBO capture, PNG encode, broadcast, and pinnedPixelHashes write
+            // so multiplayer liveRefresh never broadcasts a blank no-NBT frame or poisons the dedup hash!
+            if (request.oneShot && !retiringPinned && !request.forceSend) {
+                try {
+                    warmupNbtOnly(request, mc);
+                } finally {
+                    encoding.set(false);
+                }
+                return;
+            }
+            if (!OffscreenGlCaptureShim.isFramebufferSupported()) {
+                throw new IllegalStateException("Minecraft framebuffer support is disabled");
             }
             CapturedFrame frame = render(request, mc);
             hasAllocatedFbo = true;
@@ -264,7 +306,83 @@ public final class WailaCaptureEngine {
             });
         } catch (Exception | LinkageError e) {
             encoding.set(false);
+            if (request.oneShot && activePinned == request) {
+                activePinned = null;
+            }
             sendError(request, e);
+        }
+    }
+
+    /**
+     * Pass 1 NBT warmup for `liveRefresh`: invokes WAILA's metadata pipeline to trigger `Message0x01TERequest`
+     * without allocating or reading back an FBO, encoding PNG, or broadcasting an un-warmed frame.
+     */
+    @SuppressWarnings("unchecked")
+    private void warmupNbtOnly(Request request, Minecraft mc) throws Exception {
+        if (!request.world.blockExists(request.x, request.y, request.z)) {
+            throw new IllegalStateException("Inspected chunk is no longer loaded");
+        }
+        Object originalAccessor = api.accessorInstance.get(null);
+        Object ray = api.rayInstance.invoke(null);
+        Object originalTarget = api.rayTarget.get(ray);
+        if (request.accessor == null) {
+            request.accessor = api.accessorConstructor.newInstance();
+            api.timeLastUpdate.setLong(request.accessor, 0L);
+        }
+        NBTTagCompound received = (NBTTagCompound) api.remoteNbt.get(originalAccessor);
+        if (matches(received, request) && received != request.lastRawRemoteNbt) {
+            request.lastRawRemoteNbt = received;
+            request.receivedNbt = (NBTTagCompound) received.copy();
+        }
+        if (request.receivedNbt != null) {
+            api.remoteNbt.set(request.accessor, request.receivedNbt);
+        }
+        MovingObjectPosition target = new MovingObjectPosition(request.x, request.y, request.z, 1,
+                Vec3.createVectorHelper(request.x + 0.5, request.y + 1.0, request.z + 0.5), true);
+        try {
+            api.accessorSet.invoke(request.accessor, request.world, mc.thePlayer, target);
+            api.accessorInstance.set(null, request.accessor);
+            api.rayTarget.set(ray, target);
+            ItemStack stack = (ItemStack) api.targetStack.invoke(ray);
+            if (stack == null || stack.getItem() == null) {
+                throw new IllegalStateException("WAILA has no tooltip for this block");
+            }
+            Object config = api.configInstance.invoke(null);
+            if (!(Boolean) api.showTooltip.invoke(config)) {
+                throw new IllegalStateException("WAILA tooltips are disabled in Minecraft");
+            }
+            for (Object layout : api.layouts) {
+                List<String> section = (List<String>) api.tipConstructor.newInstance();
+                api.blockText.invoke(api.metadata, stack, request.world, mc.thePlayer,
+                        target, request.accessor, section, layout);
+            }
+        } finally {
+            try {
+                if (request.accessor != null && originalAccessor != null) {
+                    NBTTagCompound duringCapture = (NBTTagCompound) api.remoteNbt.get(request.accessor);
+                    if (duringCapture != null && duringCapture != request.receivedNbt) {
+                        if (matches(duringCapture, request)) {
+                            if (duringCapture != request.lastRawRemoteNbt) {
+                                request.lastRawRemoteNbt = duringCapture;
+                                request.receivedNbt = (NBTTagCompound) duringCapture.copy();
+                                request.nbtArrived = true;
+                            }
+                        } else {
+                            api.remoteNbt.set(originalAccessor, duringCapture);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try {
+                if (ray != null) {
+                    api.rayTarget.set(ray, originalTarget);
+                }
+            } catch (Throwable ignored) {}
+            try {
+                if (originalAccessor != null) {
+                    api.accessorInstance.set(null, originalAccessor);
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -372,8 +490,16 @@ public final class WailaCaptureEngine {
             try {
                 if (request.accessor != null && originalAccessor != null) {
                     NBTTagCompound duringCapture = (NBTTagCompound) api.remoteNbt.get(request.accessor);
-                    if (duringCapture != null && !matches(duringCapture, request)) {
-                        api.remoteNbt.set(originalAccessor, duringCapture);
+                    if (duringCapture != null && duringCapture != request.receivedNbt) {
+                        if (matches(duringCapture, request)) {
+                            if (duringCapture != request.lastRawRemoteNbt) {
+                                request.lastRawRemoteNbt = duringCapture;
+                                request.receivedNbt = (NBTTagCompound) duringCapture.copy();
+                                request.nbtArrived = true;
+                            }
+                        } else {
+                            api.remoteNbt.set(originalAccessor, duringCapture);
+                        }
                     }
                 }
             } catch (Throwable ignored) {}
@@ -439,7 +565,7 @@ public final class WailaCaptureEngine {
                 int pixelHash = Arrays.hashCode(cropped) ^ (cropW * 31) ^ (cropH * 131);
                 synchronized (this) {
                     Integer prevHash = pinnedPixelHashes.get(request.cacheKey);
-                    boolean isFirstForce = request.forceSend && request.capturesDone <= 1;
+                    boolean isFirstForce = request.forceSend;
                     if (!isFirstForce && prevHash != null && prevHash == pixelHash) {
                         return;
                     }

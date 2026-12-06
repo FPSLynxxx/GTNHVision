@@ -80,12 +80,13 @@ public final class HotReloadManager {
 
     private void reloadFromExternalJar(long modifiedTime) {
         GTNHVisionMod.LOG.info("Hot-reloading GTNHVision engine from {} ...", watchJar.getAbsolutePath());
-        stopActiveEngine();
 
         File tempCopy = null;
         URLClassLoader loader = null;
         IGtnhVisionEngine eng = null;
         try {
+            // Stage copy, classload, and instantiation BEFORE stopping the live engine
+            // so transient file locks or broken JARs never kill the running bridge.
             tempCopy = File.createTempFile("gtnhvision-engine-", ".jar");
             tempCopy.deleteOnExit();
             Files.copy(watchJar.toPath(), tempCopy.toPath(), StandardCopyOption.REPLACE_EXISTING);
@@ -96,6 +97,8 @@ public final class HotReloadManager {
 
             Class<?> cls = Class.forName(engineClassName, true, loader);
             eng = (IGtnhVisionEngine) cls.getDeclaredConstructor().newInstance();
+
+            stopActiveEngine();
             eng.start(
                     GTNHVisionConfig.port,
                     GTNHVisionConfig.chunkRadius,
@@ -119,7 +122,12 @@ public final class HotReloadManager {
             if (tempCopy != null) {
                 tempCopy.delete();
             }
-            lastLoadedModified = modifiedTime; // Avoid spamming errors every second until next rebuild
+            // Retry on next poll if an IOException occurred (e.g. Windows file lock during Gradle copy);
+            // only suppress repeat attempts for non-IO failures until the JAR is rebuilt.
+            boolean isIoFailure = (t instanceof IOException) || (t.getCause() instanceof IOException);
+            if (!isIoFailure) {
+                lastLoadedModified = modifiedTime;
+            }
         }
     }
 

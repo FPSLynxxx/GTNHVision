@@ -11,6 +11,10 @@ final class WMImageCache: ObservableObject {
     private let memoryCache = NSCache<NSString, UIImage>()
     private let cacheDirectory: URL
     private let maxDiskFiles: Int
+    private let diskQueue = DispatchQueue(label: "com.picode.gtnhvision.wmimagecache.disk", qos: .utility)
+    private var generations: [String: UInt64] = [:]
+    private var removedKeys: Set<String> = []
+    private var cachedSafeKeys: Set<String> = []
     /// Bumped whenever an entry updates so `WMCachedImageView` refreshes smoothly.
     @Published private(set) var revision: Int = 0
 
@@ -29,17 +33,36 @@ final class WMImageCache: ObservableObject {
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
     }
 
+    private func bumpGeneration(for safeKey: String) -> UInt64 {
+        let next = (generations[safeKey] ?? 0) &+ 1
+        generations[safeKey] = next
+        return next
+    }
+
+    nonisolated private static func decodedByteCost(for image: UIImage) -> Int {
+        let w = max(1, Int(image.size.width * image.scale))
+        let h = max(1, Int(image.size.height * image.scale))
+        return w * h * 4
+    }
+
     /// Returns a memory-cached `UIImage` immediately, or loads it from disk cache if present.
     func image(forKey key: String) -> UIImage? {
         let safeKey = Self.sanitizedKey(key)
+        if removedKeys.contains(safeKey) {
+            return nil
+        }
         if let cached = memoryCache.object(forKey: safeKey as NSString) {
             return cached
         }
         let url = fileURL(forSafeKey: safeKey)
-        guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else {
+        let data: Data? = diskQueue.sync {
+            try? Data(contentsOf: url)
+        }
+        guard let data, let img = UIImage(data: data) else {
             return nil
         }
-        memoryCache.setObject(img, forKey: safeKey as NSString, cost: data.count)
+        memoryCache.setObject(img, forKey: safeKey as NSString, cost: Self.decodedByteCost(for: img))
+        cachedSafeKeys.insert(safeKey)
         return img
     }
 
@@ -48,12 +71,15 @@ final class WMImageCache: ObservableObject {
     func store(pngData: Data, forKey key: String) -> UIImage? {
         guard !pngData.isEmpty, let img = UIImage(data: pngData) else { return nil }
         let safeKey = Self.sanitizedKey(key)
-        memoryCache.setObject(img, forKey: safeKey as NSString, cost: pngData.count)
+        _ = bumpGeneration(for: safeKey)
+        removedKeys.remove(safeKey)
+        cachedSafeKeys.insert(safeKey)
+        memoryCache.setObject(img, forKey: safeKey as NSString, cost: Self.decodedByteCost(for: img))
         let url = fileURL(forSafeKey: safeKey)
         let dir = cacheDirectory
         let limit = maxDiskFiles
 
-        Task.detached(priority: .utility) {
+        diskQueue.async {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try? pngData.write(to: url, options: .atomic)
             Self.pruneDiskCacheIfNeeded(in: dir, maxFiles: limit)
@@ -67,6 +93,7 @@ final class WMImageCache: ObservableObject {
         let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let safeKey = Self.sanitizedKey(key)
+        let token = bumpGeneration(for: safeKey)
         let url = fileURL(forSafeKey: safeKey)
         let dir = cacheDirectory
         let limit = maxDiskFiles
@@ -74,13 +101,18 @@ final class WMImageCache: ObservableObject {
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let data = Data(base64Encoded: trimmed, options: .ignoreUnknownCharacters),
                   let img = UIImage(data: data) else { return }
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-            Self.pruneDiskCacheIfNeeded(in: dir, maxFiles: limit)
+            let cost = Self.decodedByteCost(for: img)
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.memoryCache.setObject(img, forKey: safeKey as NSString, cost: data.count)
+                guard let self, self.generations[safeKey] == token else { return }
+                self.removedKeys.remove(safeKey)
+                self.cachedSafeKeys.insert(safeKey)
+                self.memoryCache.setObject(img, forKey: safeKey as NSString, cost: cost)
                 self.revision &+= 1
+                self.diskQueue.async {
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try? data.write(to: url, options: .atomic)
+                    Self.pruneDiskCacheIfNeeded(in: dir, maxFiles: limit)
+                }
             }
         }
     }
@@ -94,17 +126,29 @@ final class WMImageCache: ObservableObject {
 
     func remove(forKey key: String) {
         let safeKey = Self.sanitizedKey(key)
+        _ = bumpGeneration(for: safeKey)
+        removedKeys.insert(safeKey)
+        cachedSafeKeys.remove(safeKey)
         memoryCache.removeObject(forKey: safeKey as NSString)
         let url = fileURL(forSafeKey: safeKey)
-        try? FileManager.default.removeItem(at: url)
+        diskQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
         revision &+= 1
     }
 
-    /// Removes cached disk PNGs whose keys are no longer referenced by any open window or saved preset.
+    /// Removes cached memory & disk PNGs whose keys are no longer referenced by any open window or saved preset.
     func pruneUnused(keeping activeKeys: Set<String>) {
         let safeAllowed = Set(activeKeys.map(Self.sanitizedKey))
+        let staleMemoryKeys = cachedSafeKeys.filter { !safeAllowed.contains($0) }
+        for stale in staleMemoryKeys {
+            _ = bumpGeneration(for: stale)
+            removedKeys.insert(stale)
+            cachedSafeKeys.remove(stale)
+            memoryCache.removeObject(forKey: stale as NSString)
+        }
         let dir = cacheDirectory
-        Task.detached(priority: .utility) {
+        diskQueue.async {
             guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
             for file in files where file.pathExtension == "png" {
                 let stem = file.deletingPathExtension().lastPathComponent
@@ -113,6 +157,9 @@ final class WMImageCache: ObservableObject {
                 }
             }
         }
+        if !staleMemoryKeys.isEmpty {
+            revision &+= 1
+        }
     }
 
     private func fileURL(forSafeKey safeKey: String) -> URL {
@@ -120,8 +167,10 @@ final class WMImageCache: ObservableObject {
     }
 
     private static func sanitizedKey(_ key: String) -> String {
-        let cleaned = key.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-        return cleaned.isEmpty ? "img" : cleaned
+        let cleaned = key
+            .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+            .drop(while: { $0 == "." })
+        return cleaned.isEmpty ? "img" : String(cleaned)
     }
 
     nonisolated private static func pruneDiskCacheIfNeeded(in dir: URL, maxFiles: Int) {
@@ -153,6 +202,7 @@ struct WMCachedImageView: View {
 
     var body: some View {
         let _ = cache.revision
+        let hasFallback = !(fallbackBase64?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         Group {
             if let uiImage = cache.image(forKey: cacheKey) {
                 Image(uiImage: uiImage)
@@ -164,10 +214,16 @@ struct WMCachedImageView: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(Color.white.opacity(0.06))
                     .overlay {
-                        ProgressView()
-                            .controlSize(.small)
+                        if hasFallback {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "photo")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .onAppear {
+                    .task(id: cacheKey) {
                         if let b64 = fallbackBase64, !b64.isEmpty {
                             cache.store(base64: b64, forKey: cacheKey)
                         }

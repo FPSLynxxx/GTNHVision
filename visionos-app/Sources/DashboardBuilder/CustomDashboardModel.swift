@@ -127,6 +127,16 @@ enum BlockFieldExtractor: String, CaseIterable, Codable, Identifiable {
             return false
         }
     }
+
+    /// Whether this block field tracks a stored volume/amount that supports delta rate & Runway/ETA estimation.
+    var supportsRunway: Bool {
+        switch self {
+        case .energyCharge, .fluidLevel, .storageCount:
+            return true
+        case .energyRate, .machineProgress, .machineStatus:
+            return false
+        }
+    }
 }
 
 /// Reference to an explicitly user-assigned world block (optionally targeting a specific Storage Drawer slot `0–3` and dimension).
@@ -241,23 +251,138 @@ struct RecentBlockEntry: Identifiable, Equatable, Codable {
 /// multi-stage production chains, embedded WAILA snapshots, and global telemetry inside ONE Custom GUI.
 enum DashboardDataSource: Equatable, Codable {
     case systemMetric(SystemMetricKind)
-    case worldBlock(x: Int, y: Int, z: Int, blockName: String, field: BlockFieldExtractor)
+    case worldBlock(x: Int, y: Int, z: Int, blockName: String, field: BlockFieldExtractor, dim: Int32? = nil)
     case multiBlockAggregate(blocks: [BoundBlockRef], field: BlockFieldExtractor, op: AggregateOp)
     case productionChain(stages: [ChainStageBinding])
-    case wailaSnapshot(x: Int, y: Int, z: Int, blockName: String)
+    case wailaSnapshot(x: Int, y: Int, z: Int, blockName: String, dim: Int32? = nil)
     case staticText(String)
+
+    // MARK: - SE-0295 Backward-Compatible Codable (preserves `_0` unlabeled keys & optional `dim`)
+
+    private enum CodingKeys: String, CodingKey {
+        case systemMetric
+        case worldBlock
+        case multiBlockAggregate
+        case productionChain
+        case wailaSnapshot
+        case staticText
+    }
+
+    private enum UnlabeledKeys: String, CodingKey {
+        case _0
+    }
+
+    private enum WorldBlockKeys: String, CodingKey {
+        case x, y, z, blockName, field, dim
+    }
+
+    private enum MultiBlockAggregateKeys: String, CodingKey {
+        case blocks, field, op
+    }
+
+    private enum ProductionChainKeys: String, CodingKey {
+        case stages
+    }
+
+    private enum WailaSnapshotKeys: String, CodingKey {
+        case x, y, z, blockName, dim
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard let key = container.allKeys.first, container.allKeys.count == 1 else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Expected exactly one DashboardDataSource case key"
+                )
+            )
+        }
+        switch key {
+        case .systemMetric:
+            let nested = try container.nestedContainer(keyedBy: UnlabeledKeys.self, forKey: .systemMetric)
+            self = .systemMetric(try nested.decode(SystemMetricKind.self, forKey: ._0))
+        case .worldBlock:
+            let nested = try container.nestedContainer(keyedBy: WorldBlockKeys.self, forKey: .worldBlock)
+            self = .worldBlock(
+                x: try nested.decode(Int.self, forKey: .x),
+                y: try nested.decode(Int.self, forKey: .y),
+                z: try nested.decode(Int.self, forKey: .z),
+                blockName: try nested.decode(String.self, forKey: .blockName),
+                field: try nested.decode(BlockFieldExtractor.self, forKey: .field),
+                dim: try nested.decodeIfPresent(Int32.self, forKey: .dim)
+            )
+        case .multiBlockAggregate:
+            let nested = try container.nestedContainer(keyedBy: MultiBlockAggregateKeys.self, forKey: .multiBlockAggregate)
+            self = .multiBlockAggregate(
+                blocks: try nested.decode([BoundBlockRef].self, forKey: .blocks),
+                field: try nested.decode(BlockFieldExtractor.self, forKey: .field),
+                op: try nested.decode(AggregateOp.self, forKey: .op)
+            )
+        case .productionChain:
+            let nested = try container.nestedContainer(keyedBy: ProductionChainKeys.self, forKey: .productionChain)
+            self = .productionChain(stages: try nested.decode([ChainStageBinding].self, forKey: .stages))
+        case .wailaSnapshot:
+            let nested = try container.nestedContainer(keyedBy: WailaSnapshotKeys.self, forKey: .wailaSnapshot)
+            self = .wailaSnapshot(
+                x: try nested.decode(Int.self, forKey: .x),
+                y: try nested.decode(Int.self, forKey: .y),
+                z: try nested.decode(Int.self, forKey: .z),
+                blockName: try nested.decode(String.self, forKey: .blockName),
+                dim: try nested.decodeIfPresent(Int32.self, forKey: .dim)
+            )
+        case .staticText:
+            let nested = try container.nestedContainer(keyedBy: UnlabeledKeys.self, forKey: .staticText)
+            self = .staticText(try nested.decode(String.self, forKey: ._0))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .systemMetric(let metric):
+            var nested = container.nestedContainer(keyedBy: UnlabeledKeys.self, forKey: .systemMetric)
+            try nested.encode(metric, forKey: ._0)
+        case .worldBlock(let x, let y, let z, let blockName, let field, let dim):
+            var nested = container.nestedContainer(keyedBy: WorldBlockKeys.self, forKey: .worldBlock)
+            try nested.encode(x, forKey: .x)
+            try nested.encode(y, forKey: .y)
+            try nested.encode(z, forKey: .z)
+            try nested.encode(blockName, forKey: .blockName)
+            try nested.encode(field, forKey: .field)
+            try nested.encodeIfPresent(dim, forKey: .dim)
+        case .multiBlockAggregate(let blocks, let field, let op):
+            var nested = container.nestedContainer(keyedBy: MultiBlockAggregateKeys.self, forKey: .multiBlockAggregate)
+            try nested.encode(blocks, forKey: .blocks)
+            try nested.encode(field, forKey: .field)
+            try nested.encode(op, forKey: .op)
+        case .productionChain(let stages):
+            var nested = container.nestedContainer(keyedBy: ProductionChainKeys.self, forKey: .productionChain)
+            try nested.encode(stages, forKey: .stages)
+        case .wailaSnapshot(let x, let y, let z, let blockName, let dim):
+            var nested = container.nestedContainer(keyedBy: WailaSnapshotKeys.self, forKey: .wailaSnapshot)
+            try nested.encode(x, forKey: .x)
+            try nested.encode(y, forKey: .y)
+            try nested.encode(z, forKey: .z)
+            try nested.encode(blockName, forKey: .blockName)
+            try nested.encodeIfPresent(dim, forKey: .dim)
+        case .staticText(let text):
+            var nested = container.nestedContainer(keyedBy: UnlabeledKeys.self, forKey: .staticText)
+            try nested.encode(text, forKey: ._0)
+        }
+    }
 
     var summaryLabel: String {
         switch self {
         case .systemMetric(let metric):
             return metric.displayName
-        case .worldBlock(let x, let y, let z, let blockName, let field):
+        case .worldBlock(let x, let y, let z, let blockName, let field, _):
             return "\(blockName) (\(x), \(y), \(z)) · \(field.displayName)"
         case .multiBlockAggregate(let blocks, let field, let op):
             return "\(op.displayName) of \(blocks.count) block\(blocks.count == 1 ? "" : "s") · \(field.displayName)"
         case .productionChain(let stages):
             return stages.map(\.label).joined(separator: " → ")
-        case .wailaSnapshot(let x, let y, let z, let blockName):
+        case .wailaSnapshot(let x, let y, let z, let blockName, _):
             return "WAILA PNG · \(blockName) (\(x), \(y), \(z))"
         case .staticText(let text):
             return text.isEmpty ? "Custom Label" : text
@@ -266,9 +391,9 @@ enum DashboardDataSource: Equatable, Codable {
 
     var allBoundCoordsWithDim: [(x: Int, y: Int, z: Int, dim: Int32?)] {
         switch self {
-        case .worldBlock(let x, let y, let z, _, _),
-             .wailaSnapshot(let x, let y, let z, _):
-            return [(x, y, z, nil)]
+        case .worldBlock(let x, let y, let z, _, _, let dim),
+             .wailaSnapshot(let x, let y, let z, _, let dim):
+            return [(x, y, z, dim)]
         case .multiBlockAggregate(let blocks, _, _):
             return blocks.map { ($0.x, $0.y, $0.z, $0.dim) }
         case .productionChain(let stages):
@@ -289,9 +414,21 @@ enum DashboardDataSource: Equatable, Codable {
     /// Only block sources whose extracted field produces a 0–100% fill/charge/progress ratio can evaluate threshold alarms.
     var supportsThresholdPercent: Bool {
         switch self {
-        case .worldBlock(_, _, _, _, let field),
+        case .worldBlock(_, _, _, _, let field, _),
              .multiBlockAggregate(_, let field, _):
             return field.supportsThresholdPercent
+        case .systemMetric, .productionChain, .wailaSnapshot, .staticText:
+            return false
+        }
+    }
+
+    /// Whether this source produces a runnable stored volume/amount for `.runway` widgets.
+    var supportsRunway: Bool {
+        switch self {
+        case .worldBlock(_, _, _, _, let field, _):
+            return field.supportsRunway
+        case .multiBlockAggregate(let blocks, let field, _):
+            return !blocks.isEmpty && field.supportsRunway
         case .systemMetric, .productionChain, .wailaSnapshot, .staticText:
             return false
         }

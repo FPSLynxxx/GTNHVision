@@ -31,6 +31,7 @@ final class CustomDashboardStore: ObservableObject {
     private let storageKey: String
     private var lastObservedDimension: Int32? = nil
     private var wailaThumbPollCursor: Int = 0
+    private var loadedCorruptData: Bool = false
 
     init(
         ephemeral: Bool = false,
@@ -47,10 +48,21 @@ final class CustomDashboardStore: ObservableObject {
             let starter = CustomDashboardSpec.powerGridTemplate(id: "custom-power-default")
             dashboards = [starter]
             activeDashboardId = starter.id
-            save()
+            if !loadedCorruptData {
+                save()
+            }
         } else {
             activeDashboardId = dashboards.first?.id
         }
+    }
+
+    /// Syncs the active Minecraft dimension even when no Custom Dashboard window is open,
+    /// clearing stale live caches immediately on Nether/End portal transitions.
+    func syncObservedDimension(_ dim: Int32) {
+        if let prev = lastObservedDimension, prev != dim {
+            clearLiveCaches()
+        }
+        lastObservedDimension = dim
     }
 
     func clearLiveCaches() {
@@ -94,7 +106,8 @@ final class CustomDashboardStore: ObservableObject {
         var seen = Set<String>()
         for dash in dashboards {
             for w in dash.widgets {
-                if case .wailaSnapshot(let x, let y, let z, let blockName) = w.source {
+                if case .wailaSnapshot(let x, let y, let z, let blockName, let dim) = w.source {
+                    if let d = dim, d != currentDim { continue }
                     let k = "\(x),\(y),\(z)"
                     if seen.insert(k).inserted {
                         targets.append((x, y, z, blockName))
@@ -105,11 +118,13 @@ final class CustomDashboardStore: ObservableObject {
         guard !targets.isEmpty else { return }
         let t = targets[wailaThumbPollCursor % targets.count]
         wailaThumbPollCursor &+= 1
+        let hasCachedImage = WMImageCache.shared.image(forKey: "dash_waila_\(t.x),\(t.y),\(t.z)") != nil
         bridge.sendValidateRequest(
             validateId: "dash_waila_\(t.x),\(t.y),\(t.z)",
             x: t.x, y: t.y, z: t.z,
             expectedName: t.name,
-            liveRefresh: true
+            liveRefresh: hasCachedImage,
+            dim: currentDim
         )
     }
 
@@ -142,10 +157,7 @@ final class CustomDashboardStore: ObservableObject {
 
     func recordTelemetry(_ tick: TelemetryTick, alertCount: Int) {
         if let dim = tick.dim {
-            if let prev = lastObservedDimension, prev != dim {
-                clearLiveCaches()
-            }
-            lastObservedDimension = dim
+            syncObservedDimension(dim)
         }
         for dash in dashboards {
             for widget in dash.widgets where widget.kind == .graph {
@@ -204,7 +216,9 @@ final class CustomDashboardStore: ObservableObject {
                     if widget.kind == .graph {
                         appendHistory(widgetId: widget.id, value: numeric.graphValue)
                     }
-                    appendRateSample(widgetId: widget.id, time: now, value: numeric.rawValue, capacity: numeric.capacity)
+                    if let rateVal = numeric.rateValue, let rateCap = numeric.rateCapacity {
+                        appendRateSample(widgetId: widget.id, time: now, value: rateVal, capacity: rateCap)
+                    }
                 }
             }
         }
@@ -227,7 +241,7 @@ final class CustomDashboardStore: ObservableObject {
                 nextBeacons.append(AlertBeacon(
                     x: coord.x, y: coord.y, z: coord.z,
                     severity: sev == .critical ? "fault" : "warn",
-                    kind: "dashboard_threshold",
+                    kind: "dashboard_threshold:\(widget.id.uuidString)",
                     label: widget.label,
                     detail: String(format: "%.1f%% (%@ %.0f%%)", pct, rule.comparator.symbol, rule.thresholdPercent)
                 ))
@@ -245,6 +259,9 @@ final class CustomDashboardStore: ObservableObject {
         let key = "\(result.x),\(result.y),\(result.z)"
         if let b64 = result.wailaImage, !b64.isEmpty {
             WMImageCache.shared.store(base64: b64, forKey: "dash_waila_\(key)")
+        }
+        if result.category == "validate", blockSnapshots[key] != nil {
+            return
         }
         if blockSnapshots[key] != nil || blockSnapshots.count < maxBlockSnapshots {
             blockSnapshots[key] = result.strippingWailaImage()
@@ -286,6 +303,26 @@ final class CustomDashboardStore: ObservableObject {
         if recentInspectedBlocks.count > 16 {
             recentInspectedBlocks.removeLast(recentInspectedBlocks.count - 16)
         }
+    }
+
+    private static func isUnavailableMetric(_ m: AssignedBlockMetric) -> Bool {
+        m.status == "Unloaded" || m.status == "Other Dim"
+    }
+
+    /// Shared semantic color mapping for machine status strings across single-block & aggregate widgets.
+    static func statusColor(for status: String) -> Color {
+        let low = status.lowercased()
+        if low.contains("fail") || low.contains("error") || low.contains("incomplete")
+            || low.contains("muffler") || low.contains("power loss") || low.contains("fault") {
+            return Color.red
+        }
+        if low.contains("maint") {
+            return Color.orange
+        }
+        if low.contains("run") || low.contains("active") || low.contains("charging") {
+            return Color.green
+        }
+        return Color.secondary
     }
 
     private static func inferCategory(from result: InspectResult, polled: AssignedBlockMetric?) -> RecentBlockCategory {
@@ -405,11 +442,12 @@ final class CustomDashboardStore: ObservableObject {
                 )
             }
 
-        case .worldBlock(let x, let y, let z, let blockName, let field):
+        case .worldBlock(let x, let y, let z, let blockName, let field, _):
             let key = "\(x),\(y),\(z)"
             let m = polledBlockMetrics[key]
             let snap = blockSnapshots[key]
             let displayName = (m?.name.isEmpty == false ? m!.name : nil) ?? snap?.name ?? blockName
+            let isUnavailable = m.map(Self.isUnavailableMetric) ?? false
 
             func applySingleBlockAnalytics(
                 primary: String,
@@ -437,42 +475,93 @@ final class CustomDashboardStore: ObservableObject {
                 )
             }
 
+            if isUnavailable, let unavail = m {
+                if field == .machineStatus {
+                    return applySingleBlockAnalytics(
+                        primary: unavail.status,
+                        secondary: displayName,
+                        pct: nil,
+                        defaultColor: Self.statusColor(for: unavail.status),
+                        unit: ""
+                    )
+                }
+                return applySingleBlockAnalytics(
+                    primary: "—",
+                    secondary: unavail.status,
+                    pct: nil,
+                    defaultColor: Color.secondary,
+                    unit: ""
+                )
+            }
+
+            let statusFallbackSecondary: String = {
+                if let st = m?.status, !st.isEmpty, st != "Idle", st != "Running" {
+                    return st
+                }
+                return "\(displayName) (\(x), \(y), \(z))"
+            }()
+
             switch field {
             case .energyCharge:
-                if let pct = m?.euPercent, let st = m?.euStored, let cap = m?.euCapacity {
+                if let pct = m?.euPercent {
+                    let sec: String = {
+                        if let st = m?.euStored, let cap = m?.euCapacity {
+                            return "\(st) / \(cap)"
+                        }
+                        return displayName
+                    }()
                     let col: Color = pct < 15 ? Color.red : (pct < 40 ? Color.orange : widget.accent.color)
                     return applySingleBlockAnalytics(
                         primary: String(format: "%.1f%%", pct),
-                        secondary: "\(st) / \(cap)",
+                        secondary: sec,
                         pct: pct,
                         defaultColor: col,
                         unit: "EU",
                         explicitRatePerSec: m?.euRateNum.map { $0 * 20.0 }
                     )
                 }
-                let stHint = (m?.status.isEmpty == false && m!.status != "Idle" && m!.status != "Running")
-                    ? m!.status : "\(displayName) (\(x), \(y), \(z))"
                 return applySingleBlockAnalytics(
                     primary: "—",
-                    secondary: stHint,
+                    secondary: statusFallbackSecondary,
                     pct: nil,
                     defaultColor: Color.secondary,
                     unit: ""
                 )
 
             case .energyRate:
-                let rate = (m?.euRate?.isEmpty == false ? m!.euRate! : nil) ?? snap?.euText ?? "0 EU/t"
-                let col: Color = rate.hasPrefix("-") ? Color.orange : widget.accent.color
+                if let rate = (m?.euRate?.isEmpty == false ? m!.euRate! : nil)
+                    ?? (snap?.euText.isEmpty == false ? snap!.euText : nil) {
+                    let col: Color = rate.hasPrefix("-") ? Color.orange : widget.accent.color
+                    return applySingleBlockAnalytics(
+                        primary: rate,
+                        secondary: displayName,
+                        pct: nil,
+                        defaultColor: col,
+                        unit: ""
+                    )
+                }
+                if let rateNum = m?.euRateNum {
+                    let rateStr = String(format: "%@%@ EU/t", rateNum >= 0 ? "+" : "", Self.formatCompactNumber(rateNum))
+                    let col: Color = rateNum < 0 ? Color.orange : widget.accent.color
+                    return applySingleBlockAnalytics(
+                        primary: rateStr,
+                        secondary: displayName,
+                        pct: nil,
+                        defaultColor: col,
+                        unit: ""
+                    )
+                }
                 return applySingleBlockAnalytics(
-                    primary: rate,
-                    secondary: displayName,
+                    primary: "—",
+                    secondary: statusFallbackSecondary,
                     pct: nil,
-                    defaultColor: col,
+                    defaultColor: Color.secondary,
                     unit: ""
                 )
 
             case .fluidLevel:
-                if let pct = m?.fluidPercent, let st = m?.fluidStored, let cap = m?.fluidCapacity, cap > 0 {
+                if let st = m?.fluidStored, let cap = m?.fluidCapacity, cap > 0 {
+                    let pct = m?.fluidPercent ?? min(max((Double(st) / Double(cap)) * 100.0, 0.0), 100.0)
                     let fn = (m?.fluidName?.isEmpty == false) ? m!.fluidName! : "Empty"
                     let col: Color = pct < 12 ? Color.red : (pct < 35 ? Color.orange : widget.accent.color)
                     return applySingleBlockAnalytics(
@@ -485,37 +574,45 @@ final class CustomDashboardStore: ObservableObject {
                 }
                 return applySingleBlockAnalytics(
                     primary: "—",
-                    secondary: "\(displayName) (\(x), \(y), \(z))",
+                    secondary: statusFallbackSecondary,
                     pct: nil,
                     defaultColor: Color.secondary,
                     unit: ""
                 )
 
             case .machineProgress:
-                let snapProg: Float? = (snap?.progress ?? -1) >= 0 ? snap?.progress : nil
-                let prog = max(0.0, min(1.0, Double(m?.progress ?? snapProg ?? 0.0)))
-                let pText = (m?.progressText?.isEmpty == false ? m!.progressText! : nil)
-                    ?? (snap?.progressText.isEmpty == false ? snap!.progressText : nil)
-                    ?? String(format: "%.0f%%", prog * 100.0)
+                let rawProg: Float? = m?.progress.flatMap { $0 >= 0 ? $0 : nil }
+                    ?? snap.flatMap { $0.progress >= 0 ? $0.progress : nil }
+                if let rawProg {
+                    let prog = max(0.0, min(1.0, Double(rawProg)))
+                    let pText = (m?.progressText?.isEmpty == false ? m!.progressText! : nil)
+                        ?? (snap?.progressText.isEmpty == false ? snap!.progressText : nil)
+                        ?? String(format: "%.0f%%", prog * 100.0)
+                    return applySingleBlockAnalytics(
+                        primary: pText,
+                        secondary: displayName,
+                        pct: prog * 100.0,
+                        defaultColor: widget.accent.color,
+                        unit: ""
+                    )
+                }
                 return applySingleBlockAnalytics(
-                    primary: pText,
-                    secondary: displayName,
-                    pct: prog * 100.0,
-                    defaultColor: widget.accent.color,
+                    primary: "—",
+                    secondary: statusFallbackSecondary,
+                    pct: nil,
+                    defaultColor: Color.secondary,
                     unit: ""
                 )
 
             case .machineStatus:
-                let st = (m?.status.isEmpty == false ? m!.status : nil) ?? snap?.status ?? "Standby"
-                let low = st.lowercased()
-                let col: Color = (low.contains("fail") || low.contains("error") || low.contains("incomplete") || low.contains("muffler"))
-                    ? Color.red
-                    : (low.contains("maint") ? Color.orange : (low.contains("run") ? Color.green : Color.secondary))
+                let st = (m?.status.isEmpty == false ? m!.status : nil)
+                    ?? (snap?.status.isEmpty == false ? snap!.status : nil)
+                    ?? "Standby"
                 return applySingleBlockAnalytics(
                     primary: st,
                     secondary: displayName,
                     pct: nil,
-                    defaultColor: col,
+                    defaultColor: Self.statusColor(for: st),
                     unit: ""
                 )
 
@@ -534,7 +631,7 @@ final class CustomDashboardStore: ObservableObject {
                 }
                 return applySingleBlockAnalytics(
                     primary: "—",
-                    secondary: displayName,
+                    secondary: statusFallbackSecondary,
                     pct: nil,
                     defaultColor: Color.secondary,
                     unit: ""
@@ -578,7 +675,7 @@ final class CustomDashboardStore: ObservableObject {
                 chainStages: stageReadings
             )
 
-        case .wailaSnapshot(let x, let y, let z, let blockName):
+        case .wailaSnapshot(let x, let y, let z, let blockName, _):
             let key = "\(x),\(y),\(z)"
             let snap = blockSnapshots[key]
             let validProg: Double? = snap.flatMap { $0.progress >= 0 ? min(max(Double($0.progress), 0.0), 1.0) : nil }
@@ -618,57 +715,83 @@ final class CustomDashboardStore: ObservableObject {
         var storedTotal: Double = 0
         var capTotal: Double = 0
         var rateTotal: Double = 0
+        var rateCount: Int = 0
         var values: [Double] = []
+        var storagePcts: [Double] = []
         var sampleUnit = ""
         var labelHint = ""
+        var unavailableStatus: String? = nil
 
         for ref in blocks {
             guard let m = polledBlockMetrics[ref.coordKey] else { continue }
+            if Self.isUnavailableMetric(m) {
+                if unavailableStatus == nil { unavailableStatus = m.status }
+                continue
+            }
             switch field {
             case .energyCharge:
-                let st = m.euStoredNum ?? 0
-                let cap = m.euCapacityNum ?? 0
-                if cap > 0 {
+                if let st = m.euStoredNum, let cap = m.euCapacityNum, cap > 0 {
                     storedTotal += st
                     capTotal += cap
-                    values.append((st / cap) * 100.0)
+                    values.append(m.euPercent ?? min(max((st / cap) * 100.0, 0.0), 100.0))
                 } else if let pct = m.euPercent {
-                    values.append(pct)
+                    values.append(min(max(pct, 0.0), 100.0))
                 }
-                rateTotal += (m.euRateNum ?? 0)
+                if let r = m.euRateNum {
+                    rateTotal += r
+                    rateCount += 1
+                }
                 sampleUnit = "EU"
             case .energyRate:
                 if let r = m.euRateNum {
                     values.append(r)
                     rateTotal += r
+                    rateCount += 1
                 }
                 sampleUnit = "EU/t"
             case .fluidLevel:
                 if let st = m.fluidStored, let cap = m.fluidCapacity, cap > 0 {
                     storedTotal += Double(st)
                     capTotal += Double(cap)
-                    values.append((Double(st) / Double(cap)) * 100.0)
+                    values.append(m.fluidPercent ?? min(max((Double(st) / Double(cap)) * 100.0, 0.0), 100.0))
+                    if labelHint.isEmpty, let fn = m.fluidName, !fn.isEmpty { labelHint = fn }
+                } else if let pct = m.fluidPercent {
+                    values.append(min(max(pct, 0.0), 100.0))
                     if labelHint.isEmpty, let fn = m.fluidName, !fn.isEmpty { labelHint = fn }
                 }
                 sampleUnit = "L"
             case .storageCount:
-                if let slotIdx = ref.slot, let slot = m.drawerSlots?.first(where: { $0.slot == slotIdx }) {
-                    storedTotal += Double(slot.itemCount)
-                    capTotal += Double(slot.itemCapacity)
-                    values.append(Double(slot.itemCount))
-                    if labelHint.isEmpty, !slot.itemName.isEmpty { labelHint = slot.itemName }
+                if let slotIdx = ref.slot {
+                    if let slot = m.drawerSlots?.first(where: { $0.slot == slotIdx }) {
+                        let cnt = Double(slot.itemCount)
+                        let slotCap = Double(slot.itemCapacity)
+                        storedTotal += cnt
+                        capTotal += slotCap
+                        values.append(cnt)
+                        if slotCap > 0 {
+                            storagePcts.append(min(max((cnt / slotCap) * 100.0, 0.0), 100.0))
+                        }
+                        if labelHint.isEmpty, !slot.itemName.isEmpty { labelHint = slot.itemName }
+                    }
                 } else if let cnt = m.itemCount {
-                    storedTotal += Double(cnt)
-                    capTotal += Double(m.itemCapacity ?? 0)
-                    values.append(Double(cnt))
+                    let dCnt = Double(cnt)
+                    let dCap = Double(m.itemCapacity ?? 0)
+                    storedTotal += dCnt
+                    capTotal += dCap
+                    values.append(dCnt)
+                    if dCap > 0 {
+                        storagePcts.append(min(max((dCnt / dCap) * 100.0, 0.0), 100.0))
+                    }
                     if labelHint.isEmpty, let iname = m.itemName, !iname.isEmpty { labelHint = iname }
                 }
                 sampleUnit = "items"
             case .machineProgress:
-                if let p = m.progress { values.append(Double(p) * 100.0) }
+                if let p = m.progress, p >= 0 {
+                    values.append(min(max(Double(p), 0.0), 1.0) * 100.0)
+                }
                 sampleUnit = "%"
             case .machineStatus:
-                if labelHint.isEmpty { labelHint = m.status }
+                if labelHint.isEmpty && !m.status.isEmpty { labelHint = m.status }
             }
         }
 
@@ -686,15 +809,28 @@ final class CustomDashboardStore: ObservableObject {
                     return values.max()
                 }
             }
+            if field == .storageCount && !storagePcts.isEmpty {
+                switch op {
+                case .sum:
+                    if capTotal > 0 { return min(max((storedTotal / capTotal) * 100.0, 0), 100) }
+                    return storagePcts.reduce(0, +) / Double(storagePcts.count)
+                case .average:
+                    return storagePcts.reduce(0, +) / Double(storagePcts.count)
+                case .min:
+                    return storagePcts.min()
+                case .max:
+                    return storagePcts.max()
+                }
+            }
             if capTotal > 0 { return min(max((storedTotal / capTotal) * 100.0, 0), 100) }
             return nil
         }()
 
         let alarm = pct.flatMap { p in widget.threshold.flatMap { Self.evaluateThreshold(percent: p, rule: $0) } }
-        let color: Color = alarm == .critical ? Color.red : (alarm == .warn ? Color.orange : widget.accent.color)
-        let (rateText, runwayText) = (field == .energyRate || field == .machineStatus || field == .machineProgress)
+        let explicitRate: Double? = (field == .energyCharge && rateCount > 0) ? rateTotal * 20.0 : nil
+        let (rateText, runwayText) = (field == .energyRate || field == .machineStatus || field == .machineProgress || values.isEmpty)
             ? (nil, nil)
-            : computeRateAndRunway(widgetId: widget.id, unit: sampleUnit, explicitRatePerSec: field == .energyCharge ? rateTotal * 20.0 : nil)
+            : computeRateAndRunway(widgetId: widget.id, unit: sampleUnit, explicitRatePerSec: explicitRate)
 
         let primary: String
         let secondary: String
@@ -703,18 +839,23 @@ final class CustomDashboardStore: ObservableObject {
             primary = pct.map { String(format: "%.1f%%", $0) } ?? "—"
             secondary = capTotal > 0
                 ? "\(Self.formatCompactNumber(storedTotal)) / \(Self.formatCompactNumber(capTotal)) EU (\(blocks.count))"
-                : "\(blocks.count) power blocks"
+                : (unavailableStatus ?? "\(blocks.count) power blocks")
         case .energyRate:
-            let aggVal: Double = {
-                switch op {
-                case .sum: return values.reduce(0, +)
-                case .average: return values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
-                case .min: return values.min() ?? 0
-                case .max: return values.max() ?? 0
-                }
-            }()
-            primary = String(format: "%@%@ EU/t", aggVal >= 0 ? "+" : "", Self.formatCompactNumber(aggVal))
-            secondary = "\(op.displayName) across \(blocks.count) blocks"
+            if values.isEmpty {
+                primary = "—"
+                secondary = unavailableStatus ?? "\(op.displayName) across \(blocks.count) blocks"
+            } else {
+                let aggVal: Double = {
+                    switch op {
+                    case .sum: return values.reduce(0, +)
+                    case .average: return values.reduce(0, +) / Double(values.count)
+                    case .min: return values.min() ?? 0
+                    case .max: return values.max() ?? 0
+                    }
+                }()
+                primary = String(format: "%@%@ EU/t", aggVal >= 0 ? "+" : "", Self.formatCompactNumber(aggVal))
+                secondary = "\(op.displayName) across \(blocks.count) blocks"
+            }
         case .fluidLevel:
             primary = pct.map { String(format: "%.1f%%", $0) } ?? "—"
             let fn = labelHint.isEmpty ? "Fluid" : labelHint
@@ -722,31 +863,47 @@ final class CustomDashboardStore: ObservableObject {
             let safeCap = capTotal.isFinite ? Int64(min(max(capTotal, 0), 9.0e18)) : 0
             secondary = capTotal > 0
                 ? "\(Self.formatCompactLiters(safeStored)) / \(Self.formatCompactLiters(safeCap)) \(fn)"
-                : "\(blocks.count) tanks"
+                : (unavailableStatus ?? "\(blocks.count) tanks")
         case .storageCount:
-            let aggVal: Double = {
-                switch op {
-                case .sum: return storedTotal
-                case .average: return values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
-                case .min: return values.min() ?? 0
-                case .max: return values.max() ?? 0
-                }
-            }()
-            primary = Self.formatCompactNumber(aggVal)
-            let nameStr = labelHint.isEmpty ? "Items" : labelHint
-            secondary = capTotal > 0 ? "\(nameStr) · max \(Self.formatCompactNumber(capTotal))" : nameStr
+            if values.isEmpty {
+                primary = "—"
+                secondary = unavailableStatus ?? (labelHint.isEmpty ? "Items" : labelHint)
+            } else {
+                let aggVal: Double = {
+                    switch op {
+                    case .sum: return values.reduce(0, +)
+                    case .average: return values.reduce(0, +) / Double(values.count)
+                    case .min: return values.min() ?? 0
+                    case .max: return values.max() ?? 0
+                    }
+                }()
+                primary = Self.formatCompactNumber(aggVal)
+                let nameStr = labelHint.isEmpty ? "Items" : labelHint
+                secondary = capTotal > 0 ? "\(nameStr) · max \(Self.formatCompactNumber(capTotal))" : nameStr
+            }
         case .machineProgress:
             primary = pct.map { String(format: "%.0f%%", $0) } ?? "—"
-            secondary = "\(blocks.count) machines"
+            secondary = unavailableStatus ?? "\(blocks.count) machines"
         case .machineStatus:
-            primary = labelHint.isEmpty ? "Standby" : labelHint
+            primary = !labelHint.isEmpty ? labelHint : (unavailableStatus ?? "Standby")
             secondary = "\(blocks.count) blocks"
         }
+
+        let baseColor: Color = {
+            if field == .machineStatus {
+                return Self.statusColor(for: primary)
+            }
+            if values.isEmpty && pct == nil {
+                return Color.secondary
+            }
+            return widget.accent.color
+        }()
+        let color: Color = alarm == .critical ? Color.red : (alarm == .warn ? Color.orange : baseColor)
 
         return DashboardWidgetReading(
             primaryText: widget.kind == .runway ? (runwayText ?? primary) : primary,
             secondaryText: secondary,
-            progressRatio: pct.map { $0 / 100.0 },
+            progressRatio: pct.map { min(max($0 / 100.0, 0.0), 1.0) },
             accentColor: color,
             history: history,
             boundCoords: firstCoord,
@@ -756,58 +913,124 @@ final class CustomDashboardStore: ObservableObject {
         )
     }
 
-    private func extractNumericSample(for widget: DashboardWidget) -> (graphValue: Double, rawValue: Double, capacity: Double, percent: Double?)? {
+    private func extractNumericSample(for widget: DashboardWidget) -> (graphValue: Double, rateValue: Double?, rateCapacity: Double?, percent: Double?)? {
         switch widget.source {
-        case .worldBlock(let x, let y, let z, _, let field):
-            guard let m = polledBlockMetrics["\(x),\(y),\(z)"] else { return nil }
+        case .worldBlock(let x, let y, let z, _, let field, _):
+            guard let m = polledBlockMetrics["\(x),\(y),\(z)"],
+                  !Self.isUnavailableMetric(m) else { return nil }
             switch field {
             case .energyCharge:
-                let p = m.euPercent ?? 0
-                return (p, m.euStoredNum ?? p, m.euCapacityNum ?? 100, m.euPercent)
+                if let st = m.euStoredNum, let cap = m.euCapacityNum, cap > 0 {
+                    let p = m.euPercent ?? min(max((st / cap) * 100.0, 0.0), 100.0)
+                    return (p, st, cap, p)
+                }
+                if let p = m.euPercent {
+                    let clamped = min(max(p, 0.0), 100.0)
+                    return (clamped, nil, nil, clamped)
+                }
+                return nil
             case .energyRate:
-                let r = m.euRateNum ?? 0
-                return (r, r, 0, nil)
+                guard let r = m.euRateNum else { return nil }
+                return (r, nil, nil, nil)
             case .fluidLevel:
-                let p = m.fluidPercent ?? 0
-                return (p, Double(m.fluidStored ?? 0), Double(m.fluidCapacity ?? 0), m.fluidPercent)
+                if let st = m.fluidStored, let cap = m.fluidCapacity, cap > 0 {
+                    let p = m.fluidPercent ?? min(max((Double(st) / Double(cap)) * 100.0, 0.0), 100.0)
+                    return (p, Double(st), Double(cap), p)
+                }
+                if let p = m.fluidPercent {
+                    let clamped = min(max(p, 0.0), 100.0)
+                    return (clamped, nil, nil, clamped)
+                }
+                return nil
             case .machineProgress:
-                let p = Double(m.progress ?? 0) * 100.0
-                return (p, p, 100, p)
+                guard let rawP = m.progress, rawP >= 0 else { return nil }
+                let p = min(max(Double(rawP), 0.0), 1.0) * 100.0
+                return (p, nil, nil, p)
             case .storageCount:
-                let c = Double(m.itemCount ?? 0)
+                guard let cnt = m.itemCount else { return nil }
+                let c = Double(cnt)
                 let cap = Double(m.itemCapacity ?? 0)
-                return (c, c, cap, cap > 0 ? (c / cap) * 100.0 : nil)
+                let pct: Double? = cap > 0 ? min(max((c / cap) * 100.0, 0.0), 100.0) : nil
+                return (c, c, cap, pct)
             case .machineStatus:
                 return nil
             }
         case .multiBlockAggregate(let blocks, let field, let op):
             var st: Double = 0, cap: Double = 0
             var pcts: [Double] = []
+            var rawValues: [Double] = []
+            var hasExactStoredCap = false
             for b in blocks {
-                guard let m = polledBlockMetrics[b.coordKey] else { continue }
+                guard let m = polledBlockMetrics[b.coordKey],
+                      !Self.isUnavailableMetric(m) else { continue }
                 switch field {
                 case .energyCharge:
-                    st += (m.euStoredNum ?? 0); cap += (m.euCapacityNum ?? 0)
-                    if let p = m.euPercent { pcts.append(p) }
+                    if let s = m.euStoredNum, let c = m.euCapacityNum, c > 0 {
+                        st += s
+                        cap += c
+                        hasExactStoredCap = true
+                        pcts.append(m.euPercent ?? min(max((s / c) * 100.0, 0.0), 100.0))
+                    } else if let p = m.euPercent {
+                        pcts.append(min(max(p, 0.0), 100.0))
+                    }
                 case .energyRate:
-                    st += (m.euRateNum ?? 0)
+                    if let r = m.euRateNum {
+                        rawValues.append(r)
+                    }
                 case .fluidLevel:
-                    st += Double(m.fluidStored ?? 0); cap += Double(m.fluidCapacity ?? 0)
-                    if let p = m.fluidPercent { pcts.append(p) }
+                    if let s = m.fluidStored, let c = m.fluidCapacity, c > 0 {
+                        st += Double(s)
+                        cap += Double(c)
+                        hasExactStoredCap = true
+                        pcts.append(m.fluidPercent ?? min(max((Double(s) / Double(c)) * 100.0, 0.0), 100.0))
+                    } else if let p = m.fluidPercent {
+                        pcts.append(min(max(p, 0.0), 100.0))
+                    }
                 case .storageCount:
-                    if let s = b.slot, let ds = m.drawerSlots?.first(where: { $0.slot == s }) {
-                        st += Double(ds.itemCount); cap += Double(ds.itemCapacity)
-                        if ds.itemCapacity > 0 { pcts.append((Double(ds.itemCount) / Double(ds.itemCapacity)) * 100.0) }
-                    } else {
-                        st += Double(m.itemCount ?? 0); cap += Double(m.itemCapacity ?? 0)
-                        if let c = m.itemCapacity, c > 0 { pcts.append((Double(m.itemCount ?? 0) / Double(c)) * 100.0) }
+                    if let s = b.slot {
+                        if let ds = m.drawerSlots?.first(where: { $0.slot == s }) {
+                            let cnt = Double(ds.itemCount)
+                            let slotCap = Double(ds.itemCapacity)
+                            st += cnt
+                            cap += slotCap
+                            hasExactStoredCap = true
+                            rawValues.append(cnt)
+                            if slotCap > 0 {
+                                pcts.append(min(max((cnt / slotCap) * 100.0, 0.0), 100.0))
+                            }
+                        }
+                    } else if let cnt = m.itemCount {
+                        let dCnt = Double(cnt)
+                        let dCap = Double(m.itemCapacity ?? 0)
+                        st += dCnt
+                        cap += dCap
+                        hasExactStoredCap = true
+                        rawValues.append(dCnt)
+                        if dCap > 0 {
+                            pcts.append(min(max((dCnt / dCap) * 100.0, 0.0), 100.0))
+                        }
                     }
                 case .machineProgress:
-                    let p = max(0.0, Double(m.progress ?? 0)) * 100.0
-                    st += p; cap += 100.0; pcts.append(p)
-                case .machineStatus: break
+                    if let rawP = m.progress, rawP >= 0 {
+                        let p = min(max(Double(rawP), 0.0), 1.0) * 100.0
+                        pcts.append(p)
+                    }
+                case .machineStatus:
+                    break
                 }
             }
+            guard !pcts.isEmpty || !rawValues.isEmpty || hasExactStoredCap else {
+                return nil
+            }
+            let aggRaw: Double? = {
+                guard !rawValues.isEmpty else { return nil }
+                switch op {
+                case .sum: return rawValues.reduce(0, +)
+                case .average: return rawValues.reduce(0, +) / Double(rawValues.count)
+                case .min: return rawValues.min()
+                case .max: return rawValues.max()
+                }
+            }()
             let pct: Double? = {
                 if !pcts.isEmpty {
                     switch op {
@@ -817,9 +1040,24 @@ final class CustomDashboardStore: ObservableObject {
                     case .max: return pcts.max()
                     }
                 }
-                return cap > 0 ? min(max((st / cap) * 100.0, 0), 100) : nil
+                return (hasExactStoredCap && cap > 0) ? min(max((st / cap) * 100.0, 0), 100) : nil
             }()
-            return (pct ?? st, st, cap, pct)
+            switch field {
+            case .energyRate:
+                guard let v = aggRaw else { return nil }
+                return (v, nil, nil, nil)
+            case .storageCount:
+                guard let v = aggRaw else { return nil }
+                return (v, hasExactStoredCap ? st : nil, hasExactStoredCap ? cap : nil, pct)
+            case .energyCharge, .fluidLevel:
+                guard let p = pct else { return nil }
+                return (p, hasExactStoredCap ? st : nil, hasExactStoredCap ? cap : nil, p)
+            case .machineProgress:
+                guard let p = pct else { return nil }
+                return (p, nil, nil, p)
+            case .machineStatus:
+                return nil
+            }
         default:
             return nil
         }
@@ -837,7 +1075,7 @@ final class CustomDashboardStore: ObservableObject {
         let ratePerSec: Double
         let latestVal = samples.last?.value ?? 0
         let latestCap = samples.last?.capacity ?? 0
-        if let exp = explicitRatePerSec, abs(exp) > 0.1 {
+        if let exp = explicitRatePerSec, exp.isFinite {
             ratePerSec = exp
         } else if let first = samples.first, let last = samples.last {
             let dt = last.time.timeIntervalSince(first.time)
@@ -846,7 +1084,7 @@ final class CustomDashboardStore: ObservableObject {
         } else {
             return (nil, nil)
         }
-        guard abs(ratePerSec) > 0.05 else { return ("0 \(unit)/s", "Steady") }
+        guard abs(ratePerSec) >= 0.5 else { return ("0 \(unit)/s", "Steady") }
         let sign = ratePerSec >= 0 ? "+" : ""
         let rateStr = "\(sign)\(Self.formatCompactNumber(ratePerSec)) \(unit)/s"
         if ratePerSec < 0 && latestVal > 0 {
@@ -1021,10 +1259,14 @@ final class CustomDashboardStore: ObservableObject {
     }
 
     private func load() {
-        guard let data = defaults.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode([CustomDashboardSpec].self, from: data) else {
+        guard let data = defaults.data(forKey: storageKey) else {
             return
         }
-        dashboards = decoded
+        do {
+            dashboards = try JSONDecoder().decode([CustomDashboardSpec].self, from: data)
+        } catch {
+            loadedCorruptData = true
+            defaults.set(data, forKey: "\(storageKey).corruptBackup")
+        }
     }
 }

@@ -215,12 +215,12 @@ final class SceneManagerLogicTests: XCTestCase {
         XCTAssertEqual(sm.effectiveWeather, .storm)
         XCTAssertTrue(sm.isRainHazardActive)
 
-        // Non-Overworld dimensions force clear weather (unless manual override set)
+        // Non-Overworld dimensions force clear weather even if a manual override is set (P1-3.7)
         sm.currentDimension = -1
         XCTAssertEqual(sm.effectiveWeather, .clear)
         XCTAssertFalse(sm.isRainHazardActive)
         sm.manualWeatherOverride = .storm
-        XCTAssertEqual(sm.effectiveWeather, .storm)
+        XCTAssertEqual(sm.effectiveWeather, .clear)
         XCTAssertFalse(sm.isRainHazardActive) // Still false in Nether!
 
         // Pollution tiers
@@ -328,5 +328,150 @@ final class SceneManagerLogicTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(sm.dioramaOffset.x - base.x), 0.451)
         XCTAssertLessThanOrEqual(abs(sm.dioramaOffset.y - base.y), 0.251)
         XCTAssertLessThanOrEqual(abs(sm.dioramaOffset.z - base.z), 0.251)
+    }
+
+    // MARK: - 6. Regression Tests (Nether/End Weather & Sun, Immersive Snap & Dim Switch, DH Gate, ControlHub Refcount)
+
+    func testNetherEndAndSpaceWeatherAndStaticSunLightingIgnoreManualOverride() {
+        let sm = SceneManager()
+        sm.rainStrength = 1.0
+        sm.thunderStrength = 1.0
+        sm.manualWeatherOverride = .storm
+
+        for dim in [Int32(-1), Int32(1), Int32(-28)] {
+            sm.currentDimension = dim
+            XCTAssertEqual(sm.effectiveWeather, .clear, "dim=\(dim) must ignore manual storm override")
+            XCTAssertFalse(sm.isRainHazardActive, "dim=\(dim) must never report rain hazard")
+
+            sm.selectTimePreset(.day)
+            let dayLight = sm.computeSunLighting(distance: 100)
+            sm.selectTimePreset(.night)
+            let nightLight = sm.computeSunLighting(distance: 100)
+
+            XCTAssertEqual(dayLight.intensity, nightLight.intensity, accuracy: 0.001, "dim=\(dim) sun intensity must be static")
+            XCTAssertEqual(dayLight.fillIntensity, nightLight.fillIntensity, accuracy: 0.001, "dim=\(dim) fill intensity must be static")
+            XCTAssertEqual(dayLight.pos.x, nightLight.pos.x, accuracy: 0.001)
+            XCTAssertEqual(dayLight.pos.y, nightLight.pos.y, accuracy: 0.001)
+            XCTAssertEqual(dayLight.pos.z, nightLight.pos.z, accuracy: 0.001)
+            XCTAssertLessThan(dayLight.intensity, 1500.0, "dim=\(dim) must never flash storm lightning")
+        }
+
+        // Personal Dim / Twilight Forest (dim > 1) still retains solar cycling while forcing clear weather
+        sm.currentDimension = 7
+        XCTAssertEqual(sm.effectiveWeather, .clear)
+        sm.selectTimePreset(.day)
+        let modDay = sm.computeSunLighting(distance: 100)
+        sm.selectTimePreset(.night)
+        let modNight = sm.computeSunLighting(distance: 100)
+        XCTAssertGreaterThan(modDay.intensity, modNight.intensity)
+    }
+
+    func testSnapImmersiveToPlayerBeforeBeaconAfterDimSwitchAndScaleFactor() {
+        let sm = SceneManager()
+        sm.isImmersiveOpen = true
+        sm.isMixedTabletopMode = false
+        sm.mixedSpaceScale = 1.0
+        sm.mixedSpaceTargetScale = 1.0
+        sm.resetWorldOriginLock()
+        sm.handleDimensionUpdate(dim: 0, name: "Overworld", origin: SIMD3<Float>(5000, 64, -3000))
+
+        // Before first player beacon: local offset must be .zero (NOT -worldOrigin = (-5000, -64, 3000)!)
+        sm.snapImmersiveToPlayer()
+        XCTAssertEqual(sm.immersiveTargetFlyOffset.x, 0.0, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveTargetFlyOffset.y, -0.1, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveTargetFlyOffset.z, -2.5, accuracy: 0.001)
+
+        // With player beacon at +10, +2, -4 from origin at intermediate scale 0.5 (>= 0.35 threshold)
+        sm.updatePlayerBeacon(x: 5010, y: 66, z: -3004, yawDeg: 45, lookBlock: nil)
+        sm.mixedSpaceTargetScale = 0.5
+        sm.snapImmersiveToPlayer()
+        XCTAssertEqual(sm.immersiveTargetFlyOffset.x, -5.0, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveTargetFlyOffset.y, -1.1, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveTargetFlyOffset.z, -0.5, accuracy: 0.001)
+
+        // Dimension switch while in 1:1 Immersive clears manualWeatherOverride and snaps fly offset + container transform immediately
+        sm.manualWeatherOverride = .rain
+        sm.mixedSpaceScale = 1.0
+        sm.mixedSpaceTargetScale = 1.0
+        sm.immersiveYawRadians = 1.2
+        sm.immersiveFlyOffset = SIMD3<Float>(999, 50, -888)
+        sm.handleDimensionUpdate(dim: -1, name: "Nether", origin: SIMD3<Float>(100, 40, 200))
+
+        XCTAssertNil(sm.manualWeatherOverride)
+        XCTAssertEqual(sm.immersiveTargetYawRadians, 0.0, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveYawRadians, 0.0, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveFlyOffset.x, 0.0, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveFlyOffset.y, -0.1, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveFlyOffset.z, -2.5, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveContainer.transform.translation.x, 0.0, accuracy: 0.001)
+        XCTAssertEqual(sm.immersiveContainer.transform.translation.z, -2.5, accuracy: 0.001)
+
+        // setBaseAnchorHere uses latestHeadWorldPos at 1:1 scale (>= mixedTabletopScaleThreshold)
+        sm.latestHeadWorldPos = SIMD3<Float>(3.2, 1.7, -0.5)
+        sm.setBaseAnchorHere()
+        // local = (3.2 - 0, 1.7 - (-0.1), -0.5 - (-2.5)) = (3.2, 1.8, 2.0) -> world = (103.2, 41.8, 202.0)
+        XCTAssertEqual(sm.baseAnchorCoord, SIMD3<Int32>(103, 41, 202))
+    }
+
+    func testShouldEnableDhLodRespectsMixedTabletopAndXRay() {
+        let sm = SceneManager()
+        sm.dhLodEnabled = true
+        sm.xrayFilter = .off
+
+        // Tabletop (not immersive) -> false
+        sm.isImmersiveOpen = false
+        sm.isMixedTabletopMode = false
+        XCTAssertFalse(sm.shouldEnableDhLod)
+
+        // Immersive Mixed Tabletop -> false
+        sm.isImmersiveOpen = true
+        sm.isMixedTabletopMode = true
+        XCTAssertFalse(sm.shouldEnableDhLod)
+
+        // Full 1:1 Immersive -> true
+        sm.isMixedTabletopMode = false
+        XCTAssertTrue(sm.shouldEnableDhLod)
+
+        // X-Ray active -> false
+        sm.xrayFilter = .euPower
+        XCTAssertFalse(sm.shouldEnableDhLod)
+        sm.xrayFilter = .off
+        XCTAssertTrue(sm.shouldEnableDhLod)
+
+        // DH disabled -> false
+        sm.dhLodEnabled = false
+        XCTAssertFalse(sm.shouldEnableDhLod)
+    }
+
+    func testControlHubRefcountingAndOpenRequestFlags() {
+        let sm = SceneManager()
+        XCTAssertFalse(sm.isCompanionWindowOpen)
+        XCTAssertFalse(sm.isControlHubOpenRequested)
+        XCTAssertFalse(sm.isTabletopOpenRequested)
+
+        sm.markControlHubOpenRequested()
+        XCTAssertTrue(sm.isControlHubOpenRequested)
+
+        // First appear marks open and clears request guard
+        sm.controlHubDidAppear()
+        XCTAssertTrue(sm.isCompanionWindowOpen)
+        XCTAssertFalse(sm.isControlHubOpenRequested)
+
+        // Overlapping 2nd appear (dismiss+reopen race) -> 1st disappear MUST keep open == true
+        sm.controlHubDidAppear()
+        sm.controlHubDidDisappear()
+        XCTAssertTrue(sm.isCompanionWindowOpen)
+
+        // Final disappear closes cleanly; extra disappear clamps at 0
+        sm.controlHubDidDisappear()
+        XCTAssertFalse(sm.isCompanionWindowOpen)
+        sm.controlHubDidDisappear()
+        XCTAssertFalse(sm.isCompanionWindowOpen)
+
+        // Tabletop open request clears automatically when Tabletop opens
+        sm.markTabletopOpenRequested()
+        XCTAssertTrue(sm.isTabletopOpenRequested)
+        sm.isTabletopOpen = true
+        XCTAssertFalse(sm.isTabletopOpenRequested)
     }
 }

@@ -4,6 +4,29 @@ import simd
 
 final class GTNHVisionTests: XCTestCase {
 
+    private var savedGtnhDefaults: [String: Any] = [:]
+
+    override func setUp() {
+        super.setUp()
+        let ud = UserDefaults.standard
+        savedGtnhDefaults = [:]
+        for (key, value) in ud.dictionaryRepresentation() where key.hasPrefix("gtnh.") {
+            savedGtnhDefaults[key] = value
+            ud.removeObject(forKey: key)
+        }
+    }
+
+    override func tearDown() {
+        let ud = UserDefaults.standard
+        for key in ud.dictionaryRepresentation().keys where key.hasPrefix("gtnh.") {
+            ud.removeObject(forKey: key)
+        }
+        for (key, value) in savedGtnhDefaults {
+            ud.set(value, forKey: key)
+        }
+        super.tearDown()
+    }
+
     // MARK: - 1. WireProtocol Binary Codec & Color Quantization
 
     func testCameraFocusAndInspectEncodingRoundTrip() {

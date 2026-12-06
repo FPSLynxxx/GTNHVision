@@ -190,4 +190,22 @@ public class DistantHorizonsMathTest {
             engine.shutdown();
         }
     }
+
+    @Test
+    public void testWaterSkirtFaceFlagsAndPostShutdownSafety() {
+        // P1-1.11: Water side skirts carry bit 0x80 for all 4 cardinal side faces (2, 3, 4, 5)
+        for (int face = 2; face <= 5; face++) {
+            assertEquals(face, DistantHorizonsLodEngine.encodeSkirtFaceFlags(face, false));
+            assertEquals(face | 0x80, DistantHorizonsLodEngine.encodeSkirtFaceFlags(face, true));
+        }
+
+        // P1-1.5: Calls after shutdown() must never throw RejectedExecutionException
+        DistantHorizonsLodEngine engine = new DistantHorizonsLodEngine();
+        engine.shutdown();
+        engine.setDhConfig(2, 1, null);
+        engine.onDimensionChanged(null);
+        engine.onAllClientsDisconnected();
+        engine.replayCachedTilesToNewClients(null, 0L);
+        engine.sendBlockAtlasToNewClients(null, 0L);
+    }
 }

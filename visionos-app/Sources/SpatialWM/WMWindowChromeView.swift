@@ -73,6 +73,7 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
     let onCyclePresentation: () -> Void
     var onCollapseToStatusBar: (() -> Void)? = nil
     var onPinIn3DWorld: (() -> Void)? = nil
+    var worldPinTargetLabel: String? = nil
     var onRestoreFromStatusBar: (() -> Void)? = nil
     let onMinimize: () -> Void
     let onClose: () -> Void
@@ -156,6 +157,9 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                         .font(.body.weight(.medium))
                         .frame(minWidth: 120, maxWidth: 200)
                         .focused($nameFieldFocused)
+                        .onAppear {
+                            Task { @MainActor in nameFieldFocused = true }
+                        }
                         .onSubmit {
                             onRename(draftName)
                             isEditingName = false
@@ -207,17 +211,17 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
                                 .background(.thinMaterial, in: Capsule())
+                        } else if isResizing {
+                            Label("Resizing", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
                         } else if let grp = lockGroup {
                             Text(grp.name)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(grp.color.swiftUIColor)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.thinMaterial, in: Capsule())
-                        } else if isResizing {
-                            Text("\(Int(round(window.userScale * 100)))%")
-                                .font(.callout.monospacedDigit().weight(.bold))
-                                .foregroundStyle(Color.accentColor)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
                                 .background(.thinMaterial, in: Capsule())
@@ -269,7 +273,6 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
             Button {
                 draftName = window.customName ?? window.title
                 isEditingName = true
-                nameFieldFocused = true
             } label: {
                 Label("Rename Window", systemImage: "pencil")
             }
@@ -286,7 +289,10 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                 }
                 if let onPinIn3DWorld, window.kind != .tabletop {
                     Button(action: onPinIn3DWorld) {
-                        Label("Pin in 3D World", systemImage: "mappin.and.ellipse")
+                        Label(
+                            worldPinTargetLabel.map { "Pin in 3D World (\($0))" } ?? "Pin in 3D World",
+                            systemImage: "mappin.and.ellipse"
+                        )
                     }
                 }
             } else {

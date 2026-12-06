@@ -9,10 +9,12 @@ import simd
 /// and dirty-flag caches NEVER invalidate `ImmersiveWorldView.body` or trigger SwiftUI state-in-update UB!
 @MainActor
 private final class ImmersiveRenderState {
+    let instanceId = UUID()
     var activeWindowDragId: String? = nil
     var activeWindowResizeId: String? = nil
     var windowDragStartInWorkspace: SIMD3<Float>? = nil
     var isDraggingDockWorkspace: Bool = false
+    var isIgnoringChromeDrag: Bool = false
     var dockDragStartWorkspacePos: SIMD3<Float>? = nil
     var dockDragStartSceneLoc: SIMD3<Float>? = nil
     var isDraggingFrontPill: Bool = false
@@ -20,11 +22,14 @@ private final class ImmersiveRenderState {
     var frontPillGrabEntity: ModelEntity? = nil
     var gestureTarget = Entity()
     var lastDragTranslation: SIMD3<Float>? = nil
+    var usedTwoHandDuringDrag: Bool = false
     var isRotatingWorld: Bool = false
     var lastRotateAngle: Float? = nil
     var isMagnifyingWorld: Bool = false
     var lastMagnification: Float? = nil
     var magnifyPivotWorld: SIMD3<Float> = SIMD3<Float>(0, 1.15, -1.15)
+    var reduceMotion: Bool = false
+    var lastAppliedMixedTabletopMode: Bool? = nil
     var frameSub: EventSubscription? = nil
     var skyDome: ModelEntity? = nil
     var skyLoadTask: Task<Void, Never>? = nil
@@ -72,6 +77,7 @@ struct ImmersiveWorldView: View {
 
     var body: some View {
         RealityView { content, attachments in
+            rs.reduceMotion = reduceMotion
             // 1. 360-degree Procedural Sky Dome (defaults ON for Skybox + native visionOS topmost Companion compositing!)
             // NOTE: NEVER attach ModelSortGroup(.planarUIAlwaysBehind) to world/sky meshes — it disables hardware Early-Z!
             let dome = SkyDomeBuilder.makeSkyDomeEntity()
@@ -94,6 +100,7 @@ struct ImmersiveWorldView: View {
                 sceneManager.snapImmersiveToPlayer()
                 sceneManager.immersiveFlyOffset = sceneManager.immersiveTargetFlyOffset
                 sceneManager.immersiveYawRadians = sceneManager.immersiveTargetYawRadians
+                rs.lastAppliedMixedTabletopMode = false
                 Task { @MainActor in
                     sceneManager.isMixedTabletopMode = false
                 }
@@ -178,7 +185,9 @@ struct ImmersiveWorldView: View {
                     )
                     transformDirty = true
                 }
-                let yawDiff = sceneManager.immersiveTargetYawRadians - sceneManager.immersiveYawRadians
+                var yawDiff = sceneManager.immersiveTargetYawRadians - sceneManager.immersiveYawRadians
+                while yawDiff > .pi { yawDiff -= 2 * .pi }
+                while yawDiff < -.pi { yawDiff += 2 * .pi }
                 if abs(yawDiff) > 0.0005 {
                     sceneManager.immersiveYawRadians += yawDiff * moveAlpha
                     transformDirty = true
@@ -187,9 +196,14 @@ struct ImmersiveWorldView: View {
                 if abs(scaleDiff) > 0.0002 {
                     sceneManager.mixedSpaceScale += scaleDiff * moveAlpha
                     transformDirty = true
-                    let nowTabletop = sceneManager.mixedSpaceScale < 0.36
-                    if sceneManager.isMixedTabletopMode != nowTabletop {
-                        sceneManager.isMixedTabletopMode = nowTabletop
+                    let nowTabletop = sceneManager.mixedSpaceScale < SceneManager.mixedTabletopScaleThreshold
+                    if rs.lastAppliedMixedTabletopMode != nowTabletop {
+                        rs.lastAppliedMixedTabletopMode = nowTabletop
+                        Task { @MainActor in
+                            if sceneManager.isMixedTabletopMode != nowTabletop {
+                                sceneManager.isMixedTabletopMode = nowTabletop
+                            }
+                        }
                     }
                 }
                 if transformDirty {
@@ -208,6 +222,7 @@ struct ImmersiveWorldView: View {
                     let hPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
                     headWorldPos = hPos
                     rs.latestHeadWorldPos = hPos
+                    sceneManager.latestHeadWorldPos = hPos
                     let rawFwd = SIMD3<Float>(-m.columns.2.x, 0, -m.columns.2.z)
                     if simd_length(rawFwd) > 0.001 {
                         let fwd = simd_normalize(rawFwd)
@@ -238,7 +253,7 @@ struct ImmersiveWorldView: View {
                     headWorldPos: headWorldPos,
                     worldOffset: sceneManager.immersiveFlyOffset,
                     sceneManager: sceneManager,
-                    reduceMotion: reduceMotion
+                    reduceMotion: rs.reduceMotion
                 )
                 sceneManager.stepWorldAnimations(dt: dt)
 
@@ -261,6 +276,7 @@ struct ImmersiveWorldView: View {
                 )
             }
         } update: { _, attachments in
+            rs.reduceMotion = reduceMotion
             mountFrontPill(attachments: attachments)
             windowRig.sync(
                 store: wm,
@@ -298,8 +314,16 @@ struct ImmersiveWorldView: View {
                 : .progressive(0.0...1.0, initialAmount: 1.0)
             applySkyAndSun(force: true)
         }
+        .onChange(of: sceneManager.isMixedTabletopMode) { _, _ in
+            if sceneManager.isImmersiveOpen && bridge.isConnected {
+                bridge.sendActiveCameraFocus()
+            }
+        }
         .onAppear {
+            sceneManager.activeImmersiveId = rs.instanceId
             sceneManager.isImmersiveOpen = true
+            rs.lastAppliedMixedTabletopMode = false
+            sceneManager.isMixedTabletopMode = false
             immersionStyle = sceneManager.usePassthrough
                 ? .mixed
                 : .progressive(0.0...1.0, initialAmount: 1.0)
@@ -310,18 +334,18 @@ struct ImmersiveWorldView: View {
                 }
             }
             wm.onSummonControlHub = {
-                if sceneManager.isCompanionWindowOpen {
+                guard !sceneManager.isControlHubOpenRequested else { return }
+                let wasOpen = sceneManager.isCompanionWindowOpen
+                sceneManager.markControlHubOpenRequested()
+                if wasOpen {
                     // Dismiss & reopen so ControlHub spawns cleanly right in front of your current gaze!
                     dismissWindow(id: "ControlHub")
-                    sceneManager.isCompanionWindowOpen = false
-                }
-                if !sceneManager.isControlHubOpenRequested {
-                    sceneManager.isControlHubOpenRequested = true
-                    openWindow(id: "ControlHub")
                     Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.5))
-                        if !sceneManager.isCompanionWindowOpen { sceneManager.isControlHubOpenRequested = false }
+                        try? await Task.sleep(for: .milliseconds(150))
+                        openWindow(id: "ControlHub")
                     }
+                } else {
+                    openWindow(id: "ControlHub")
                 }
             }
             wm.onExitImmersiveToTabletop = {
@@ -330,8 +354,8 @@ struct ImmersiveWorldView: View {
                 Task { @MainActor in
                     defer { sceneManager.isTransitioningSpace = false }
                     sceneManager.isIntentionalImmersiveDismiss = true
-                    if !sceneManager.isTabletopOpen {
-                        sceneManager.isTabletopOpen = true
+                    if !sceneManager.isTabletopOpen && !sceneManager.isTabletopOpenRequested {
+                        sceneManager.markTabletopOpenRequested()
                         openWindow(id: "TabletopVolume")
                     }
                     await dismissImmersiveSpace()
@@ -342,6 +366,9 @@ struct ImmersiveWorldView: View {
                 dashboardStore.recordBlockInspect(result)
             }
             bridge.onTelemetryTick = { tick in
+                if let dim = tick.dim {
+                    dashboardStore.syncObservedDimension(dim)
+                }
                 let hasVisibleDash = wm.visibleWindows.contains { $0.kind == .dashboards }
                 let hasOpenDash = hasVisibleDash
                     || sceneManager.isCompanionWindowOpen
@@ -356,7 +383,7 @@ struct ImmersiveWorldView: View {
                         dashboardStore.pollNextWailaThumbnail(using: bridge, currentDim: sceneManager.currentDimension)
                     }
                 }
-                wm.pollNextLiveWaila(using: bridge)
+                wm.pollNextLiveWaila(using: bridge, currentDim: sceneManager.currentDimension)
             }
             bridge.onWidgetPollResult = { metrics in
                 dashboardStore.recordPolledBlockMetrics(metrics)
@@ -378,26 +405,14 @@ struct ImmersiveWorldView: View {
                 dashboardStore.recordWailaThumbnailRefresh(result)
             }
             bridge.onConnected = {
-                wm.validateLockedWindows(using: bridge)
-                bridge.sendCameraFocus(
-                    dim: sceneManager.currentDimension,
-                    x: 0, y: 8, z: 0,
-                    immersive: true,
-                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                    dhEnabled: sceneManager.dhLodEnabled
-                )
+                wm.validateLockedWindows(using: bridge, currentDim: sceneManager.currentDimension)
+                bridge.sendActiveCameraFocus()
             }
             if bridge.isConnected {
-                wm.validateLockedWindows(using: bridge)
-                bridge.sendCameraFocus(
-                    dim: sceneManager.currentDimension,
-                    x: 0, y: 8, z: 0,
-                    immersive: true,
-                    nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                    dhEnabled: sceneManager.dhLodEnabled
-                )
+                wm.validateLockedWindows(using: bridge, currentDim: sceneManager.currentDimension)
+                bridge.sendActiveCameraFocus()
             } else {
-                bridge.connect()
+                bridge.connectIfIdle()
             }
             wm.onRecenterWorkspace = {
                 wm.resetWorkspaceAnchor(for: .immersive)
@@ -422,7 +437,8 @@ struct ImmersiveWorldView: View {
                 .onEnded { value in
                     if isReservedChromeOrPill(value.entity) { return }
                     if value.entity.name == "ImmersiveGestureTarget" {
-                        if wm.primaryWindow(kind: .waila)?.presentation == .floating {
+                        if let w = wm.primaryWindow(kind: .waila),
+                           w.isVisibleInSpace && !wm.areAllHidden && w.presentation == .floating {
                             wm.close(.waila)
                         }
                         return
@@ -444,7 +460,9 @@ struct ImmersiveWorldView: View {
                         && rs.activeWindowResizeId == nil
                         && !rs.isDraggingDockWorkspace
                         && !rs.isDraggingFrontPill
+                        && !rs.isIgnoringChromeDrag
                         && rs.lastDragTranslation == nil {
+                        rs.usedTwoHandDuringDrag = false
                         if WMRig.isOrbitHandle(value.entity) {
                             rs.isDraggingDockWorkspace = true
                             rs.dockDragStartWorkspacePos = windowRig.workspaceRoot.position
@@ -461,17 +479,23 @@ struct ImmersiveWorldView: View {
                             let loc = value.convert(value.location3D, from: .local, to: windowRig.workspaceRoot)
                             rs.windowDragStartInWorkspace = SIMD3<Float>(Float(loc.x), Float(loc.y), Float(loc.z))
                             wm.beginResize(id: target.id, corner: target.corner)
-                        } else if isFrontPillEntity(value.entity) {
+                        } else if value.entity.name == Self.frontPillGrabName {
                             rs.isDraggingFrontPill = true
                             let d0 = value.convert(value.translation3D, from: .local, to: .scene)
                             rs.lastDragTranslation = SIMD3<Float>(Float(d0.x), Float(d0.y), Float(d0.z))
+                        } else if WMRig.isChromeEntity(value.entity) || isFrontPillEntity(value.entity) {
+                            rs.isIgnoringChromeDrag = true
                         } else if !rs.isRotatingWorld && !rs.isMagnifyingWorld {
                             let d0 = value.convert(value.translation3D, from: .local, to: .scene)
                             rs.lastDragTranslation = SIMD3<Float>(Float(d0.x), Float(d0.y), Float(d0.z))
+                        } else {
+                            rs.usedTwoHandDuringDrag = true
                         }
                     }
 
-                    if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos, let startLoc = rs.dockDragStartSceneLoc {
+                    if rs.isIgnoringChromeDrag {
+                        // Ignore drags initiated on SwiftUI window attachments / front pill buttons so scrolling or sliders never fly the world
+                    } else if rs.isDraggingDockWorkspace, let startWs = rs.dockDragStartWorkspacePos, let startLoc = rs.dockDragStartSceneLoc {
                         let cur = value.convert(value.location3D, from: .local, to: .scene)
                         let d = SIMD3<Float>(Float(cur.x), Float(cur.y), Float(cur.z)) - startLoc
                         let proposed = startWs + d
@@ -498,19 +522,22 @@ struct ImmersiveWorldView: View {
                         let prev = rs.lastDragTranslation ?? cur
                         let step = cur - prev
                         rs.lastDragTranslation = cur
-                        if sceneManager.mixedSpaceScale < 0.35 {
+                        if sceneManager.mixedSpaceScale < SceneManager.mixedTabletopScaleThreshold {
                             sceneManager.immersiveTargetFlyOffset += step * 1.15
                         } else {
                             sceneManager.immersiveTargetFlyOffset += SIMD3<Float>(step.x * 4.0, step.y * 2.6, step.z * 4.0)
                         }
                     } else {
+                        rs.usedTwoHandDuringDrag = true
                         // Sync baseline while 2-hand gesture active so lifting 1 hand NEVER causes a jump!
                         let d = value.convert(value.translation3D, from: .local, to: .scene)
                         rs.lastDragTranslation = SIMD3<Float>(Float(d.x), Float(d.y), Float(d.z))
                     }
                 }
                 .onEnded { value in
-                    if rs.isDraggingDockWorkspace {
+                    if rs.isIgnoringChromeDrag {
+                        rs.isIgnoringChromeDrag = false
+                    } else if rs.isDraggingDockWorkspace {
                         rs.isDraggingDockWorkspace = false
                         rs.dockDragStartWorkspacePos = nil
                         rs.dockDragStartSceneLoc = nil
@@ -526,7 +553,12 @@ struct ImmersiveWorldView: View {
                         rs.windowDragStartInWorkspace = nil
                     } else if rs.isDraggingFrontPill {
                         rs.isDraggingFrontPill = false
-                    } else if !rs.isRotatingWorld && !rs.isMagnifyingWorld, rs.lastDragTranslation != nil, sceneManager.mixedSpaceScale >= 0.35 {
+                    } else if !rs.isRotatingWorld
+                        && !rs.isMagnifyingWorld
+                        && !rs.usedTwoHandDuringDrag
+                        && !rs.isIgnoringChromeDrag,
+                        rs.lastDragTranslation != nil,
+                        sceneManager.mixedSpaceScale >= SceneManager.mixedTabletopScaleThreshold {
                         // Gentle comfort coast ONLY in full 1:1 walk-inside locomotion
                         let pred = value.convert(value.predictedEndTranslation3D, from: .local, to: .scene)
                         let cur = value.convert(value.translation3D, from: .local, to: .scene)
@@ -534,6 +566,8 @@ struct ImmersiveWorldView: View {
                         let clampedCoast = simd_clamp(extra * 1.3, SIMD3<Float>(repeating: -1.6), SIMD3<Float>(repeating: 1.6))
                         sceneManager.immersiveTargetFlyOffset += clampedCoast
                     }
+                    rs.isIgnoringChromeDrag = false
+                    rs.usedTwoHandDuringDrag = false
                     rs.lastDragTranslation = nil
                 }
         )
@@ -543,7 +577,9 @@ struct ImmersiveWorldView: View {
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if isReservedChromeOrPill(value.entity) { return }
+                    if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace || rs.isDraggingFrontPill { return }
                     rs.isMagnifyingWorld = true
+                    if rs.lastDragTranslation != nil { rs.usedTwoHandDuringDrag = true }
                     let curMag = max(Float(value.magnification), 0.05)
                     if rs.lastMagnification == nil {
                         rs.lastMagnification = curMag
@@ -570,16 +606,20 @@ struct ImmersiveWorldView: View {
                 .targetedToAnyEntity()
                 .onChanged { value in
                     if isReservedChromeOrPill(value.entity) { return }
+                    if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace || rs.isDraggingFrontPill { return }
                     rs.isRotatingWorld = true
+                    if rs.lastDragTranslation != nil { rs.usedTwoHandDuringDrag = true }
                     let sign: Double = value.rotation.axis.y >= 0 ? 1.0 : -1.0
                     let curAngle = Float(value.rotation.angle.radians * sign)
                     let prevAngle = rs.lastRotateAngle ?? curAngle
                     rs.lastRotateAngle = curAngle
-                    let stepYaw = curAngle - prevAngle
+                    var stepYaw = curAngle - prevAngle
+                    while stepYaw > .pi { stepYaw -= 2 * .pi }
+                    while stepYaw < -.pi { stepYaw += 2 * .pi }
                     guard abs(stepYaw) > 0.00001 else { return }
                     let rotQ = simd_quatf(angle: stepYaw, axis: SIMD3<Float>(0, 1, 0))
                     let curOffset = sceneManager.immersiveTargetFlyOffset
-                    let pivot = (sceneManager.mixedSpaceScale < 0.35) ? curOffset : rs.latestHeadWorldPos
+                    let pivot = (sceneManager.mixedSpaceScale < SceneManager.mixedTabletopScaleThreshold) ? curOffset : rs.latestHeadWorldPos
                     sceneManager.immersiveTargetYawRadians += stepYaw
                     sceneManager.immersiveTargetFlyOffset = pivot + rotQ.act(curOffset - pivot)
                 }
@@ -600,6 +640,8 @@ struct ImmersiveWorldView: View {
             windowRig.teardown()
             rs.frontPillRoot.removeFromParent()
             rs.frontPillGrabEntity = nil
+            guard sceneManager.activeImmersiveId == rs.instanceId else { return }
+            sceneManager.activeImmersiveId = nil
             sceneManager.immersiveContainer.removeFromParent()
             sceneManager.isImmersiveOpen = false
             if !sceneManager.isTabletopOpen {
@@ -613,17 +655,12 @@ struct ImmersiveWorldView: View {
                 wm.setActiveMode(.tabletop)
             }
             sceneManager.attachToDiorama()
-            bridge.sendCameraFocus(
-                dim: sceneManager.currentDimension,
-                x: 0, y: 8, z: 0,
-                immersive: false,
-                nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
-                dhEnabled: false
-            )
+            bridge.sendActiveCameraFocus()
             // Digital Crown or system exit from FullScaleSpace: reopen Shared-Space TabletopVolume cleanly!
             let wasIntentional = sceneManager.isIntentionalImmersiveDismiss
             sceneManager.isIntentionalImmersiveDismiss = false
-            if !wasIntentional && !sceneManager.isTabletopOpen {
+            if !wasIntentional && !sceneManager.isTabletopOpen && !sceneManager.isTabletopOpenRequested {
+                sceneManager.markTabletopOpenRequested()
                 openWindow(id: "TabletopVolume")
             }
         }
@@ -676,7 +713,7 @@ struct ImmersiveWorldView: View {
     private func updateAutoFacingFrontPill(headPos: SIMD3<Float>) {
         let scale = sceneManager.mixedSpaceScale
         // O(1) early-return in 1:1 walk-inside mode (ZERO entity tree traversal!)
-        guard scale <= 0.32 else {
+        guard scale < SceneManager.mixedTabletopScaleThreshold else {
             if rs.frontPillRoot.isEnabled { rs.frontPillRoot.isEnabled = false }
             return
         }
@@ -730,9 +767,8 @@ struct ImmersiveWorldView: View {
     }
 
     private func toggleTabletopAndFullScale() {
-        if sceneManager.mixedSpaceTargetScale < 0.45 {
+        if sceneManager.mixedSpaceTargetScale < SceneManager.mixedTabletopScaleThreshold {
             sceneManager.mixedSpaceTargetScale = 1.0
-            sceneManager.isMixedTabletopMode = false
             sceneManager.snapImmersiveToPlayer()
         } else {
             resetTabletopInFrontOfUser(immediate: false)
@@ -750,8 +786,9 @@ struct ImmersiveWorldView: View {
         sceneManager.mixedSpaceTargetScale = targetScale
         sceneManager.immersiveTargetFlyOffset = tablePos
         sceneManager.immersiveTargetYawRadians = targetYaw
-        sceneManager.isMixedTabletopMode = true
         if immediate {
+            rs.lastAppliedMixedTabletopMode = true
+            sceneManager.isMixedTabletopMode = true
             sceneManager.mixedSpaceScale = targetScale
             sceneManager.immersiveFlyOffset = tablePos
             sceneManager.immersiveYawRadians = sceneManager.immersiveTargetYawRadians
@@ -809,6 +846,7 @@ struct ImmersiveWorldView: View {
         let fwd = simd_normalize(rawForward)
         let right = SIMD3<Float>(-fwd.z, 0, fwd.x)
         rs.latestHeadWorldPos = headPos
+        sceneManager.latestHeadWorldPos = headPos
         rs.latestHeadForwardXZ = fwd
         let yaw = atan2(-fwd.x, -fwd.z)
 
@@ -919,6 +957,7 @@ private struct TabletopFrontEdgePillView: View {
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
             .tint(Color.cyan)
+            .contentShape(.hoverEffect, Capsule())
             .hoverEffect(.highlight)
             .help("Expand smoothly to 1:1 walk-inside scale")
 
@@ -930,6 +969,7 @@ private struct TabletopFrontEdgePillView: View {
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.circle)
+            .contentShape(.hoverEffect, Circle())
             .hoverEffect(.highlight)
             .help("Reset Tabletop in front of you")
         }

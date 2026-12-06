@@ -5,6 +5,29 @@ import SwiftUI
 @MainActor
 final class CustomDashboardStoreTests: XCTestCase {
 
+    private var savedGtnhDefaults: [String: Any] = [:]
+
+    override func setUp() {
+        super.setUp()
+        let ud = UserDefaults.standard
+        savedGtnhDefaults = [:]
+        for (key, value) in ud.dictionaryRepresentation() where key.hasPrefix("gtnh.") {
+            savedGtnhDefaults[key] = value
+            ud.removeObject(forKey: key)
+        }
+    }
+
+    override func tearDown() {
+        let ud = UserDefaults.standard
+        for key in ud.dictionaryRepresentation().keys where key.hasPrefix("gtnh.") {
+            ud.removeObject(forKey: key)
+        }
+        for (key, value) in savedGtnhDefaults {
+            ud.set(value, forKey: key)
+        }
+        super.tearDown()
+    }
+
     private func makeMetric(
         x: Int, y: Int, z: Int,
         name: String = "Block",
@@ -162,6 +185,7 @@ final class CustomDashboardStoreTests: XCTestCase {
         let drawerSlot0 = BoundBlockRef(x: 3, y: 64, z: 1, blockName: "Drawer", slot: 0)
         let drawerSlot2 = BoundBlockRef(x: 3, y: 64, z: 1, blockName: "Drawer", slot: 2)
         let drawerMissingSlot = BoundBlockRef(x: 3, y: 64, z: 1, blockName: "Drawer", slot: 3)
+        let drawerAutoSlot = BoundBlockRef(x: 3, y: 64, z: 1, blockName: "Drawer", slot: nil)
 
         store.recordPolledBlockMetrics([
             makeMetric(x: 1, y: 64, z: 1, name: "Tank A", euRateNum: 1000, fluidName: "Oil", fluidStored: 1_000_000, fluidCapacity: 4_000_000, fluidPercent: 25.0),
@@ -197,7 +221,7 @@ final class CustomDashboardStoreTests: XCTestCase {
             XCTAssertEqual(store.resolveReading(for: w, bridge: bridge, sceneManager: sm).primaryText, expected, "op=\(op)")
         }
 
-        // Storage Drawer slot 0 & slot 2 exact extraction + fallback when slot 3 doesn't exist
+        // Storage Drawer slot 0 & slot 2 exact extraction, missing explicit slot 3 -> "—", slot: nil -> block-level fallback "99"
         let rSlot0 = store.resolveReading(for: DashboardWidget(kind: .metricText, label: "S0", source: .multiBlockAggregate(blocks: [drawerSlot0], field: .storageCount, op: .sum)), bridge: bridge, sceneManager: sm)
         XCTAssertEqual(rSlot0.primaryText, "500")
         XCTAssertTrue(rSlot0.secondaryText.contains("Coal"))
@@ -207,7 +231,10 @@ final class CustomDashboardStoreTests: XCTestCase {
         XCTAssertTrue(rSlot2.secondaryText.contains("Copper"))
 
         let rMissing = store.resolveReading(for: DashboardWidget(kind: .metricText, label: "S3", source: .multiBlockAggregate(blocks: [drawerMissingSlot], field: .storageCount, op: .sum)), bridge: bridge, sceneManager: sm)
-        XCTAssertEqual(rMissing.primaryText, "99") // Falls back cleanly to block-level itemCount
+        XCTAssertEqual(rMissing.primaryText, "—") // Explicit missing slot must never leak block-level itemCount
+
+        let rAuto = store.resolveReading(for: DashboardWidget(kind: .metricText, label: "Auto", source: .multiBlockAggregate(blocks: [drawerAutoSlot], field: .storageCount, op: .sum)), bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(rAuto.primaryText, "99") // Block-level itemCount fallback applies strictly when slot == nil
 
         // Empty aggregate returns Unassigned
         let rEmpty = store.resolveReading(for: DashboardWidget(kind: .progressBar, label: "Empty", source: .multiBlockAggregate(blocks: [], field: .fluidLevel, op: .sum)), bridge: bridge, sceneManager: sm)
@@ -381,5 +408,210 @@ final class CustomDashboardStoreTests: XCTestCase {
         // Reload from isolated UserDefaults
         let reloaded = CustomDashboardStore(ephemeral: false, defaults: ud, storageKey: "dash.test")
         XCTAssertTrue(reloaded.dashboards.contains { $0.id == persistDash.id && $0.title == "Turbine Hall" })
+    }
+
+    // MARK: - 6. Regression Tests (SE-0295 Pre-Migration JSON, Corrupt Backup, Unloaded/Other Dim, Per-Widget Beacons)
+
+    func testSE0295PreMigrationJsonDecodeAndDimFiltering() throws {
+        // Legacy SE-0295 JSON payloads saved before optional `dim` existed
+        let legacySystemJson = Data(#"{"systemMetric":{"_0":"serverTps"}}"#.utf8)
+        let legacyStaticJson = Data(#"{"staticText":{"_0":"Factory Floor"}}"#.utf8)
+        let legacyWorldJson = Data(#"{"worldBlock":{"x":10,"y":64,"z":20,"blockName":"Legacy LSC","field":"energyCharge"}}"#.utf8)
+        let legacyWailaJson = Data(#"{"wailaSnapshot":{"x":11,"y":65,"z":21,"blockName":"Legacy EBF"}}"#.utf8)
+
+        let decoder = JSONDecoder()
+        let sys = try decoder.decode(DashboardDataSource.self, from: legacySystemJson)
+        XCTAssertEqual(sys, .systemMetric(.serverTps))
+
+        let txt = try decoder.decode(DashboardDataSource.self, from: legacyStaticJson)
+        XCTAssertEqual(txt, .staticText("Factory Floor"))
+
+        let wb = try decoder.decode(DashboardDataSource.self, from: legacyWorldJson)
+        if case .worldBlock(let x, let y, let z, let name, let field, let dim) = wb {
+            XCTAssertEqual(x, 10)
+            XCTAssertEqual(y, 64)
+            XCTAssertEqual(z, 20)
+            XCTAssertEqual(name, "Legacy LSC")
+            XCTAssertEqual(field, .energyCharge)
+            XCTAssertNil(dim)
+        } else {
+            return XCTFail("Expected .worldBlock")
+        }
+
+        let ws = try decoder.decode(DashboardDataSource.self, from: legacyWailaJson)
+        if case .wailaSnapshot(let x, let y, let z, let name, let dim) = ws {
+            XCTAssertEqual(x, 11)
+            XCTAssertEqual(y, 65)
+            XCTAssertEqual(z, 21)
+            XCTAssertEqual(name, "Legacy EBF")
+            XCTAssertNil(dim)
+        } else {
+            return XCTFail("Expected .wailaSnapshot")
+        }
+
+        // Encoded unlabeled cases must retain SE-0295 `_0` nested key
+        let encoder = JSONEncoder()
+        let encodedSys = String(data: try encoder.encode(DashboardDataSource.systemMetric(.serverTps)), encoding: .utf8) ?? ""
+        XCTAssertTrue(encodedSys.contains("\"_0\""))
+        let encodedStatic = String(data: try encoder.encode(DashboardDataSource.staticText("Hi")), encoding: .utf8) ?? ""
+        XCTAssertTrue(encodedStatic.contains("\"_0\""))
+
+        // Round-trip with explicit `dim` + verify dimension filtering in `allAssignedBlockCoordsForPoll`
+        let netherSource: DashboardDataSource = .worldBlock(x: -50, y: 70, z: 30, blockName: "Nether Pump", field: .fluidLevel, dim: -1)
+        let roundTripped = try decoder.decode(DashboardDataSource.self, from: try encoder.encode(netherSource))
+        XCTAssertEqual(roundTripped, netherSource)
+
+        let store = CustomDashboardStore(ephemeral: true)
+        let dash = store.createBlankDashboard(title: "CrossDim")
+        store.addWidget(to: dash.id, widget: DashboardWidget(kind: .metricText, label: "Legacy", source: wb))
+        store.addWidget(to: dash.id, widget: DashboardWidget(kind: .metricText, label: "Nether", source: netherSource))
+        store.addWidget(to: dash.id, widget: DashboardWidget(kind: .wailaThumbnail, label: "OW Snap", source: .wailaSnapshot(x: 5, y: 64, z: 5, blockName: "OW", dim: 0)))
+
+        let owPoll = store.allAssignedBlockCoordsForPoll(currentDim: 0)
+        XCTAssertTrue(owPoll.contains { $0.x == 10 && $0.z == 20 }) // dim == nil included
+        XCTAssertTrue(owPoll.contains { $0.x == 5 && $0.z == 5 })   // dim == 0 included
+        XCTAssertFalse(owPoll.contains { $0.x == -50 && $0.z == 30 }) // dim == -1 excluded
+    }
+
+    func testCorruptPersistenceCreatesBackupWithoutOverwritingOriginalData() {
+        let suiteName = "gtnh.test.corrupt.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let key = "dash.corrupt.test"
+        let corruptBytes = Data("{not valid dashboard json!!!".utf8)
+        ud.set(corruptBytes, forKey: key)
+
+        let store = CustomDashboardStore(ephemeral: false, defaults: ud, storageKey: key)
+        XCTAssertFalse(store.dashboards.isEmpty)
+        XCTAssertEqual(ud.data(forKey: "\(key).corruptBackup"), corruptBytes)
+        XCTAssertEqual(ud.data(forKey: key), corruptBytes, "Corrupt storageKey must not be overwritten during init()")
+    }
+
+    func testUnloadedAndOtherDimMetricsReturnNilWithoutFalseBeaconsWhilePreservingLegitZero() {
+        let store = CustomDashboardStore(ephemeral: true)
+        let bridge = BridgeClient()
+        let sm = bridge.sceneManager
+        let dash = store.createBlankDashboard(title: "Unloaded Guard")
+
+        let rule = DashboardThresholdRule(comparator: .below, thresholdPercent: 20, severity: .critical, spawn3DBeacon: true)
+        let tankWidget = DashboardWidget(
+            kind: .progressBar,
+            label: "Diesel Tank",
+            source: .worldBlock(x: 100, y: 64, z: 100, blockName: "Tank", field: .fluidLevel),
+            threshold: rule
+        )
+        let graphWidget = DashboardWidget(
+            kind: .graph,
+            label: "Diesel Graph",
+            source: .worldBlock(x: 100, y: 64, z: 100, blockName: "Tank", field: .fluidLevel)
+        )
+        let itemWidget = DashboardWidget(
+            kind: .metricText,
+            label: "Empty Barrel",
+            source: .worldBlock(x: 101, y: 64, z: 101, blockName: "Barrel", field: .storageCount)
+        )
+        let progWidget = DashboardWidget(
+            kind: .progressBar,
+            label: "Idle EBF",
+            source: .worldBlock(x: 102, y: 64, z: 102, blockName: "EBF", field: .machineProgress)
+        )
+        store.addWidget(to: dash.id, widget: tankWidget)
+        store.addWidget(to: dash.id, widget: graphWidget)
+        store.addWidget(to: dash.id, widget: itemWidget)
+        store.addWidget(to: dash.id, widget: progWidget)
+
+        // 1. Unloaded / Other Dim -> nil sample, "—", status in secondaryText, zero graph spike, zero false beacons
+        for unavailStatus in ["Unloaded", "Other Dim"] {
+            store.recordPolledBlockMetrics([
+                makeMetric(x: 100, y: 64, z: 100, name: "Tank", status: unavailStatus, fluidStored: 0, fluidCapacity: 10_000, fluidPercent: 0.0)
+            ])
+            let r = store.resolveReading(for: tankWidget, bridge: bridge, sceneManager: sm)
+            XCTAssertEqual(r.primaryText, "—")
+            XCTAssertEqual(r.secondaryText, unavailStatus)
+            XCTAssertNil(r.progressRatio)
+            XCTAssertNil(r.alarmSeverity)
+            XCTAssertNil(store.histories[graphWidget.id])
+            XCTAssertTrue(store.triggeredWidgetBeacons.isEmpty)
+        }
+
+        // 2. Legitimate zero values MUST still render & evaluate thresholds accurately
+        store.recordPolledBlockMetrics([
+            makeMetric(x: 100, y: 64, z: 100, name: "Tank", status: "Idle", fluidName: "Diesel", fluidStored: 0, fluidCapacity: 10_000, fluidPercent: 0.0),
+            makeMetric(x: 101, y: 64, z: 101, name: "Barrel", status: "Idle", itemName: "Steel", itemCount: 0, itemCapacity: 4096),
+            makeMetric(x: 102, y: 64, z: 102, name: "EBF", status: "Idle", progress: 0.0)
+        ])
+        let legitTank = store.resolveReading(for: tankWidget, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(legitTank.primaryText, "0.0%")
+        XCTAssertEqual(legitTank.progressRatio ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertEqual(legitTank.alarmSeverity, .critical)
+        XCTAssertEqual(store.triggeredWidgetBeacons.count, 1)
+        XCTAssertEqual(store.histories[graphWidget.id]?.last, 0.0)
+
+        let legitBarrel = store.resolveReading(for: itemWidget, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(legitBarrel.primaryText, "0")
+
+        let legitProg = store.resolveReading(for: progWidget, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(legitProg.primaryText, "0%")
+        XCTAssertEqual(legitProg.progressRatio ?? -1, 0.0, accuracy: 0.001)
+    }
+
+    func testPerWidgetUniqueAlertBeaconIdsSyncDimensionStatusColorsAndValidateSnapshotGuard() {
+        let store = CustomDashboardStore(ephemeral: true)
+        let bridge = BridgeClient()
+        let sm = bridge.sceneManager
+        let dash = store.createBlankDashboard(title: "Multi Beacons")
+
+        let rule = DashboardThresholdRule(comparator: .below, thresholdPercent: 30, severity: .warn, spawn3DBeacon: true)
+        let w1 = DashboardWidget(
+            kind: .progressBar, label: "Tank A",
+            source: .worldBlock(x: 7, y: 64, z: 8, blockName: "Tank", field: .fluidLevel),
+            threshold: rule
+        )
+        let w2 = DashboardWidget(
+            kind: .progressBar, label: "Tank B",
+            source: .worldBlock(x: 7, y: 64, z: 8, blockName: "Tank", field: .energyCharge),
+            threshold: rule
+        )
+        store.addWidget(to: dash.id, widget: w1)
+        store.addWidget(to: dash.id, widget: w2)
+
+        store.syncObservedDimension(0)
+        store.recordPolledBlockMetrics([
+            makeMetric(
+                x: 7, y: 64, z: 8, name: "Hybrid Block", status: "Running",
+                euStored: "1M", euCapacity: "10M", euStoredNum: 1_000_000, euCapacityNum: 10_000_000, euPercent: 10.0,
+                euRateNum: 0.0,
+                fluidName: "Oil", fluidStored: 100, fluidCapacity: 1000, fluidPercent: 10.0
+            )
+        ])
+
+        XCTAssertEqual(store.triggeredWidgetBeacons.count, 2)
+        let ids = Set(store.triggeredWidgetBeacons.map(\.id))
+        XCTAssertEqual(ids.count, 2, "Two widgets on the same coordinate must produce unique AlertBeacon IDs")
+        XCTAssertTrue(store.triggeredWidgetBeacons.contains { $0.kind == "dashboard_threshold:\(w1.id.uuidString)" })
+        XCTAssertTrue(store.triggeredWidgetBeacons.contains { $0.kind == "dashboard_threshold:\(w2.id.uuidString)" })
+
+        // Explicit 0 EU/t rate renders cleanly as "0 EU/s" / "Steady"
+        let euReading = store.resolveReading(for: w2, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(euReading.rateText, "0 EU/s")
+        XCTAssertEqual(euReading.runwayText, "Steady")
+
+        // syncObservedDimension clears live caches & beacons even when no dashboard UI polls recordTelemetry
+        store.syncObservedDimension(-1)
+        XCTAssertTrue(store.polledBlockMetrics.isEmpty)
+        XCTAssertTrue(store.triggeredWidgetBeacons.isEmpty)
+
+        // Status color mapping
+        XCTAssertEqual(CustomDashboardStore.statusColor(for: "Power Loss"), Color.red)
+        XCTAssertEqual(CustomDashboardStore.statusColor(for: "Fault"), Color.red)
+        XCTAssertEqual(CustomDashboardStore.statusColor(for: "Active"), Color.green)
+        XCTAssertEqual(CustomDashboardStore.statusColor(for: "Charging"), Color.green)
+
+        // recordWailaThumbnailRefresh with category == "validate" must NOT overwrite existing rich snapshot
+        store.recordBlockInspect(makeInspect(x: 42, y: 64, z: 42, name: "LSC Rich", category: "Power", status: "Charging"))
+        store.recordWailaThumbnailRefresh(makeInspect(x: 42, y: 64, z: 42, name: "Validate Stub", category: "validate", status: "OK"))
+        XCTAssertEqual(store.blockSnapshots["42,64,42"]?.name, "LSC Rich")
+        XCTAssertEqual(store.blockSnapshots["42,64,42"]?.category, "Power")
     }
 }

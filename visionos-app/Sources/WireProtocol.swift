@@ -453,11 +453,6 @@ enum WireDecoder {
                 isV2 = true
             } else if payload.count == expectedV1 {
                 isV2 = false
-            } else if payload.count > expectedV2 {
-                // Allow trailing padding only if full V2 fits cleanly
-                isV2 = true
-            } else if payload.count >= expectedV1 {
-                isV2 = false
             } else {
                 return nil
             }
@@ -742,6 +737,11 @@ enum WireDecoder {
 
     static func decodePlayerBeacon(_ payload: Data) -> PlayerBeaconPacket? {
         guard payload.count >= 20 else { return nil }
+        let x = payload.readFloat32LE(at: 4)
+        let y = payload.readFloat32LE(at: 8)
+        let z = payload.readFloat32LE(at: 12)
+        let yawDeg = payload.readFloat32LE(at: 16)
+        guard x.isFinite, y.isFinite, z.isFinite, yawDeg.isFinite else { return nil }
         var lookBlock: SIMD3<Int32>? = nil
         if payload.count >= 33 {
             let hasLook = payload[payload.startIndex + 20] != 0
@@ -755,10 +755,10 @@ enum WireDecoder {
         }
         return PlayerBeaconPacket(
             dim: payload.readInt32LE(at: 0),
-            x: payload.readFloat32LE(at: 4),
-            y: payload.readFloat32LE(at: 8),
-            z: payload.readFloat32LE(at: 12),
-            yawDeg: payload.readFloat32LE(at: 16),
+            x: x,
+            y: y,
+            z: z,
+            yawDeg: yawDeg,
             lookBlock: lookBlock
         )
     }
@@ -825,7 +825,8 @@ enum WireDecoder {
         y: Int,
         z: Int,
         expectedName: String,
-        liveRefresh: Bool = false
+        liveRefresh: Bool = false,
+        dim: Int32? = nil
     ) -> Data? {
         struct ValidatePayload: Codable {
             let validateId: String
@@ -834,6 +835,7 @@ enum WireDecoder {
             let z: Int
             let expectedName: String
             let liveRefresh: Bool?
+            let dim: Int32?
         }
         guard let json = try? JSONEncoder().encode(
             ValidatePayload(
@@ -842,7 +844,8 @@ enum WireDecoder {
                 y: y,
                 z: z,
                 expectedName: expectedName,
-                liveRefresh: liveRefresh ? true : nil
+                liveRefresh: liveRefresh ? true : nil,
+                dim: dim
             )
         ) else { return nil }
         var frame = Data(capacity: 5 + json.count)

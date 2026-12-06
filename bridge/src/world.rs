@@ -794,6 +794,11 @@ fn read_u8(cur: &mut Cursor<&[u8]>) -> Result<u8> {
     cur.read_exact(&mut b)?;
     Ok(b[0])
 }
+fn read_u16(cur: &mut Cursor<&[u8]>) -> Result<u16> {
+    let mut b = [0u8; 2];
+    cur.read_exact(&mut b)?;
+    Ok(u16::from_be_bytes(b))
+}
 fn read_i16(cur: &mut Cursor<&[u8]>) -> Result<i16> {
     let mut b = [0u8; 2];
     cur.read_exact(&mut b)?;
@@ -810,7 +815,7 @@ fn read_i64(cur: &mut Cursor<&[u8]>) -> Result<i64> {
     Ok(i64::from_be_bytes(b))
 }
 fn read_nbt_string(cur: &mut Cursor<&[u8]>) -> Result<String> {
-    let len = read_i16(cur)?.max(0) as usize;
+    let len = read_u16(cur)? as usize;
     if len > remaining_bytes(cur) {
         return Err(anyhow!("NBT String length {} exceeds remaining bytes", len));
     }
@@ -895,6 +900,37 @@ mod tests {
         let mut oob = vec![10, 0, 0, 7, 0, 1, b'x'];
         oob.extend_from_slice(&999_999i32.to_be_bytes());
         assert!(parse_nbt_root(&oob).is_err());
+    }
+
+    #[test]
+    fn read_nbt_string_handles_unsigned_lengths_above_32767() {
+        let long_str = "A".repeat(40_000);
+        let mut raw = Vec::new();
+        raw.push(10); // TAG_Compound root
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        // TAG_String "big" = 40,000 'A's (exceeds signed i16::MAX = 32767)
+        raw.push(8);
+        raw.extend_from_slice(&3u16.to_be_bytes());
+        raw.extend_from_slice(b"big");
+        raw.extend_from_slice(&(long_str.len() as u16).to_be_bytes());
+        raw.extend_from_slice(long_str.as_bytes());
+        // Follow with TAG_Int "after" = 77 to prove cursor alignment stayed intact
+        raw.push(3);
+        raw.extend_from_slice(&5u16.to_be_bytes());
+        raw.extend_from_slice(b"after");
+        raw.extend_from_slice(&77i32.to_be_bytes());
+        raw.push(0); // TAG_End
+
+        let parsed = parse_nbt_root(&raw).expect("unsigned >32767B NBT string must decode");
+        assert!(matches!(parsed.get("big"), Some(NbtVal::String(s)) if s.len() == 40_000));
+        assert!(matches!(parsed.get("after"), Some(NbtVal::Int(77))));
+
+        // Truncated >32767B string must error cleanly rather than reading 0 bytes
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&40_000u16.to_be_bytes());
+        trunc.extend_from_slice(b"short");
+        let mut cur = Cursor::new(trunc.as_slice());
+        assert!(read_nbt_string(&mut cur).is_err());
     }
 
     #[test]

@@ -104,22 +104,27 @@ public class ClientProxy extends CommonProxy {
             int glId = texObj.getGlTextureId();
             if (glId <= 0) return null;
 
-            mc.getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
-            int width = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_WIDTH);
-            int height = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_HEIGHT);
-            if (width <= 0 || height <= 0) return null;
+            int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            try {
+                mc.getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
+                int width = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_WIDTH);
+                int height = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_HEIGHT);
+                if (width <= 0 || height <= 0) return null;
 
-            ByteBuffer pixels = BufferUtils.createByteBuffer(width * height * 4);
-            GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL12.GL_BGRA, GL11.GL_UNSIGNED_BYTE, pixels);
-            int[] argb = new int[width * height];
-            for (int i = 0; i < argb.length; i++) {
-                int b = pixels.get(i * 4) & 0xFF;
-                int g = pixels.get(i * 4 + 1) & 0xFF;
-                int r = pixels.get(i * 4 + 2) & 0xFF;
-                int a = pixels.get(i * 4 + 3) & 0xFF;
-                argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                ByteBuffer pixels = BufferUtils.createByteBuffer(width * height * 4);
+                GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL12.GL_BGRA, GL11.GL_UNSIGNED_BYTE, pixels);
+                int[] argb = new int[width * height];
+                for (int i = 0; i < argb.length; i++) {
+                    int b = pixels.get(i * 4) & 0xFF;
+                    int g = pixels.get(i * 4 + 1) & 0xFF;
+                    int r = pixels.get(i * 4 + 2) & 0xFF;
+                    int a = pixels.get(i * 4 + 3) & 0xFF;
+                    argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+                return new RawAtlasPixels(width, height, argb);
+            } finally {
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
             }
-            return new RawAtlasPixels(width, height, argb);
         } catch (Throwable t) {
             GTNHVisionMod.LOG.error("Failed to capture stitched TextureMap pixels", t);
             return null;

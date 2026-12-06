@@ -112,7 +112,7 @@ enum WMLayoutEngine {
     /// 1) The entire docked descendant subtree of `rootId`, AND
     /// 2) Any visible floating windows sharing `rootId`'s non-nil `lockGroupId` (plus their docked subtrees).
     static func collectMoveCluster(rootId: String, in windows: [WMWindow]) -> Set<String> {
-        let byId = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        let byId = Dictionary(windows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var cluster: Set<String> = [rootId]
         var frontier: [String] = [rootId]
 
@@ -135,31 +135,60 @@ enum WMLayoutEngine {
     }
 
     /// Breaks any invalid, invisible-parent, or cyclic dock links so docked layout resolution always terminates.
+    /// Clears `dock` on all nodes strictly ON a cycle while preserving non-cycle tail descendants.
     static func sanitizeDockGraph(_ windows: inout [WMWindow]) {
         let visibleFloatingIds = Set(
             windows.filter { $0.isVisibleInSpace && $0.presentation == .floating }.map { $0.id }
         )
-        let byId = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
 
+        // Pass 1: Clear self-docks, non-floating children, and invisible/missing parents.
         for i in windows.indices {
             guard let dock = windows[i].dock else { continue }
             if dock.parentId == windows[i].id || !visibleFloatingIds.contains(dock.parentId) || windows[i].presentation != .floating {
                 windows[i].dock = nil
-                continue
             }
-            var visited: Set<String> = [windows[i].id]
-            var cur: String? = dock.parentId
-            var hasCycle = false
-            while let pid = cur {
-                if !visited.insert(pid).inserted {
-                    hasCycle = true
+        }
+
+        // Pass 2: Identify nodes strictly ON any cycle while preserving non-cycle tail descendants.
+        let parentOf = Dictionary(
+            windows.compactMap { w -> (String, String)? in
+                guard let pid = w.dock?.parentId else { return nil }
+                return (w.id, pid)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var cycleNodes: Set<String> = []
+        var nonCycleNodes: Set<String> = []
+
+        for startId in parentOf.keys {
+            if cycleNodes.contains(startId) || nonCycleNodes.contains(startId) { continue }
+            var path: [String] = []
+            var indexInPath: [String: Int] = [:]
+            var cur: String? = startId
+
+            while let node = cur {
+                if let cycleStart = indexInPath[node] {
+                    for k in cycleStart..<path.count {
+                        cycleNodes.insert(path[k])
+                    }
                     break
                 }
-                cur = byId[pid]?.dock?.parentId
+                if cycleNodes.contains(node) || nonCycleNodes.contains(node) {
+                    break
+                }
+                indexInPath[node] = path.count
+                path.append(node)
+                cur = parentOf[node]
             }
-            if hasCycle {
-                windows[i].dock = nil
+
+            for node in path where !cycleNodes.contains(node) {
+                nonCycleNodes.insert(node)
             }
+        }
+
+        for i in windows.indices where cycleNodes.contains(windows[i].id) {
+            windows[i].dock = nil
         }
     }
 
@@ -167,12 +196,12 @@ enum WMLayoutEngine {
 
     static func horizontalArcSpacing(halfW1: Float, halfW2: Float, radialOffset z: Float, gap: Float = dockGapX) -> Float {
         let radial = min(max(orbitRadiusMeters - z, 0.72), 2.35)
-        let chord = halfW1 + halfW2 + gap
+        let chord = max(0, halfW1 + halfW2 + gap)
         let ratio = min(chord / (2.0 * radial), 0.92)
         return 2.0 * orbitRadiusMeters * asin(ratio)
     }
 
-    static func clampPosition(_ pos: SIMD3<Float>, halfSize: SIMD2<Float>, mode: WMViewMode) -> SIMD3<Float> {
+    static func positionBounds(halfSize: SIMD2<Float>, mode: WMViewMode) -> (min: SIMD3<Float>, max: SIMD3<Float>) {
         switch mode {
         case .tabletop:
             let volHalf = tabletopVolumeHalfExtents
@@ -184,19 +213,26 @@ enum WMLayoutEngine {
             let rawMinY = (-volHalf.y + margin + halfSize.y + chromeOutsetBottomMeters) - anchor.y
             let minY = min(rawMinY, rawMaxY)
             let maxY = max(rawMinY, rawMaxY)
-            return SIMD3<Float>(
-                min(max(pos.x, -maxArc), maxArc),
-                min(max(pos.y, minY), maxY),
-                min(max(pos.z, -0.26), 0.26)
+            return (
+                min: SIMD3<Float>(-maxArc, minY, -0.26),
+                max: SIMD3<Float>(maxArc, maxY, 0.26)
             )
         case .immersive:
             let maxArc: Float = orbitRadiusMeters * 2.35
-            return SIMD3<Float>(
-                min(max(pos.x, -maxArc), maxArc),
-                min(max(pos.y, -0.85), 0.95),
-                min(max(pos.z, -0.75), 0.72)
+            return (
+                min: SIMD3<Float>(-maxArc, -0.85, -0.75),
+                max: SIMD3<Float>(maxArc, 0.95, 0.72)
             )
         }
+    }
+
+    static func clampPosition(_ pos: SIMD3<Float>, halfSize: SIMD2<Float>, mode: WMViewMode) -> SIMD3<Float> {
+        let b = positionBounds(halfSize: halfSize, mode: mode)
+        return SIMD3<Float>(
+            min(max(pos.x, b.min.x), b.max.x),
+            min(max(pos.y, b.min.y), b.max.y),
+            min(max(pos.z, b.min.z), b.max.z)
+        )
     }
 
     // MARK: - Overlap Detection & Docked Slot Calculation
@@ -214,7 +250,9 @@ enum WMLayoutEngine {
         if abs(a.center.z - b.center.z) > 0.22 { return false }
         let dx = abs(a.center.x - b.center.x)
         let dy = abs(a.center.y - b.center.y)
-        return dx < (a.halfW + b.halfW + marginX) && dy < (a.halfH + b.halfH + marginY)
+        let avgZ = (a.center.z + b.center.z) * 0.5
+        let reqX = horizontalArcSpacing(halfW1: a.halfW, halfW2: b.halfW, radialOffset: avgZ, gap: marginX)
+        return dx < reqX && dy < (a.halfH + b.halfH + marginY)
     }
 
     static func dockedPosition(
@@ -426,7 +464,7 @@ enum WMLayoutEngine {
         sanitizeDockGraph(&windows)
 
         // Build depth order (roots first, then children) so parents are always placed before children.
-        let indexById = Dictionary(uniqueKeysWithValues: windows.enumerated().map { ($0.element.id, $0.offset) })
+        let indexById = Dictionary(windows.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
         func depth(of idx: Int) -> Int {
             var d = 0
             var cur = windows[idx].dock?.parentId
@@ -463,6 +501,60 @@ enum WMLayoutEngine {
                 windows[idx].position = solved.position
             }
             placed.append(PanelBox(id: win.id, center: windows[idx].position, halfW: half.x, halfH: half.y))
+        }
+
+        // Rigidly clamp each unlocked docked tree into `clampMode` bounds without compressing docked seams.
+        if let mode = clampMode {
+            var childrenByParent: [String: [Int]] = [:]
+            for i in windows.indices {
+                let w = windows[i]
+                guard w.isVisibleInSpace, w.presentation == .floating, let pid = w.dock?.parentId else { continue }
+                childrenByParent[pid, default: []].append(i)
+            }
+
+            for rootIdx in windows.indices {
+                let root = windows[rootIdx]
+                guard root.isVisibleInSpace, root.presentation == .floating, root.dock == nil else { continue }
+
+                var treeIndices: [Int] = [rootIdx]
+                var frontier: [String] = [root.id]
+                var seen: Set<String> = [root.id]
+                while let cur = frontier.popLast() {
+                    for childIdx in childrenByParent[cur] ?? [] {
+                        let cid = windows[childIdx].id
+                        if seen.insert(cid).inserted {
+                            treeIndices.append(childIdx)
+                            frontier.append(cid)
+                        }
+                    }
+                }
+
+                // Skip locked trees so pinned windows remain immovable anchors.
+                if treeIndices.contains(where: { windows[$0].isPositionLocked }) {
+                    continue
+                }
+
+                var lo = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+                var hi = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+                for idx in treeIndices {
+                    let half = windows[idx].halfSizeMeters(globalScale: globalScale)
+                    let b = positionBounds(halfSize: half, mode: mode)
+                    let pos = windows[idx].position
+                    lo = simd_max(lo, b.min - pos)
+                    hi = simd_min(hi, b.max - pos)
+                }
+
+                let shiftX: Float = (lo.x <= hi.x) ? min(max(0, lo.x), hi.x) : (lo.x + hi.x) * 0.5
+                let shiftY: Float = (lo.y <= hi.y) ? min(max(0, lo.y), hi.y) : (lo.y + hi.y) * 0.5
+                let shiftZ: Float = (lo.z <= hi.z) ? min(max(0, lo.z), hi.z) : (lo.z + hi.z) * 0.5
+                let shift = SIMD3<Float>(shiftX, shiftY, shiftZ)
+
+                if simd_length(shift) > 0.0001 {
+                    for idx in treeIndices {
+                        windows[idx].position += shift
+                    }
+                }
+            }
         }
     }
 
@@ -571,8 +663,15 @@ enum WMLayoutEngine {
             .sorted { windows[$0].zOrder < windows[$1].zOrder }
         guard !targetIndices.isEmpty else { return }
 
+        let movedIds = Set(targetIndices.map { windows[$0].id })
         for idx in targetIndices {
             windows[idx].dock = nil
+        }
+        // Detach any position-locked child whose parent is being repositioned by tidy.
+        for i in windows.indices where windows[i].isPositionLocked {
+            if let pid = windows[i].dock?.parentId, movedIds.contains(pid) {
+                windows[i].dock = nil
+            }
         }
 
         let gapX: Float = dockGapX
@@ -661,6 +760,15 @@ enum WMLayoutEngine {
                 let half = windows[idx].halfSizeMeters(globalScale: globalScale)
                 windows[idx].position = clampPosition(SIMD3<Float>(x, y, 0), halfSize: half, mode: mode)
             }
+        }
+
+        if windows.contains(where: { $0.isVisibleInSpace && $0.presentation == .floating && $0.isPositionLocked }) {
+            resolveNonDockedOverlaps(
+                movingClusterIds: movedIds,
+                windows: &windows,
+                globalScale: globalScale,
+                mode: mode
+            )
         }
     }
 }

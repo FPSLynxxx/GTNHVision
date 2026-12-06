@@ -16,25 +16,29 @@ struct WMSpawnedWindowView: View {
         return nil
     }
 
-    private var worldPinBlockTarget: (x: Int, y: Int, z: Int)? {
+    private var worldPinTargetInfo: (x: Int, y: Int, z: Int, label: String)? {
         if let snap = window.payload.lockedSnapshot {
-            return (snap.x, snap.y, snap.z)
+            return (snap.x, snap.y, snap.z, "\(snap.name) · \(snap.x), \(snap.y), \(snap.z)")
         }
         if let dashId = window.payload.dashboardId,
            let dash = dashboardStore.dashboards.first(where: { $0.id == dashId }) {
             for widget in dash.widgets {
                 if let firstCoord = widget.source.boundBlockCoords {
-                    return firstCoord
+                    return (firstCoord.x, firstCoord.y, firstCoord.z, "\(widget.label) · \(firstCoord.x), \(firstCoord.y), \(firstCoord.z)")
                 }
             }
         }
         if let r = sceneManager.inspectedBlock {
-            return (r.x, r.y, r.z)
+            return (r.x, r.y, r.z, "\(r.name) · \(r.x), \(r.y), \(r.z)")
         }
         if let firstAlert = sceneManager.alertBeacons.first {
-            return (firstAlert.x, firstAlert.y, firstAlert.z)
+            return (firstAlert.x, firstAlert.y, firstAlert.z, "\(firstAlert.label) · \(firstAlert.x), \(firstAlert.y), \(firstAlert.z)")
         }
         return nil
+    }
+
+    private var worldPinBlockTarget: (x: Int, y: Int, z: Int)? {
+        worldPinTargetInfo.map { ($0.x, $0.y, $0.z) }
     }
 
     var body: some View {
@@ -77,6 +81,7 @@ struct WMSpawnedWindowView: View {
                 onPinIn3DWorld: worldPinBlockTarget.map { target in
                     { wm.setPresentation(id: window.id, mode: .worldPinned(x: target.x, y: target.y, z: target.z)) }
                 },
+                worldPinTargetLabel: worldPinTargetInfo?.label,
                 onRestoreFromStatusBar: { wm.setPresentation(id: window.id, mode: .floating) },
                 onMinimize: { wm.minimize(id: window.id) },
                 onClose: { wm.close(id: window.id) }
@@ -171,14 +176,20 @@ struct WMSpawnedWindowView: View {
                     cache: wm.imageCache,
                     isImmersive: sceneManager.isImmersiveOpen,
                     onFlyHere: { sceneManager.teleportTo(x: snap.x, y: snap.y, z: snap.z) },
-                    onDuplicateAndLock: { _ = wm.duplicateAndLockWaila(result: snap) },
-                    onPinCopyIn3D: {
-                        _ = wm.duplicateAndLockWaila(
-                            result: snap,
-                            presentation: .worldPinned(x: snap.x, y: snap.y, z: snap.z)
-                        )
+                    onDuplicateAndLock: { _ = wm.duplicateAndLockWaila(result: snap, dim: sceneManager.currentDimension) },
+                    onPinCopyIn3D: { _ = wm.pinWailaInWorld(result: snap, dim: sceneManager.currentDimension) },
+                    onRetryValidation: {
+                        if window.payload.isLockedWaila {
+                            wm.validateLockedWindows(using: bridge, currentDim: sceneManager.currentDimension)
+                        } else if bridge.isConnected {
+                            bridge.sendInspectRequest(
+                                fx: Float(snap.x) + 0.5,
+                                fy: Float(snap.y) + 0.5,
+                                fz: Float(snap.z) + 0.5,
+                                dim: sceneManager.currentDimension
+                            )
+                        }
                     },
-                    onRetryValidation: { wm.validateLockedWindows(using: bridge) },
                     onDismiss: { wm.close(id: window.id) }
                 )
             } else {
@@ -267,6 +278,9 @@ struct WMTabletopStageBarView: View {
                         .font(.callout.weight(.medium))
                         .frame(minWidth: 110, maxWidth: 170)
                         .focused($nameFieldFocused)
+                        .onAppear {
+                            Task { @MainActor in nameFieldFocused = true }
+                        }
                         .onSubmit {
                             onRename(draftName)
                             isEditingName = false
@@ -313,14 +327,14 @@ struct WMTabletopStageBarView: View {
                         Image(systemName: "pin.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.orange)
+                    } else if isResizing {
+                        Text("Resizing")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.accentColor)
                     } else if let grp = lockGroup {
                         Circle()
                             .fill(grp.color.swiftUIColor)
                             .frame(width: 9, height: 9)
-                    } else if isResizing {
-                        Text("\(Int(round(window.userScale * 100)))%")
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(Color.accentColor)
                     }
                 }
             }
@@ -332,7 +346,6 @@ struct WMTabletopStageBarView: View {
                     Button {
                         draftName = window.customName ?? window.title
                         isEditingName = true
-                        nameFieldFocused = true
                     } label: {
                         Label("Rename Stage", systemImage: "pencil")
                     }
@@ -362,13 +375,16 @@ struct WMTabletopStageBarView: View {
                             Button(action: onMatchNeighborHeight) {
                                 Label("Match Neighbor Height", systemImage: "arrow.up.and.down.text.horizontal")
                             }
+                            .disabled(window.isPositionLocked)
                         }
                         Button { onAdjustDockSlide(-0.04) } label: {
                             Label(dock.edge.isHorizontalNeighbor ? "Nudge Down" : "Nudge Left", systemImage: dock.edge.isHorizontalNeighbor ? "arrow.down" : "arrow.left")
                         }
+                        .disabled(window.isPositionLocked)
                         Button { onAdjustDockSlide(0.04) } label: {
                             Label(dock.edge.isHorizontalNeighbor ? "Nudge Up" : "Nudge Right", systemImage: dock.edge.isHorizontalNeighbor ? "arrow.up" : "arrow.right")
                         }
+                        .disabled(window.isPositionLocked)
                         Button(role: .destructive, action: onUndock) {
                             Label("Undock from Neighbor", systemImage: "link.badge.minus")
                         }
@@ -431,7 +447,7 @@ private struct WMLockedAwareWailaBodyView: View {
             if hasCachedImg && window.payload.validationError == nil && snap.wailaError == nil,
                let key = window.payload.cachedImageKey {
                 WMCachedImageView(cacheKey: key, fallbackBase64: snap.wailaImage, cache: cache)
-                    .frame(maxHeight: 150)
+                    .frame(maxHeight: 216)
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
             }
@@ -439,6 +455,7 @@ private struct WMLockedAwareWailaBodyView: View {
                 result: snap,
                 isImmersive: isImmersive,
                 isLockedCopy: window.payload.isLockedWaila,
+                isLiveAutoUpdate: window.payload.isLiveAutoUpdateEnabled,
                 hasExternalCachedImage: hasCachedImg,
                 validationError: window.payload.validationError,
                 onFlyHere: onFlyHere,
@@ -478,7 +495,7 @@ struct AlertsWindowView: View {
                         .font(.caption.bold())
                         .foregroundStyle(Color.white)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)

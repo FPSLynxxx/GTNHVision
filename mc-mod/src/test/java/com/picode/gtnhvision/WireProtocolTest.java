@@ -303,4 +303,36 @@ public class WireProtocolTest {
         assertEquals(-1024, bb.getInt());
         assertEquals(0, bb.remaining());
     }
+
+    @Test
+    public void testLanWebSocketNonDroppableClassificationAndConnectionGeneration() {
+        // Non-droppable stateful frames + WS Ping/Pong (P1-2.1)
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x09, new byte[0]));
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x0A, new byte[0]));
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_HELLO_ATLAS, 0, 0, 0, 0 }));
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_MESH_UNLOAD, 0, 0, 0, 0 }));
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_ATLAS_TILE_PATCH, 0, 0, 0, 0 }));
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_INSPECT_RESPONSE, 0, 0, 0, 0 }));
+
+        // 0x03 DH block atlas (tier byte at offset 9 == 0xFF) is non-droppable, while normal DH tile (tier=1) is droppable
+        byte[] dhAtlas = new byte[10];
+        dhAtlas[0] = WireProtocol.MSG_DH_LOD_TILE_MESH;
+        dhAtlas[9] = (byte) 0xFF;
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, dhAtlas));
+
+        byte[] dhTile = new byte[10];
+        dhTile[0] = WireProtocol.MSG_DH_LOD_TILE_MESH;
+        dhTile[9] = 1;
+        assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, dhTile));
+
+        // Droppable periodic / mesh frames
+        assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_NEAR_SUBCHUNK_MESH, 0, 0, 0, 0 }));
+        assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_ENTITY_BATCH, 0, 0, 0, 0 }));
+        assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_TELEMETRY_TICK, 0, 0, 0, 0 }));
+        assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_ALERT_BEACONS, 0, 0, 0, 0 }));
+
+        LanWebSocketServer srv = new LanWebSocketServer(0);
+        assertEquals(0L, srv.getConnectionGeneration());
+        assertFalse(srv.hasClients());
+    }
 }

@@ -378,5 +378,79 @@ final class WMLayoutAndPersistenceTests: XCTestCase {
         )
         store.applyLiveWailaUpdate(brokenAck)
         XCTAssertEqual(store.window(id: locked.id)?.payload.validationError, "Block removed")
+        XCTAssertEqual(store.window(id: locked.id)?.title, "EBF")
+    }
+
+    func testDomain5GeometryCycleTailAndDuplicateWindowDeduplicationRegressions() throws {
+        // 1. boxesOverlap at z = -0.20 matches cylindrical horizontalArcSpacing (no false vertical ejection!)
+        let parent = makeWindow(id: "parent", kind: .waila, pos: SIMD3<Float>(0, 0, -0.20))
+        let childHalf = makeWindow(id: "child", kind: .alerts).halfSizeMeters()
+        let parentHalf = parent.halfSizeMeters()
+        let dockedPos = WMLayoutEngine.dockedPosition(
+            childHalf: childHalf,
+            parentPos: parent.position,
+            parentHalf: parentHalf,
+            edge: .right,
+            slideOffset: 0
+        )
+        let parentBox = WMLayoutEngine.PanelBox(id: parent.id, center: parent.position, halfW: parentHalf.x, halfH: parentHalf.y)
+        let childBox = WMLayoutEngine.PanelBox(id: "child", center: dockedPos, halfW: childHalf.x, halfH: childHalf.y)
+        XCTAssertFalse(
+            WMLayoutEngine.boxesOverlap(parentBox, childBox),
+            "Docked neighbor at z = -0.20 must NOT falsely overlap parent under cylindrical arc spacing"
+        )
+
+        var dockedPair = [
+            parent,
+            makeWindow(id: "child", kind: .alerts, pos: dockedPos, dock: WMDockAttachment(parentId: "parent", edge: .right, slideOffset: 0))
+        ]
+        WMLayoutEngine.resolveDockedLayout(&dockedPair, globalScale: 1.0, clampMode: .immersive)
+        XCTAssertEqual(dockedPair[1].dock?.slideOffset ?? 99, 0, accuracy: 0.001)
+        XCTAssertEqual(dockedPair[1].position.y, parent.position.y, accuracy: 0.001)
+
+        // 2. sanitizeDockGraph clears BOTH nodes of a 2-node cycle a <-> b while preserving tail descendant c -> a
+        var cycleWithTail = [
+            makeWindow(id: "a", pos: SIMD3<Float>(0, 0, 0), dock: WMDockAttachment(parentId: "b", edge: .left, slideOffset: 0)),
+            makeWindow(id: "b", pos: SIMD3<Float>(0.5, 0, 0), dock: WMDockAttachment(parentId: "a", edge: .right, slideOffset: 0)),
+            makeWindow(id: "c", pos: SIMD3<Float>(-0.5, 0, 0), dock: WMDockAttachment(parentId: "a", edge: .bottom, slideOffset: 0))
+        ]
+        WMLayoutEngine.sanitizeDockGraph(&cycleWithTail)
+        XCTAssertNil(cycleWithTail[0].dock)
+        XCTAssertNil(cycleWithTail[1].dock)
+        XCTAssertEqual(cycleWithTail[2].dock?.parentId, "a")
+
+        // 3. Duplicate window IDs & out-of-range scales in persisted state deduplicate safely without crashing
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wm_dup_ids_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileURL = tmpDir.appendingPathComponent("dup_state.json")
+        let persistence = WMPersistence(fileURL: fileURL)
+        var dup1 = makeWindow(id: "dup.card", kind: .alerts, pos: SIMD3<Float>(0.1, 0.0, 0))
+        dup1.title = "First Wins"
+        dup1.userScale = 99.0
+        var dup2 = makeWindow(id: "dup.card", kind: .alerts, pos: SIMD3<Float>(0.2, 0.0, 0))
+        dup2.title = "Second Dropped"
+        let snap = makeSnapshot(windows: [dup1, dup2])
+        let doc = WMPersistedStateV2(
+            schemaVersion: WMPersistedStateV2.currentSchemaVersion,
+            activeMode: .tabletop,
+            modeSnapshots: [WMViewMode.tabletop.rawValue: snap],
+            presets: [
+                WMPreset(id: "p_dup", name: "DupPreset", mode: .tabletop, createdAt: Date(), updatedAt: Date(), snapshot: snap)
+            ]
+        )
+        XCTAssertTrue(persistence.save(doc))
+        let store = WMStore(ephemeral: false, persistence: persistence)
+        let matching = store.windows.filter { $0.id == "dup.card" }
+        XCTAssertEqual(matching.count, 1)
+        XCTAssertEqual(matching.first?.title, "First Wins")
+        XCTAssertEqual(matching.first?.userScale ?? 0, Double(WMWindow.maxScale), accuracy: 0.001)
+        XCTAssertEqual(store.presets.first?.snapshot.windows.filter { $0.id == "dup.card" }.count, 1)
+
+        // 4. Sanitized image cache strips leading dots so files never become hidden dotfiles
+        let cache = WMImageCache(directory: tmpDir)
+        XCTAssertNotNil(cache.storeBase64Sync(tinyPngB64, forKey: "..hidden_key"))
+        XCTAssertNotNil(cache.image(forKey: "..hidden_key"))
     }
 }

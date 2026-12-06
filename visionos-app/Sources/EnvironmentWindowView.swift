@@ -169,19 +169,21 @@ struct EnvironmentWindowView: View {
                         .foregroundStyle(Color.white)
                 }
                 Spacer()
-                Button {
-                    sceneManager.weatherFxEnabled.toggle()
-                } label: {
-                    Text(sceneManager.weatherFxEnabled ? "3D FX: On" : "3D FX: Off")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 42)
+                if sceneManager.currentDimension == 0 {
+                    Button {
+                        sceneManager.weatherFxEnabled.toggle()
+                    } label: {
+                        Text(sceneManager.weatherFxEnabled ? "3D FX: On" : "3D FX: Off")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 42)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.weatherFxEnabled ? Color.cyan.opacity(0.55) : Color.gray.opacity(0.35))
+                    .hoverEffect(.highlight)
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .tint(sceneManager.weatherFxEnabled ? Color.cyan.opacity(0.55) : Color.gray.opacity(0.35))
-                .hoverEffect(.highlight)
             }
 
             if sceneManager.isRainHazardActive {

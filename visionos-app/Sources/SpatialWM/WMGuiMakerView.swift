@@ -9,7 +9,7 @@ struct WMGuiMakerView: View {
     @EnvironmentObject private var wm: WMStore
 
     @State private var newGuiTitle: String = ""
-    @State private var isRenamingGui: Bool = false
+    @State private var renamingDashboardId: String? = nil
     @State private var renameGuiDraft: String = ""
 
     // New / edit widget composer state
@@ -49,18 +49,52 @@ struct WMGuiMakerView: View {
             && draftBlockField.supportsThresholdPercent
     }
 
-    /// True if mode 1 (`Blocks / Totals`) has at least one bound block from selection, existing widget, or live inspection.
+    /// Lookup map of all bound blocks from `editingOriginalWidget` so partial-tray edits preserve evicted blocks in order.
+    private var originalBoundRefsByCoord: [String: BoundBlockRef] {
+        guard let orig = editingOriginalWidget else { return [:] }
+        var map: [String: BoundBlockRef] = [:]
+        switch orig.source {
+        case .worldBlock(let x, let y, let z, let bName, _, let dim):
+            let ref = BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: nil, dim: dim)
+            map[ref.coordKey] = ref
+        case .multiBlockAggregate(let blocks, _, _):
+            for b in blocks where map[b.coordKey] == nil {
+                map[b.coordKey] = b
+            }
+        case .wailaSnapshot(let x, let y, let z, let bName, let dim):
+            let ref = BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: nil, dim: dim)
+            map[ref.coordKey] = ref
+        case .productionChain(let stages):
+            for st in stages {
+                for b in st.blocks where map[b.coordKey] == nil {
+                    map[b.coordKey] = b
+                }
+            }
+        default:
+            break
+        }
+        return map
+    }
+
+    /// True if mode 1 (`Blocks / Totals`) has at least one bound block from selection (tray or retained original) or live inspection.
     private var hasResolvedBlocksForComposer: Bool {
         if !selectedRecentBlockIds.isEmpty {
-            let matchesRecent = selectedRecentBlockIds.contains { sid in
-                dashboardStore.recentInspectedBlocks.contains { $0.id == sid }
+            let origMap = originalBoundRefsByCoord
+            let matchesAny = selectedRecentBlockIds.contains { sid in
+                dashboardStore.recentInspectedBlocks.contains { $0.id == sid } || origMap[sid] != nil
             }
-            if matchesRecent { return true }
-        }
-        if let orig = editingOriginalWidget, !orig.source.allBoundCoords.isEmpty {
-            return true
+            if matchesAny { return true }
         }
         return sceneManager.inspectedBlock != nil
+    }
+
+    private var allowsSourceModeSwitch: Bool {
+        switch draftKind {
+        case .sectionLabel, .wailaThumbnail, .productionChain, .runway:
+            return false
+        case .graph, .progressBar, .metricText, .statusBadge:
+            return true
+        }
     }
 
     var body: some View {
@@ -79,8 +113,10 @@ struct WMGuiMakerView: View {
                 .padding(20)
             }
         }
-        .onChange(of: dashboardStore.activeDashboardId) { _, _ in
-            isRenamingGui = false
+        .onChange(of: dashboardStore.activeDashboardId) { _, newId in
+            if renamingDashboardId != newId {
+                renamingDashboardId = nil
+            }
             confirmDeleteDashboardId = nil
             resetComposer()
         }
@@ -116,7 +152,7 @@ struct WMGuiMakerView: View {
                 .hoverEffect(.highlight)
 
                 Button {
-                    isRenamingGui = false
+                    renamingDashboardId = nil
                     confirmDeleteDashboardId = nil
                     resetComposer()
                     _ = dashboardStore.createPowerTemplate()
@@ -136,7 +172,7 @@ struct WMGuiMakerView: View {
             ForEach(dashboardStore.dashboards) { dash in
                 let isSelected = (dashboardStore.activeDashboard?.id == dash.id)
                 HStack(spacing: 12) {
-                    if isRenamingGui && isSelected {
+                    if renamingDashboardId == dash.id {
                         TextField("GUI Title", text: $renameGuiDraft)
                             .textFieldStyle(.roundedBorder)
                             .focused($isRenameGuiFieldFocused)
@@ -147,7 +183,7 @@ struct WMGuiMakerView: View {
                             commitDashboardRename(dashId: dash.id)
                         }
                         WMHigIconButton(systemImage: "xmark", label: "Cancel Rename", tint: Color.secondary.opacity(0.16)) {
-                            isRenamingGui = false
+                            renamingDashboardId = nil
                         }
                     } else {
                         Button {
@@ -188,7 +224,7 @@ struct WMGuiMakerView: View {
                                 wm.closeDashboardWindowsAcrossModes(dashboardId: dash.id)
                                 dashboardStore.deleteDashboard(id: dash.id)
                                 confirmDeleteDashboardId = nil
-                                isRenamingGui = false
+                                renamingDashboardId = nil
                                 resetComposer()
                                 wm.showToast("Deleted GUI \"\(title)\"", canUndo: false)
                             }
@@ -202,9 +238,9 @@ struct WMGuiMakerView: View {
                             }
                         } else {
                             WMHigIconButton(systemImage: "pencil", label: "Rename \(dash.title)", tint: Color.secondary.opacity(0.14)) {
-                                dashboardStore.activeDashboardId = dash.id
+                                renamingDashboardId = dash.id
                                 renameGuiDraft = dash.title
-                                isRenamingGui = true
+                                dashboardStore.activeDashboardId = dash.id
                                 isRenameGuiFieldFocused = true
                             }
 
@@ -252,28 +288,37 @@ struct WMGuiMakerView: View {
                 .pickerStyle(.menu)
                 .onChange(of: draftKind) { _, next in
                     // Do not clobber an existing widget's custom width/source when loading it into the composer!
-                    if let orig = editingOriginalWidget, orig.kind == next { return }
-                    draftColSpan = next.defaultColSpan
+                    let isOriginalKind = (editingOriginalWidget?.kind == next)
+                    if !isOriginalKind {
+                        draftColSpan = next.defaultColSpan
+                    }
                     switch next {
                     case .wailaThumbnail, .productionChain:
                         draftSourceMode = 1
                         enableThreshold = false
+                    case .runway:
+                        draftSourceMode = 1
+                        if !draftBlockField.supportsRunway {
+                            draftBlockField = .fluidLevel
+                        }
                     case .sectionLabel:
                         draftSourceMode = 2
                         enableThreshold = false
                     default:
-                        if draftSourceMode == 2 {
+                        if !isOriginalKind && draftSourceMode == 2 {
                             draftSourceMode = selectedRecentBlockIds.isEmpty ? 0 : 1
                         }
                     }
                 }
 
-                Picker("Data Source", selection: $draftSourceMode) {
-                    Text("System Metric").tag(0)
-                    Text("Blocks / Totals").tag(1)
-                    Text("Static Text").tag(2)
+                if allowsSourceModeSwitch {
+                    Picker("Data Source", selection: $draftSourceMode) {
+                        Text("System Metric").tag(0)
+                        Text("Blocks / Totals").tag(1)
+                        Text("Static Text").tag(2)
+                    }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
                 if draftSourceMode == 0 {
                     Picker("Telemetry Metric", selection: $draftMetric) {
@@ -289,12 +334,15 @@ struct WMGuiMakerView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.secondary)
 
-                        if let orig = editingOriginalWidget, !orig.source.allBoundCoords.isEmpty,
-                           !selectedRecentBlockIds.contains(where: { sid in dashboardStore.recentInspectedBlocks.contains { $0.id == sid } }) {
+                        let trayIds = Set(dashboardStore.recentInspectedBlocks.map(\.id))
+                        let evictedIds = selectedRecentBlockIds.filter { !trayIds.contains($0) }
+                        if !evictedIds.isEmpty {
+                            let origMap = originalBoundRefsByCoord
+                            let evictedNames = evictedIds.map { origMap[$0]?.blockName ?? $0 }.joined(separator: ", ")
                             HStack(spacing: 8) {
                                 Image(systemName: "link")
                                     .foregroundStyle(Color.accentColor)
-                                Text("Keeping bound: \(orig.source.summaryLabel)")
+                                Text("Retaining \(evictedIds.count) bound block\(evictedIds.count == 1 ? "" : "s") outside tray: \(evictedNames)")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(Color.accentColor)
                                     .lineLimit(2)
@@ -330,7 +378,7 @@ struct WMGuiMakerView: View {
                                             case .fluid: draftBlockField = .fluidLevel
                                             case .item: draftBlockField = .storageCount
                                             case .power: draftBlockField = .energyCharge
-                                            case .machine: draftBlockField = .machineProgress
+                                            case .machine: draftBlockField = (draftKind == .runway) ? .fluidLevel : .machineProgress
                                             }
                                         }
                                     }
@@ -371,8 +419,11 @@ struct WMGuiMakerView: View {
                         }
 
                         if draftKind != .wailaThumbnail {
+                            let allowedFields: [BlockFieldExtractor] = draftKind == .runway
+                                ? BlockFieldExtractor.allCases.filter(\.supportsRunway)
+                                : BlockFieldExtractor.allCases
                             Picker("Field to Read", selection: $draftBlockField) {
-                                ForEach(BlockFieldExtractor.allCases) { f in
+                                ForEach(allowedFields) { f in
                                     Text(f.displayName).tag(f)
                                 }
                             }
@@ -481,29 +532,34 @@ struct WMGuiMakerView: View {
                         source = .systemMetric(draftMetric)
                         fallbackLabel = draftMetric.displayName
                     } else if draftSourceMode == 1 {
-                        // Preserve exact tap order for Production Chains and Multi-Block Aggregates!
-                        let pickedEntries: [RecentBlockEntry] = selectedRecentBlockIds.compactMap { sid in
-                            dashboardStore.recentInspectedBlocks.first(where: { $0.id == sid })
-                        }
-                        let slotVal: Int? = (draftBlockField == .storageCount && draftDrawerSlot >= 0) ? draftDrawerSlot : nil
-                        let boundRefs: [BoundBlockRef] = {
-                            if !pickedEntries.isEmpty {
-                                return pickedEntries.map { BoundBlockRef(x: $0.x, y: $0.y, z: $0.z, blockName: $0.name, slot: slotVal, dim: $0.dim) }
+                        // Preserve exact tap/original order AND any evicted bound blocks outside the 16-item recent tray!
+                        let origMap = originalBoundRefsByCoord
+                        let effectiveField: BlockFieldExtractor = (draftKind == .runway && !draftBlockField.supportsRunway)
+                            ? .fluidLevel
+                            : draftBlockField
+                        let slotVal: Int? = (effectiveField == .storageCount && draftDrawerSlot >= 0) ? draftDrawerSlot : nil
+                        let resolvedSelection: [BoundBlockRef] = selectedRecentBlockIds.compactMap { sid in
+                            if let entry = dashboardStore.recentInspectedBlocks.first(where: { $0.id == sid }) {
+                                return BoundBlockRef(
+                                    x: entry.x, y: entry.y, z: entry.z,
+                                    blockName: entry.name,
+                                    slot: slotVal,
+                                    dim: entry.dim ?? sceneManager.currentDimension
+                                )
                             }
-                            // Preserve existing widget's block binding when editing after a relaunch (recent tray is ephemeral)
-                            if let orig = editingOriginalWidget {
-                                switch orig.source {
-                                case .worldBlock(let x, let y, let z, let bName, _):
-                                    return [BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: slotVal, dim: nil)]
-                                case .multiBlockAggregate(let blocks, _, _):
-                                    return blocks.map { BoundBlockRef(x: $0.x, y: $0.y, z: $0.z, blockName: $0.blockName, slot: slotVal, dim: $0.dim) }
-                                case .wailaSnapshot(let x, let y, let z, let bName):
-                                    return [BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: nil, dim: nil)]
-                                case .productionChain(let stages):
-                                    return stages.flatMap(\.blocks)
-                                default:
-                                    break
-                                }
+                            if let existing = origMap[sid] {
+                                return BoundBlockRef(
+                                    x: existing.x, y: existing.y, z: existing.z,
+                                    blockName: existing.blockName,
+                                    slot: slotVal,
+                                    dim: existing.dim
+                                )
+                            }
+                            return nil
+                        }
+                        let boundRefs: [BoundBlockRef] = {
+                            if !resolvedSelection.isEmpty {
+                                return resolvedSelection
                             }
                             if let blk = sceneManager.inspectedBlock {
                                 return [BoundBlockRef(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, slot: slotVal, dim: sceneManager.currentDimension)]
@@ -512,7 +568,11 @@ struct WMGuiMakerView: View {
                         }()
 
                         if draftKind == .wailaThumbnail, let first = boundRefs.first {
-                            source = .wailaSnapshot(x: first.x, y: first.y, z: first.z, blockName: first.blockName)
+                            source = .wailaSnapshot(
+                                x: first.x, y: first.y, z: first.z,
+                                blockName: first.blockName,
+                                dim: first.dim ?? sceneManager.currentDimension
+                            )
                             fallbackLabel = first.blockName
                         } else if draftKind == .productionChain && !boundRefs.isEmpty {
                             // Preserve existing per-stage fields/labels/accents verbatim if user didn't change the picked block set!
@@ -521,14 +581,28 @@ struct WMGuiMakerView: View {
                                selectedRecentBlockIds == originalSelectedBlockIds {
                                 source = .productionChain(stages: existingStages)
                             } else {
+                                let existingStageByCoord: [String: ChainStageBinding] = {
+                                    guard let orig = editingOriginalWidget,
+                                          case .productionChain(let existingStages) = orig.source else { return [:] }
+                                    var byKey: [String: ChainStageBinding] = [:]
+                                    for st in existingStages {
+                                        if let firstKey = st.blocks.first?.coordKey, byKey[firstKey] == nil {
+                                            byKey[firstKey] = st
+                                        }
+                                    }
+                                    return byKey
+                                }()
                                 let stages = boundRefs.map { ref -> ChainStageBinding in
+                                    if let preserved = existingStageByCoord[ref.coordKey] {
+                                        return preserved
+                                    }
                                     let entry = dashboardStore.recentInspectedBlocks.first { $0.id == ref.coordKey }
                                     let f: BlockFieldExtractor = {
                                         switch entry?.category {
                                         case .fluid: return .fluidLevel
                                         case .item: return .storageCount
                                         case .power: return .energyCharge
-                                        default: return draftBlockField
+                                        default: return effectiveField
                                         }
                                     }()
                                     return ChainStageBinding(label: ref.blockName, blocks: [ref], field: f, accent: draftAccent)
@@ -537,10 +611,15 @@ struct WMGuiMakerView: View {
                             }
                             fallbackLabel = "Production Chain"
                         } else if boundRefs.count >= 2 || slotVal != nil {
-                            source = .multiBlockAggregate(blocks: boundRefs, field: draftBlockField, op: draftAggregateOp)
-                            fallbackLabel = boundRefs.count >= 2 ? "Total \(draftBlockField.displayName)" : (boundRefs.first?.blockName ?? "Drawer")
+                            source = .multiBlockAggregate(blocks: boundRefs, field: effectiveField, op: draftAggregateOp)
+                            fallbackLabel = boundRefs.count >= 2 ? "Total \(effectiveField.displayName)" : (boundRefs.first?.blockName ?? "Drawer")
                         } else if let first = boundRefs.first {
-                            source = .worldBlock(x: first.x, y: first.y, z: first.z, blockName: first.blockName, field: draftBlockField)
+                            source = .worldBlock(
+                                x: first.x, y: first.y, z: first.z,
+                                blockName: first.blockName,
+                                field: effectiveField,
+                                dim: first.dim ?? sceneManager.currentDimension
+                            )
                             fallbackLabel = first.blockName
                         } else {
                             source = .staticText("Unassigned Block")
@@ -676,7 +755,7 @@ struct WMGuiMakerView: View {
 
     private func createNewBlankGuiFromInput() {
         let trimmed = newGuiTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        isRenamingGui = false
+        renamingDashboardId = nil
         confirmDeleteDashboardId = nil
         resetComposer()
         _ = dashboardStore.createBlankDashboard(title: trimmed.isEmpty ? "Custom GUI \(dashboardStore.dashboards.count + 1)" : trimmed)
@@ -689,7 +768,7 @@ struct WMGuiMakerView: View {
         if !trimmed.isEmpty {
             wm.syncDashboardTitleAcrossModes(dashboardId: dashId, title: trimmed)
         }
-        isRenamingGui = false
+        renamingDashboardId = nil
     }
 
     private func slotMenuLabel(index: Int, pos: String, names: [String]) -> String {
@@ -713,17 +792,17 @@ struct WMGuiMakerView: View {
         case .systemMetric(let metric):
             draftSourceMode = 0
             draftMetric = metric
-        case .worldBlock(let x, let y, let z, _, let field):
+        case .worldBlock(let x, let y, let z, _, let field, _):
             draftSourceMode = 1
-            draftBlockField = field
+            draftBlockField = (w.kind == .runway && !field.supportsRunway) ? .fluidLevel : field
             selectedRecentBlockIds = ["\(x),\(y),\(z)"]
         case .multiBlockAggregate(let blocks, let field, let op):
             draftSourceMode = 1
-            draftBlockField = field
+            draftBlockField = (w.kind == .runway && !field.supportsRunway) ? .fluidLevel : field
             draftAggregateOp = op
             draftDrawerSlot = blocks.first?.slot ?? -1
             selectedRecentBlockIds = blocks.map(\.coordKey)
-        case .wailaSnapshot(let x, let y, let z, _):
+        case .wailaSnapshot(let x, let y, let z, _, _):
             draftSourceMode = 1
             selectedRecentBlockIds = ["\(x),\(y),\(z)"]
         case .productionChain(let stages):

@@ -3,23 +3,30 @@ package com.picode.gtnhvision;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.File;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -35,10 +42,17 @@ public final class LanWebSocketServer {
     private static final int MAX_HEADER_LINES = 64;
     private static final int MAX_LINE_LENGTH = 4096;
     private static final int OUTBOUND_QUEUE_CAPACITY = 8192;
+    private static final int DROPPABLE_HIGH_WATER = 7168;
+    private static final int CLIENT_READ_TIMEOUT_MS = 30_000;
+    private static final long PING_INTERVAL_MS = 10_000L;
+    private static final byte[] EMPTY_PAYLOAD = new byte[0];
     private static final long MAX_TELEMETRY_LOG_BYTES = 10L * 1024L * 1024L;
 
     private final int port;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicInteger activeSessions = new AtomicInteger(0);
+    private final AtomicLong totalConnections = new AtomicLong(0);
+    private final Object membershipLock = new Object();
     private volatile ServerSocket serverSocket;
     private volatile Thread acceptThread;
 
@@ -85,14 +99,22 @@ public final class LanWebSocketServer {
                 Thread.currentThread().interrupt();
             }
         }
-        for (ClientSession c : clients) {
+        List<ClientSession> toClose;
+        synchronized (membershipLock) {
+            toClose = new ArrayList<>(clients);
+            clients.clear();
+        }
+        for (ClientSession c : toClose) {
             c.close();
         }
-        clients.clear();
     }
 
     public boolean hasClients() {
         return !clients.isEmpty();
+    }
+
+    public long getConnectionGeneration() {
+        return totalConnections.get();
     }
 
     public int getCachedMeshCount() {
@@ -100,33 +122,93 @@ public final class LanWebSocketServer {
     }
 
     public void setHelloAtlas(byte[] frame) {
-        this.cachedHelloAtlas = frame;
-        for (ClientSession c : clients) {
-            c.sendPriorityBinary(frame);
+        synchronized (membershipLock) {
+            this.cachedHelloAtlas = frame;
+            if (frame == null) return;
+            for (ClientSession c : clients) {
+                c.sendPriorityBinary(frame);
+            }
+        }
+    }
+
+    public void sendHelloToNewClients(byte[] frame, long sinceSessionId) {
+        if (frame == null) return;
+        synchronized (membershipLock) {
+            this.cachedHelloAtlas = frame;
+            for (ClientSession c : clients) {
+                if (c.sessionId > sinceSessionId) {
+                    c.sendPriorityBinary(frame);
+                }
+            }
+        }
+    }
+
+    public void sendToNewClients(byte[] frame, long sinceSessionId) {
+        if (frame == null) return;
+        synchronized (membershipLock) {
+            for (ClientSession c : clients) {
+                if (c.sessionId > sinceSessionId) {
+                    c.sendBinary(frame);
+                }
+            }
         }
     }
 
     public void putAndBroadcastSubchunk(String key, byte[] frame) {
-        cachedSubchunks.put(key, frame);
-        broadcast(frame);
+        synchronized (membershipLock) {
+            cachedSubchunks.put(key, frame);
+            broadcastLocked(frame);
+        }
     }
 
     public void removeAndBroadcastSubchunk(String key, byte[] clearOrUnloadFrame) {
-        cachedSubchunks.remove(key);
-        broadcast(clearOrUnloadFrame);
+        synchronized (membershipLock) {
+            cachedSubchunks.remove(key);
+            broadcastLocked(clearOrUnloadFrame);
+        }
     }
 
     public void clearCache() {
-        cachedSubchunks.clear();
+        synchronized (membershipLock) {
+            cachedSubchunks.clear();
+        }
     }
 
     public void broadcast(byte[] binaryFrame) {
+        if (binaryFrame == null) {
+            return;
+        }
+        synchronized (membershipLock) {
+            broadcastLocked(binaryFrame);
+        }
+    }
+
+    private void broadcastLocked(byte[] binaryFrame) {
         if (binaryFrame == null || clients.isEmpty()) {
             return;
         }
         for (ClientSession c : clients) {
             c.sendBinary(binaryFrame);
         }
+    }
+
+    static boolean isNonDroppableFrame(int opcode, byte[] payload) {
+        if (opcode == 0x09 || opcode == 0x0A) {
+            return true;
+        }
+        if (opcode != 0x02 || payload == null || payload.length == 0) {
+            return false;
+        }
+        byte msgType = payload[0];
+        if (msgType == WireProtocol.MSG_HELLO_ATLAS
+                || msgType == WireProtocol.MSG_MESH_UNLOAD
+                || msgType == WireProtocol.MSG_ATLAS_TILE_PATCH
+                || msgType == WireProtocol.MSG_INSPECT_RESPONSE) {
+            return true;
+        }
+        return msgType == WireProtocol.MSG_DH_LOD_TILE_MESH
+                && payload.length >= 10
+                && (payload[9] & 0xFF) == 0xFF;
     }
 
     private void acceptLoop() {
@@ -139,21 +221,30 @@ public final class LanWebSocketServer {
             GTNHVisionMod.LOG.info("GTNHVision WebSocket bridge listening on ws://0.0.0.0:{}/ws", port);
             while (running.get()) {
                 Socket sock = ss.accept();
-                if (clients.size() >= MAX_CLIENTS) {
+                if (activeSessions.incrementAndGet() > MAX_CLIENTS) {
+                    activeSessions.decrementAndGet();
                     try { sock.close(); } catch (IOException ignored) {}
                     continue;
                 }
-                sock.setTcpNoDelay(true);
-                ClientSession session = new ClientSession(sock);
-                Thread t = new Thread(session::run, "GTNHVision-WS-Client-" + sock.getRemoteSocketAddress());
-                t.setDaemon(true);
-                t.start();
+                try {
+                    sock.setTcpNoDelay(true);
+                    sock.setKeepAlive(true);
+                    ClientSession session = new ClientSession(sock);
+                    Thread t = new Thread(session::run, "GTNHVision-WS-Client-" + sock.getRemoteSocketAddress());
+                    t.setDaemon(true);
+                    t.start();
+                } catch (Throwable t) {
+                    activeSessions.decrementAndGet();
+                    try { sock.close(); } catch (IOException ignored) {}
+                }
             }
         } catch (IOException e) {
             if (running.get()) {
                 GTNHVisionMod.LOG.error("WebSocket accept loop error", e);
             }
         } finally {
+            running.set(false);
+            serverSocket = null;
             if (ss != null) {
                 try { ss.close(); } catch (IOException ignored) {}
             }
@@ -195,7 +286,11 @@ public final class LanWebSocketServer {
                 if (bak.exists()) bak.delete();
                 telemetryLogFile.renameTo(bak);
             }
-            try (BufferedWriter bw = new BufferedWriter(new FileWriter(telemetryLogFile, true))) {
+            try (BufferedWriter bw = Files.newBufferedWriter(
+                    telemetryLogFile.toPath(),
+                    StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.APPEND)) {
                 bw.write(json);
                 bw.newLine();
             }
@@ -218,8 +313,10 @@ public final class LanWebSocketServer {
 
     private final class ClientSession {
         private final Socket socket;
+        private final Object enqueueLock = new Object();
         private final ArrayBlockingQueue<OutboundFrame> outbound = new ArrayBlockingQueue<>(OUTBOUND_QUEUE_CAPACITY);
         private final AtomicBoolean closed = new AtomicBoolean(false);
+        private volatile long sessionId;
         private OutputStream out;
         private Thread writerThread;
 
@@ -237,25 +334,41 @@ public final class LanWebSocketServer {
                     close();
                     return;
                 }
-                socket.setSoTimeout(0);
+                socket.setSoTimeout(CLIENT_READ_TIMEOUT_MS);
 
                 // Start dedicated writer thread before enqueueing initial snapshot
                 writerThread = new Thread(this::writeLoop, "GTNHVision-WS-Write-" + socket.getRemoteSocketAddress());
                 writerThread.setDaemon(true);
                 writerThread.start();
 
-                // Enqueue initial atlas + cached meshes BEFORE registering in `clients` so live 0x0C patches
-                // are strictly ordered AFTER 0x01 HELLO_ATLAS!
-                byte[] atlas = cachedHelloAtlas;
-                if (atlas != null) {
-                    enqueueFrame(0x02, atlas, true);
+                // Atomically enqueue initial atlas + cached meshes AND register in `clients` under `membershipLock`
+                // (strict lock order: membershipLock -> enqueueLock) so no setHelloAtlas/unload is missed and no
+                // session can join after stop().
+                boolean registered;
+                synchronized (membershipLock) {
+                    if (!running.get() || closed.get()) {
+                        registered = false;
+                    } else {
+                        byte[] atlas = cachedHelloAtlas;
+                        if (atlas != null) {
+                            enqueueFrame(0x02, atlas, true);
+                        }
+                        for (byte[] mesh : cachedSubchunks.values()) {
+                            enqueueFrame(0x02, mesh, false);
+                        }
+                        this.sessionId = totalConnections.incrementAndGet();
+                        clients.add(this);
+                        registered = true;
+                    }
                 }
-                for (byte[] mesh : cachedSubchunks.values()) {
-                    enqueueFrame(0x02, mesh, false);
+                if (!registered) {
+                    close();
+                    return;
                 }
+                GTNHVisionMod.LOG.info("Apple Vision Pro connected from {} (session #{})", socket.getRemoteSocketAddress(), sessionId);
 
-                clients.add(this);
-                GTNHVisionMod.LOG.info("Apple Vision Pro connected from {}", socket.getRemoteSocketAddress());
+                ByteArrayOutputStream fragBuf = null;
+                int fragOpcode = -1;
 
                 // Read frames until closed
                 while (running.get() && !closed.get() && !socket.isClosed()) {
@@ -264,6 +377,7 @@ public final class LanWebSocketServer {
                     int b1 = in.read();
                     if (b1 < 0) break;
 
+                    boolean fin = (b0 & 0x80) != 0;
                     int opcode = b0 & 0x0F;
                     boolean masked = (b1 & 0x80) != 0;
                     long payloadLen = b1 & 0x7F;
@@ -273,6 +387,10 @@ public final class LanWebSocketServer {
                         payloadLen = in.readLong();
                     }
                     if (payloadLen < 0 || payloadLen > MAX_INCOMING_FRAME_BYTES) {
+                        break;
+                    }
+                    // RFC 6455: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes
+                    if ((opcode & 0x08) != 0 && (!fin || payloadLen > 125)) {
                         break;
                     }
 
@@ -291,15 +409,46 @@ public final class LanWebSocketServer {
                     if (opcode == 0x08) {
                         break; // Close
                     } else if (opcode == 0x09) {
-                        enqueueFrame(0x0A, payload, false); // Pong routed safely through writer thread!
-                    } else if (opcode == 0x02) {
-                        handleIncomingBinary(payload);
+                        enqueueFrame(0x0A, payload, true); // Pong routed safely through writer thread!
+                    } else if (opcode == 0x0A) {
+                        // Unsolicited or solicited Pong — silently accept (read already reset soTimeout)
+                    } else if (opcode == 0x02 || opcode == 0x01) {
+                        if (fragBuf != null) {
+                            break; // New data frame started while fragmented frame still in progress
+                        }
+                        if (fin) {
+                            if (opcode == 0x02) {
+                                handleIncomingBinary(payload);
+                            }
+                        } else {
+                            fragBuf = new ByteArrayOutputStream(Math.min(Math.max(payload.length * 2, 256), MAX_INCOMING_FRAME_BYTES));
+                            fragBuf.write(payload);
+                            fragOpcode = opcode;
+                        }
+                    } else if (opcode == 0x00) {
+                        if (fragBuf == null) {
+                            break; // Unexpected continuation frame
+                        }
+                        if (fragBuf.size() + payload.length > MAX_INCOMING_FRAME_BYTES) {
+                            break;
+                        }
+                        fragBuf.write(payload);
+                        if (fin) {
+                            byte[] assembled = fragBuf.toByteArray();
+                            int completedOpcode = fragOpcode;
+                            fragBuf = null;
+                            fragOpcode = -1;
+                            if (completedOpcode == 0x02) {
+                                handleIncomingBinary(assembled);
+                            }
+                        }
                     }
                 }
             } catch (IOException ignored) {
             } finally {
                 clients.remove(this);
                 close();
+                activeSessions.decrementAndGet();
                 GTNHVisionMod.LOG.info("Apple Vision Pro disconnected: {}", socket.getRemoteSocketAddress());
             }
         }
@@ -307,18 +456,35 @@ public final class LanWebSocketServer {
         private void writeLoop() {
             try {
                 int unflushedBytes = 0;
+                long lastPingMs = System.currentTimeMillis();
                 while (!closed.get() && !socket.isClosed()) {
-                    OutboundFrame frame = outbound.take();
-                    if (frame.poison) {
-                        break;
-                    }
-                    sendRawFrame(frame.opcode, frame.payload);
-                    unflushedBytes += frame.payload.length;
-                    if (outbound.isEmpty() || unflushedBytes >= 32768) {
+                    OutboundFrame frame = outbound.poll(1000L, TimeUnit.MILLISECONDS);
+                    if (frame != null) {
+                        if (frame.poison) {
+                            break;
+                        }
+                        sendRawFrame(frame.opcode, frame.payload);
+                        unflushedBytes += frame.payload.length;
+                        if (outbound.isEmpty() || unflushedBytes >= 32768) {
+                            if (out != null && !socket.isClosed()) {
+                                out.flush();
+                            }
+                            unflushedBytes = 0;
+                        }
+                    } else if (unflushedBytes > 0) {
                         if (out != null && !socket.isClosed()) {
                             out.flush();
                         }
                         unflushedBytes = 0;
+                    }
+                    long now = System.currentTimeMillis();
+                    if (!closed.get() && !socket.isClosed() && now - lastPingMs >= PING_INTERVAL_MS) {
+                        sendRawFrame(0x09, EMPTY_PAYLOAD);
+                        if (out != null && !socket.isClosed()) {
+                            out.flush();
+                        }
+                        unflushedBytes = 0;
+                        lastPingMs = now;
                     }
                 }
             } catch (InterruptedException ignored) {
@@ -340,22 +506,25 @@ public final class LanWebSocketServer {
 
         private void enqueueFrame(int opcode, byte[] payload, boolean mustDeliver) {
             if (closed.get() || payload == null) return;
-            OutboundFrame f = new OutboundFrame(opcode, payload, false);
-            if (!outbound.offer(f)) {
-                if (mustDeliver) {
-                    outbound.clear();
-                    if (!outbound.offer(f)) {
-                        clients.remove(this);
-                        close();
-                    }
-                } else {
-                    // Drop oldest stale frame on mild backpressure; if still full, close stalled client
-                    outbound.poll();
-                    if (!outbound.offer(f)) {
-                        clients.remove(this);
-                        close();
+            boolean nonDroppable = mustDeliver || isNonDroppableFrame(opcode, payload);
+            boolean shouldClose = false;
+            synchronized (enqueueLock) {
+                if (closed.get()) return;
+                if (!nonDroppable && outbound.size() >= DROPPABLE_HIGH_WATER) {
+                    // Shed incoming droppable frame at high-water mark so stateful frames & head order stay intact
+                    return;
+                }
+                OutboundFrame f = new OutboundFrame(opcode, payload, false);
+                if (!outbound.offer(f)) {
+                    if (nonDroppable) {
+                        // Queue is completely full of non-droppable frames (stalled client): disconnect cleanly
+                        shouldClose = true;
                     }
                 }
+            }
+            if (shouldClose) {
+                clients.remove(this);
+                close();
             }
         }
 
@@ -380,8 +549,10 @@ public final class LanWebSocketServer {
 
         void close() {
             if (!closed.compareAndSet(false, true)) return;
-            outbound.clear();
-            outbound.offer(OutboundFrame.POISON);
+            synchronized (enqueueLock) {
+                outbound.clear();
+                outbound.offer(OutboundFrame.POISON);
+            }
             try {
                 socket.close();
             } catch (IOException ignored) {}

@@ -63,9 +63,9 @@ final class BridgeClient: ObservableObject {
     private var reconnectAttempt: Int = 0
     private var userRequestedDisconnect: Bool = false
     private var connectionGen: UInt64 = 0
-    private var hasInstalledAtlasForSession: Bool = false
-    private var preAtlasPatchQueue: [[(Int, Int, Int, Int, CGImage)]] = []
     private let jsonDecoder = JSONDecoder()
+    private static let runSelfTestMarker = Data("\"runSelfTest\"".utf8)
+    private static let widgetPollMarker = Data("\"widgetPoll\"".utf8)
     /// True between an inspect request and its cancellation; the bridge streams tooltip updates meanwhile.
     private var isInspectStreamActive = false
     /// Debounced hands-free Crosshair WAILA auto-sync state for Virtual-Monitor Companion Mode.
@@ -88,6 +88,12 @@ final class BridgeClient: ObservableObject {
         startConnection(isRetry: false)
     }
 
+    /// Connects only when idle; never cancels an in-flight handshake/retry or overrides an explicit user Disconnect.
+    func connectIfIdle() {
+        guard !isConnected && !isConnecting && !isReconnecting && !userRequestedDisconnect else { return }
+        connect()
+    }
+
     /// Normalizes user-entered host strings (`192.168.1.99:8765`, `ws://...`, `wss://...`, trailing `/ws` or `/`) into a WebSocket URL.
     static func normalizeWebSocketURL(from rawHost: String) -> URL? {
         var cleaned = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -102,8 +108,11 @@ final class BridgeClient: ObservableObject {
         if cleaned.lowercased().hasSuffix("/ws") {
             cleaned = String(cleaned.dropLast(3))
         }
-        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
         guard !cleaned.isEmpty,
+              !cleaned.hasPrefix("/"),
               !cleaned.contains(where: { $0.isWhitespace }),
               let url = URL(string: "ws://\(cleaned)/ws"),
               let host = url.host, !host.isEmpty else {
@@ -122,8 +131,6 @@ final class BridgeClient: ObservableObject {
         teardownSocket(markManualDisconnect: false)
         connectionGen &+= 1
         let gen = connectionGen
-        hasInstalledAtlasForSession = false
-        preAtlasPatchQueue.removeAll()
         sceneManager.clearWorld()
         sceneManager.resetWorldOriginLock()
         guard let url = Self.normalizeWebSocketURL(from: hostAddress) else {
@@ -165,8 +172,6 @@ final class BridgeClient: ObservableObject {
         lastAutoInspectedCrosshair = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
-        hasInstalledAtlasForSession = false
-        preAtlasPatchQueue.removeAll()
         let wasConnected = isConnected
         if isConnected { isConnected = false }
         if isConnecting { isConnecting = false }
@@ -228,6 +233,20 @@ final class BridgeClient: ObservableObject {
         sendCameraFocus(dim: dim, x: x, y: y, z: z, immersive: immersive, nearRadius: nearRadius, dhFlags: flags)
     }
 
+    /// Sends `0x07 CAMERA_FOCUS` using the active SceneManager space mode, dimension, near radius, and DH state.
+    func sendActiveCameraFocus() {
+        let activeImm = sceneManager.isImmersiveOpen && !sceneManager.isMixedTabletopMode
+        sendCameraFocus(
+            dim: sceneManager.currentDimension,
+            x: 0,
+            y: 65,
+            z: 0,
+            immersive: activeImm,
+            nearRadius: UInt8(clamping: sceneManager.nearChunkRadius),
+            dhEnabled: activeImm && sceneManager.dhLodEnabled
+        )
+    }
+
     func sendClientPerf(_ snapshot: ClientPerfSnapshot) {
         guard let wsTask, isConnected,
               let frame = WireDecoder.encodeClientPerf(snapshot) else { return }
@@ -241,10 +260,10 @@ final class BridgeClient: ObservableObject {
         isInspectStreamActive = true
     }
 
-    func sendValidateRequest(validateId: String, x: Int, y: Int, z: Int, expectedName: String, liveRefresh: Bool = false) {
+    func sendValidateRequest(validateId: String, x: Int, y: Int, z: Int, expectedName: String, liveRefresh: Bool = false, dim: Int32? = nil) {
         guard let wsTask, isConnected,
               let frame = WireDecoder.encodeValidateRequest(
-                validateId: validateId, x: x, y: y, z: z, expectedName: expectedName, liveRefresh: liveRefresh
+                validateId: validateId, x: x, y: y, z: z, expectedName: expectedName, liveRefresh: liveRefresh, dim: dim
               ) else { return }
         wsTask.send(.data(frame)) { _ in }
     }
@@ -285,6 +304,8 @@ final class BridgeClient: ObservableObject {
 
     /// Stops the live tooltip stream and clears the inspected block. Replacing the target uses `sendInspectRequest` instead.
     func dismissInspector() {
+        crosshairDebounceTask?.cancel()
+        crosshairDebounceTask = nil
         if isInspectStreamActive {
             isInspectStreamActive = false
             if let wsTask, isConnected {
@@ -316,12 +337,21 @@ final class BridgeClient: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled, self.wsTask === task, self.connectionGen == gen {
+                    connectionGen &+= 1
+                    task.cancel(with: .abnormalClosure, reason: nil)
                     wsTask = nil
+                    receiveLoopTask = nil
+                    crosshairDebounceTask?.cancel()
+                    crosshairDebounceTask = nil
+                    lastAutoInspectedCrosshair = nil
                     isInspectStreamActive = false
+                    let wasConnected = isConnected
                     isConnecting = false
                     isConnected = false
                     statusText = "Disconnected (\(error.localizedDescription))"
-                    onDisconnected?()
+                    if wasConnected {
+                        onDisconnected?()
+                    }
                     scheduleAutoReconnect()
                 }
                 break
@@ -331,14 +361,19 @@ final class BridgeClient: ObservableObject {
 
     private func handleCompanionCrosshairSync(lookBlock: SIMD3<Int32>?, dim: Int32) {
         guard sceneManager.companionCrosshairWailaSync else {
-            if crosshairDebounceTask != nil {
+            if crosshairDebounceTask != nil || lastAutoInspectedCrosshair != nil {
                 crosshairDebounceTask?.cancel()
                 crosshairDebounceTask = nil
                 lastAutoInspectedCrosshair = nil
             }
             return
         }
-        guard let blk = lookBlock else { return }
+        guard let blk = lookBlock else {
+            crosshairDebounceTask?.cancel()
+            crosshairDebounceTask = nil
+            lastAutoInspectedCrosshair = nil
+            return
+        }
         guard blk != lastAutoInspectedCrosshair else { return }
         lastAutoInspectedCrosshair = blk
         crosshairDebounceTask?.cancel()
@@ -363,25 +398,20 @@ final class BridgeClient: ObservableObject {
         }
         switch msgType {
         case .helloAtlas:
-            // Decode the 8192x8192 PNG off the main thread so connecting never stalls the 90 fps compositor!
-            Task { @MainActor [weak self] in
-                let decoded: (String, CGImage)? = await Task.detached(priority: .userInitiated) {
-                    guard let packet = WireDecoder.decodeHelloAtlas(payload),
-                          let uiImage = UIImage(data: packet.pngData),
-                          let cgImage = uiImage.cgImage else { return nil }
-                    return (packet.worldName, cgImage)
-                }.value
-                guard let self, self.connectionGen == gen, let (name, cgImage) = decoded else { return }
-                if self.worldName != name {
-                    self.worldName = name
-                }
-                self.sceneManager.installAtlas(cgImage: cgImage)
-                self.hasInstalledAtlasForSession = true
-                if !self.preAtlasPatchQueue.isEmpty {
-                    let queued = self.preAtlasPatchQueue
-                    self.preAtlasPatchQueue.removeAll()
-                    for batch in queued {
-                        self.sceneManager.applyAtlasTilePatches(batch)
+            // Decode the 8192x8192 PNG on the serial wireDecodeQueue so 0x01 -> 0x0C -> 0x02 -> 0x03 -> 0x04
+            // apply in strict wire FIFO order on MainActor (eliminates pre-atlas patch drops & out-of-order wipes!).
+            wireDecodeQueue.async { [weak self] in
+                guard let packet = WireDecoder.decodeHelloAtlas(payload),
+                      let uiImage = UIImage(data: packet.pngData),
+                      let cgImage = uiImage.cgImage else { return }
+                let name = packet.worldName
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.connectionGen == gen else { return }
+                        if self.worldName != name {
+                            self.worldName = name
+                        }
+                        self.sceneManager.installAtlas(cgImage: cgImage)
                     }
                 }
             }
@@ -452,13 +482,7 @@ final class BridgeClient: ObservableObject {
             }
         case .telemetryTick:
             if let tick = try? jsonDecoder.decode(TelemetryTick.self, from: payload) {
-                if telemetry?.world != tick.world
-                    || telemetry?.dimName != tick.dimName
-                    || telemetry?.nearSubchunks != tick.nearSubchunks
-                    || telemetry?.dhTiles != tick.dhTiles
-                    || abs((telemetry?.tps ?? -1) - tick.tps) >= 0.5 {
-                    telemetry = tick
-                }
+                telemetry = tick
                 if abs(tpsDisplay - tick.tps) >= 0.5 {
                     tpsDisplay = tick.tps
                 }
@@ -470,11 +494,16 @@ final class BridgeClient: ObservableObject {
                 }
 
                 if let dim = tick.dim {
+                    let prevDim = sceneManager.currentDimension
+                    let prevAnchor = sceneManager.isBaseAnchorActiveForCurrentDim
                     sceneManager.handleDimensionUpdate(
                         dim: dim,
                         name: tick.dimName ?? "Dimension \(dim)",
                         origin: SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
                     )
+                    if dim != prevDim || sceneManager.isBaseAnchorActiveForCurrentDim != prevAnchor {
+                        sendActiveCameraFocus()
+                    }
                 } else {
                     sceneManager.setWorldOrigin(
                         SIMD3<Float>(Float(tick.originX), Float(tick.originY), Float(tick.originZ))
@@ -488,12 +517,15 @@ final class BridgeClient: ObservableObject {
                 sceneManager.updateAlertBeacons(batch.alerts)
             }
         case .inspectResponse:
-            if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+            if payload.count < 256,
+               payload.range(of: Self.runSelfTestMarker) != nil,
+               let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
                (obj["runSelfTest"] as? Bool) == true {
                 onSelfTestRequested?()
                 break
             }
-            if let pollBatch = try? jsonDecoder.decode(WidgetPollBatch.self, from: payload),
+            if payload.range(of: Self.widgetPollMarker) != nil,
+               let pollBatch = try? jsonDecoder.decode(WidgetPollBatch.self, from: payload),
                pollBatch.widgetPoll == true {
                 onWidgetPollResult?(pollBatch.blocks)
                 break
@@ -524,11 +556,7 @@ final class BridgeClient: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         guard let self, self.connectionGen == gen else { return }
-                        if self.hasInstalledAtlasForSession {
-                            self.sceneManager.applyAtlasTilePatches(decoded)
-                        } else if self.preAtlasPatchQueue.count < 32 {
-                            self.preAtlasPatchQueue.append(decoded)
-                        }
+                        self.sceneManager.applyAtlasTilePatches(decoded)
                     }
                 }
             }

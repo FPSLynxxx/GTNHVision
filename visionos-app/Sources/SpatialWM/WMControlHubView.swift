@@ -64,6 +64,13 @@ struct WMControlHubView: View {
     @State private var newGroupColor: WMGroupColor = .cyan
     @State private var selectedGroupWindowIds: Set<String> = []
 
+    private enum RenameFocusField: Hashable {
+        case group(String)
+        case window(String)
+        case preset(String)
+    }
+    @FocusState private var renameFocus: RenameFocusField?
+
     private static let cardCornerRadius: CGFloat = 16
 
     var body: some View {
@@ -79,8 +86,11 @@ struct WMControlHubView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Button("Repack to Fit") {
+                    Button {
                         wm.autoTidy(style: .curvedArc)
+                    } label: {
+                        Text("Repack to Fit")
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
@@ -103,12 +113,17 @@ struct WMControlHubView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     if toast.canUndo && wm.canUndo {
-                        Button("Undo") {
+                        Button {
                             wm.undo()
                             wm.dismissToast()
+                        } label: {
+                            Text("Undo")
+                                .frame(minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
+                        .contentShape(.hoverEffect, Capsule())
+                        .hoverEffect(.highlight)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -239,25 +254,15 @@ struct WMControlHubView: View {
             defer { sceneManager.isTransitioningSpace = false }
             if sceneManager.isImmersiveOpen {
                 sceneManager.isIntentionalImmersiveDismiss = true
-                if !sceneManager.isTabletopOpen {
-                    sceneManager.isTabletopOpen = true
+                if !sceneManager.isTabletopOpen && !sceneManager.isTabletopOpenRequested {
+                    sceneManager.markTabletopOpenRequested()
                     openWindow(id: "TabletopVolume")
                 }
                 await dismissImmersiveSpace()
-                sceneManager.isImmersiveOpen = false
-                sceneManager.attachToDiorama()
-                bridge.sendCameraFocus(
-                    dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
-                    immersive: false, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: false
-                )
             } else {
                 let res = await openImmersiveSpace(id: "FullScaleSpace")
                 if case .opened = res {
                     sceneManager.isImmersiveOpen = true
-                    bridge.sendCameraFocus(
-                        dim: sceneManager.currentDimension, x: 0, y: 8, z: 0,
-                        immersive: true, nearRadius: UInt8(clamping: sceneManager.nearChunkRadius), dhEnabled: sceneManager.dhLodEnabled
-                    )
                     dismissWindow(id: "TabletopVolume")
                     sceneManager.isTabletopOpen = false
                 }
@@ -336,7 +341,7 @@ struct WMControlHubView: View {
             .tint(wm.areAllHidden ? Color.accentColor : Color.secondary.opacity(0.28))
             .contentShape(.hoverEffect, Capsule())
             .hoverEffect(.highlight)
-            .help(wm.areAllHidden ? "Show all spawned spatial windows" : "Temporarily hide all spawned spatial windows")
+            .help(wm.areAllHidden ? "Show all spatial windows and Tabletop stage" : "Temporarily hide all spatial windows (including Tabletop diorama stage)")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
@@ -423,7 +428,8 @@ struct WMControlHubView: View {
     // MARK: - Windows & Spatial Layout Tab
 
     private var windowsTab: some View {
-        ScrollView(.vertical) {
+        let floatingCount = wm.openWindows.filter { $0.presentation == .floating }.count
+        return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 20) {
                 // 1. Spawn & Pop-Out Spatial Windows (`60 pt` comfortable height & generous spacing)
                 VStack(alignment: .leading, spacing: 12) {
@@ -440,7 +446,6 @@ struct WMControlHubView: View {
                             HStack(spacing: 12) {
                                 Button {
                                     if wm.areAllHidden {
-                                        wm.toggleHideAll()
                                         _ = wm.open(kind)
                                     } else {
                                         wm.toggle(kind)
@@ -503,7 +508,7 @@ struct WMControlHubView: View {
                 }
 
                 // 2.5 Lock Groups Quick Config + Creator (#4)
-                if !wm.lockGroups.isEmpty || wm.openWindows.count >= 2 {
+                if !wm.lockGroups.isEmpty || floatingCount >= 2 || isCreatingLockGroup {
                     Divider()
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
@@ -511,7 +516,7 @@ struct WMControlHubView: View {
                                 .font(.headline.weight(.bold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            if wm.openWindows.count >= 2 {
+                            if floatingCount >= 2 || isCreatingLockGroup {
                                 Button {
                                     isCreatingLockGroup.toggle()
                                     if !isCreatingLockGroup {
@@ -522,7 +527,7 @@ struct WMControlHubView: View {
                                     Label(isCreatingLockGroup ? "Cancel" : "New Group", systemImage: isCreatingLockGroup ? "xmark" : "link.badge.plus")
                                         .font(.caption.weight(.semibold))
                                         .padding(.horizontal, 12)
-                                        .frame(minHeight: 38)
+                                        .frame(minHeight: 44)
                                 }
                                 .buttonStyle(.bordered)
                                 .buttonBorderShape(.capsule)
@@ -551,10 +556,14 @@ struct WMControlHubView: View {
                                                 .foregroundStyle(.primary)
                                             Spacer()
                                         }
-                                        .padding(8)
+                                        .padding(.horizontal, 10)
+                                        .frame(minHeight: 44)
                                         .background(picked ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     }
                                     .buttonStyle(.plain)
+                                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .hoverEffect(.highlight)
                                 }
                                 HStack(spacing: 10) {
                                     ForEach(WMGroupColor.allCases) { c in
@@ -563,12 +572,16 @@ struct WMControlHubView: View {
                                                 .fill(c.swiftUIColor)
                                                 .frame(width: 22, height: 22)
                                                 .overlay(Circle().strokeBorder(Color.primary, lineWidth: newGroupColor == c ? 2.5 : 0))
-                                                .frame(width: 34, height: 34)
+                                                .frame(width: 44, height: 44)
                                         }
                                         .buttonStyle(.plain)
+                                        .contentShape(Circle())
+                                        .contentShape(.hoverEffect, Circle())
+                                        .hoverEffect(.highlight)
+                                        .help("Set new group color to \(c.label)")
                                     }
                                     Spacer()
-                                    Button("Lock \(validPickedIds.count)") {
+                                    Button {
                                         let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
                                         _ = wm.lockWindowsTogether(
                                             Array(validPickedIds),
@@ -578,9 +591,14 @@ struct WMControlHubView: View {
                                         selectedGroupWindowIds.removeAll()
                                         newGroupName = ""
                                         isCreatingLockGroup = false
+                                    } label: {
+                                        Text("Lock \(validPickedIds.count)")
+                                            .frame(minHeight: 44)
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .buttonBorderShape(.capsule)
+                                    .contentShape(.hoverEffect, Capsule())
+                                    .hoverEffect(.highlight)
                                     .disabled(validPickedIds.count < 2)
                                 }
                             }
@@ -616,6 +634,13 @@ struct WMControlHubView: View {
             }
             .padding(20)
         }
+        .onChange(of: floatingCount) { _, newCount in
+            if newCount < 2 && isCreatingLockGroup {
+                isCreatingLockGroup = false
+                selectedGroupWindowIds.removeAll()
+                newGroupName = ""
+            }
+        }
     }
 
     private func lockGroupCard(_ grp: WMLockGroup) -> some View {
@@ -630,6 +655,10 @@ struct WMControlHubView: View {
                 if renamingGroupId == grp.id {
                     TextField("Group Name", text: $groupRenameDraft)
                         .textFieldStyle(.roundedBorder)
+                        .focused($renameFocus, equals: .group(grp.id))
+                        .onAppear {
+                            Task { @MainActor in renameFocus = .group(grp.id) }
+                        }
                         .onSubmit {
                             wm.renameLockGroup(id: grp.id, to: groupRenameDraft)
                             renamingGroupId = nil
@@ -665,26 +694,45 @@ struct WMControlHubView: View {
                             .fill(color.swiftUIColor)
                             .frame(width: 22, height: 22)
                             .overlay(Circle().strokeBorder(Color.primary, lineWidth: grp.color == color ? 2.5 : 0))
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Circle())
                     .contentShape(.hoverEffect, Circle())
                     .hoverEffect(.highlight)
                     .help("Set group color to \(color.label)")
                 }
                 Spacer(minLength: 4)
-                Button(allPinned ? "Unpin" : "Pin") {
+                Button {
                     wm.setLockGroupPositionLocked(id: grp.id, locked: !allPinned)
+                } label: {
+                    Text(allPinned ? "Unpin" : "Pin")
+                        .frame(minHeight: 44)
                 }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule)
-                Button(allMinimized ? "Show" : "Hide") {
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .contentShape(.hoverEffect, Capsule())
+                .hoverEffect(.highlight)
+                Button {
                     wm.setLockGroupMinimized(id: grp.id, minimized: !allMinimized)
+                } label: {
+                    Text(allMinimized ? "Show" : "Hide")
+                        .frame(minHeight: 44)
                 }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule)
-                Button("Ungroup", role: .destructive) {
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .contentShape(.hoverEffect, Capsule())
+                .hoverEffect(.highlight)
+                Button(role: .destructive) {
                     wm.ungroupAll(id: grp.id)
+                } label: {
+                    Text("Ungroup")
+                        .frame(minHeight: 44)
                 }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .contentShape(.hoverEffect, Capsule())
+                .hoverEffect(.highlight)
             }
         }
         .padding(14)
@@ -703,6 +751,10 @@ struct WMControlHubView: View {
                 TextField("Custom Window Name", text: $windowRenameDraft)
                     .textFieldStyle(.roundedBorder)
                     .font(.body.weight(.medium))
+                    .focused($renameFocus, equals: .window(win.id))
+                    .onAppear {
+                        Task { @MainActor in renameFocus = .window(win.id) }
+                    }
                     .onSubmit {
                         wm.renameWindow(id: win.id, name: windowRenameDraft)
                         renamingWindowId = nil
@@ -761,6 +813,13 @@ struct WMControlHubView: View {
                             _ = wm.duplicateWindow(id: win.id)
                         } label: {
                             Label("Duplicate Window", systemImage: "plus.square.on.square")
+                        }
+                    }
+                    if win.presentation != .floating {
+                        Button {
+                            wm.setPresentation(id: win.id, mode: .floating)
+                        } label: {
+                            Label("Float in Workspace", systemImage: "macwindow.badge.plus")
                         }
                     }
                     if win.lockGroupId != nil {
@@ -845,6 +904,10 @@ struct WMControlHubView: View {
                                 TextField("Rename Preset", text: $presetRenameDraft)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.body.weight(.medium))
+                                    .focused($renameFocus, equals: .preset(preset.id))
+                                    .onAppear {
+                                        Task { @MainActor in renameFocus = .preset(preset.id) }
+                                    }
                                     .onSubmit {
                                         wm.renamePreset(id: preset.id, to: presetRenameDraft)
                                         renamingPresetId = nil
@@ -880,14 +943,18 @@ struct WMControlHubView: View {
                                 .hoverEffect(.highlight)
 
                                 if confirmDeletePresetId == preset.id {
-                                    Button("Delete", role: .destructive) {
+                                    Button(role: .destructive) {
                                         wm.deletePreset(id: preset.id)
                                         confirmDeletePresetId = nil
+                                    } label: {
+                                        Text("Delete")
+                                            .frame(minHeight: 44)
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .buttonBorderShape(.capsule)
                                     .tint(Color.red)
-                                    .frame(minHeight: 44)
+                                    .contentShape(.hoverEffect, Capsule())
+                                    .hoverEffect(.highlight)
 
                                     WMHigIconButton(
                                         systemImage: "xmark",

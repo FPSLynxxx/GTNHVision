@@ -417,13 +417,33 @@ struct CustomDashboardCanvasView: View {
                     }
 
                 case .runway:
-                    Text(reading.runwayText ?? reading.primaryText)
-                        .font(.title3.monospacedDigit().bold())
-                        .foregroundStyle(reading.accentColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(reading.runwayText ?? reading.primaryText)
+                            .font(.title3.monospacedDigit().bold())
+                            .foregroundStyle(reading.accentColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Spacer(minLength: 4)
+                        if let sev = reading.alarmSeverity {
+                            let badgeText: String = {
+                                if sev == .critical { return "CRITICAL" }
+                                return widget.threshold?.comparator == .above ? "HIGH" : "LOW"
+                            }()
+                            Text(badgeText)
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(sev == .critical ? Color.red : Color.orange, in: Capsule())
+                        }
+                    }
                     if let rate = reading.rateText {
-                        Text("\(rate) · \(reading.secondaryText)")
+                        Text(reading.secondaryText.isEmpty ? rate : "\(rate) · \(reading.secondaryText)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                    } else if !reading.secondaryText.isEmpty {
+                        Text(reading.secondaryText)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Color.secondary)
                             .lineLimit(1)
@@ -557,10 +577,10 @@ struct CustomDashboardCanvasView: View {
                             defaultLabel = "NEW SECTION"
                         case .wailaThumbnail:
                             if let blk {
-                                defaultSource = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name)
+                                defaultSource = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, dim: curDim)
                                 defaultLabel = blk.name
                             } else if let first = store.recentInspectedBlocks.first {
-                                defaultSource = .wailaSnapshot(x: first.x, y: first.y, z: first.z, blockName: first.name)
+                                defaultSource = .wailaSnapshot(x: first.x, y: first.y, z: first.z, blockName: first.name, dim: first.dim ?? curDim)
                                 defaultLabel = first.name
                             } else {
                                 defaultSource = .staticText("Pinch a block first")
@@ -578,7 +598,7 @@ struct CustomDashboardCanvasView: View {
                                         case .machine: return .machineProgress
                                         }
                                     }()
-                                    let ref = BoundBlockRef(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, slot: nil, dim: entry.dim)
+                                    let ref = BoundBlockRef(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, slot: nil, dim: entry.dim ?? curDim)
                                     return ChainStageBinding(label: entry.name, blocks: [ref], field: f, accent: .cyan)
                                 }
                                 defaultSource = .productionChain(stages: stages)
@@ -593,8 +613,12 @@ struct CustomDashboardCanvasView: View {
                             }
                         case .runway:
                             if let blk {
-                                defaultSource = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: .fluidLevel)
+                                defaultSource = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: .fluidLevel, dim: curDim)
                                 defaultLabel = "\(blk.name) Runway"
+                            } else if let first = store.recentInspectedBlocks.first {
+                                let f: BlockFieldExtractor = first.category == .power ? .energyCharge : (first.category == .item ? .storageCount : .fluidLevel)
+                                defaultSource = .worldBlock(x: first.x, y: first.y, z: first.z, blockName: first.name, field: f, dim: first.dim ?? curDim)
+                                defaultLabel = "\(first.name) Runway"
                             } else {
                                 defaultSource = .staticText("Pinch a tank or battery first")
                                 defaultLabel = "Block Runway"
@@ -602,7 +626,7 @@ struct CustomDashboardCanvasView: View {
                         case .graph, .progressBar, .metricText, .statusBadge:
                             if let blk {
                                 let extractor: BlockFieldExtractor = (kind == .progressBar) ? .fluidLevel : (kind == .statusBadge ? .machineStatus : .energyRate)
-                                defaultSource = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: extractor)
+                                defaultSource = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: extractor, dim: curDim)
                                 defaultLabel = blk.name
                             } else {
                                 defaultSource = .systemMetric(kind == .statusBadge ? .alertCount : .serverTps)
@@ -763,6 +787,52 @@ private struct WidgetInspectorSheet: View {
         self.onCancel = onCancel
     }
 
+    private var isSourceValidForKind: Bool {
+        switch draft.kind {
+        case .sectionLabel:
+            if case .staticText = draft.source { return true }
+            return false
+        case .wailaThumbnail:
+            if case .wailaSnapshot = draft.source { return true }
+            return false
+        case .productionChain:
+            if case .productionChain(let stages) = draft.source { return !stages.isEmpty }
+            return false
+        case .runway:
+            return draft.source.supportsRunway
+        case .graph, .progressBar, .metricText, .statusBadge:
+            return true
+        }
+    }
+
+    private func defaultField(for category: RecentBlockCategory, kind: DashboardWidgetKind) -> BlockFieldExtractor {
+        if kind == .runway {
+            switch category {
+            case .fluid: return .fluidLevel
+            case .item: return .storageCount
+            case .power: return .energyCharge
+            case .machine: return .fluidLevel
+            }
+        }
+        switch category {
+        case .fluid: return .fluidLevel
+        case .item: return .storageCount
+        case .power: return .energyCharge
+        case .machine: return .machineProgress
+        }
+    }
+
+    private func appendChainStage(x: Int, y: Int, z: Int, blockName: String, field: BlockFieldExtractor, dim: Int32?) {
+        let ref = BoundBlockRef(x: x, y: y, z: z, blockName: blockName, slot: nil, dim: dim ?? currentDim)
+        let newStage = ChainStageBinding(label: blockName, blocks: [ref], field: field, accent: draft.accent)
+        if case .productionChain(var stages) = draft.source {
+            stages.append(newStage)
+            draft.source = .productionChain(stages: stages)
+        } else {
+            draft.source = .productionChain(stages: [newStage])
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -799,6 +869,7 @@ private struct WidgetInspectorSheet: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
                 .tint(Color.cyan)
+                .disabled(!isSourceValidForKind)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -827,22 +898,92 @@ private struct WidgetInspectorSheet: View {
                                 enableThreshold = false
                             case .wailaThumbnail:
                                 if case .wailaSnapshot = draft.source { break }
-                                if let c = draft.source.boundBlockCoords {
-                                    let bName = recentBlocks.first { $0.x == c.x && $0.y == c.y && $0.z == c.z }?.name ?? draft.label
-                                    draft.source = .wailaSnapshot(x: c.x, y: c.y, z: c.z, blockName: bName)
+                                if let c = draft.source.allBoundCoordsWithDim.first {
+                                    let bName: String = {
+                                        switch draft.source {
+                                        case .worldBlock(_, _, _, let name, _, _): return name
+                                        case .multiBlockAggregate(let blocks, _, _): return blocks.first?.blockName ?? draft.label
+                                        case .productionChain(let stages): return stages.first?.blocks.first?.blockName ?? draft.label
+                                        default:
+                                            return recentBlocks.first { $0.x == c.x && $0.y == c.y && $0.z == c.z }?.name ?? draft.label
+                                        }
+                                    }()
+                                    draft.source = .wailaSnapshot(x: c.x, y: c.y, z: c.z, blockName: bName, dim: c.dim ?? currentDim)
                                 } else if let blk = inspectedBlock {
-                                    draft.source = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name)
+                                    draft.source = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, dim: currentDim)
+                                } else if let first = recentBlocks.first {
+                                    draft.source = .wailaSnapshot(x: first.x, y: first.y, z: first.z, blockName: first.name, dim: first.dim ?? currentDim)
                                 }
                                 enableThreshold = false
                             case .productionChain:
                                 if case .productionChain = draft.source { break }
-                                if let c = draft.source.boundBlockCoords {
-                                    let bName = recentBlocks.first { $0.x == c.x && $0.y == c.y && $0.z == c.z }?.name ?? draft.label
-                                    let ref = BoundBlockRef(x: c.x, y: c.y, z: c.z, blockName: bName, slot: nil, dim: currentDim)
+                                switch draft.source {
+                                case .multiBlockAggregate(let blocks, let field, _) where !blocks.isEmpty:
+                                    let stages = blocks.map { ref in
+                                        ChainStageBinding(label: ref.blockName, blocks: [ref], field: field, accent: draft.accent)
+                                    }
+                                    draft.source = .productionChain(stages: stages)
+                                case .worldBlock(let x, let y, let z, let bName, let field, let dim):
+                                    let ref = BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: nil, dim: dim ?? currentDim)
+                                    draft.source = .productionChain(stages: [ChainStageBinding(label: bName, blocks: [ref], field: field, accent: draft.accent)])
+                                case .wailaSnapshot(let x, let y, let z, let bName, let dim):
+                                    let ref = BoundBlockRef(x: x, y: y, z: z, blockName: bName, slot: nil, dim: dim ?? currentDim)
                                     draft.source = .productionChain(stages: [ChainStageBinding(label: bName, blocks: [ref], field: .fluidLevel, accent: draft.accent)])
+                                default:
+                                    if let blk = inspectedBlock {
+                                        let ref = BoundBlockRef(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, slot: nil, dim: currentDim)
+                                        draft.source = .productionChain(stages: [ChainStageBinding(label: blk.name, blocks: [ref], field: .fluidLevel, accent: draft.accent)])
+                                    } else {
+                                        draft.source = .productionChain(stages: [])
+                                    }
                                 }
                                 enableThreshold = false
+                            case .runway:
+                                switch draft.source {
+                                case .worldBlock(let x, let y, let z, let bName, let field, let dim):
+                                    if !field.supportsRunway {
+                                        draft.source = .worldBlock(x: x, y: y, z: z, blockName: bName, field: .fluidLevel, dim: dim)
+                                    }
+                                case .multiBlockAggregate(let blocks, let field, let op):
+                                    if !field.supportsRunway {
+                                        draft.source = .multiBlockAggregate(blocks: blocks, field: .fluidLevel, op: op)
+                                    }
+                                case .wailaSnapshot(let x, let y, let z, let bName, let dim):
+                                    draft.source = .worldBlock(x: x, y: y, z: z, blockName: bName, field: .fluidLevel, dim: dim)
+                                case .productionChain(let stages):
+                                    let refs = stages.flatMap(\.blocks)
+                                    let f = stages.first?.field.supportsRunway == true ? stages.first!.field : .fluidLevel
+                                    if refs.count >= 2 {
+                                        draft.source = .multiBlockAggregate(blocks: refs, field: f, op: .sum)
+                                    } else if let first = refs.first {
+                                        draft.source = .worldBlock(x: first.x, y: first.y, z: first.z, blockName: first.blockName, field: f, dim: first.dim)
+                                    }
+                                default:
+                                    if let blk = inspectedBlock {
+                                        draft.source = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: .fluidLevel, dim: currentDim)
+                                    } else if let first = recentBlocks.first {
+                                        draft.source = .worldBlock(x: first.x, y: first.y, z: first.z, blockName: first.name, field: defaultField(for: first.category, kind: .runway), dim: first.dim ?? currentDim)
+                                    }
+                                }
+                                if !draft.source.supportsThresholdPercent {
+                                    enableThreshold = false
+                                }
                             default:
+                                switch draft.source {
+                                case .wailaSnapshot(let x, let y, let z, let bName, let dim):
+                                    let ext: BlockFieldExtractor = (next == .progressBar) ? .fluidLevel : (next == .statusBadge ? .machineStatus : .energyRate)
+                                    draft.source = .worldBlock(x: x, y: y, z: z, blockName: bName, field: ext, dim: dim)
+                                case .productionChain(let stages):
+                                    let refs = stages.flatMap(\.blocks)
+                                    let f = stages.first?.field ?? .fluidLevel
+                                    if refs.count >= 2 {
+                                        draft.source = .multiBlockAggregate(blocks: refs, field: f, op: .sum)
+                                    } else if let first = refs.first {
+                                        draft.source = .worldBlock(x: first.x, y: first.y, z: first.z, blockName: first.blockName, field: f, dim: first.dim)
+                                    }
+                                default:
+                                    break
+                                }
                                 if !draft.source.supportsThresholdPercent {
                                     enableThreshold = false
                                 }
@@ -880,125 +1021,178 @@ private struct WidgetInspectorSheet: View {
                             .font(.caption)
                             .foregroundStyle(Color.cyan)
 
-                        if case .staticText = draft.source {
+                        if draft.kind == .sectionLabel || {
+                            if case .staticText = draft.source { return true }
+                            return false
+                        }() {
                             TextField("Subtitle / Body Text", text: $staticBodyText)
                                 .textFieldStyle(.roundedBorder)
                         }
 
-                        if let blk = inspectedBlock {
-                            Button {
-                                if draft.kind == .wailaThumbnail {
-                                    draft.source = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name)
-                                } else {
-                                    let ext: BlockFieldExtractor = (draft.kind == .progressBar) ? .fluidLevel : (draft.kind == .statusBadge ? .machineStatus : .energyRate)
-                                    draft.source = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: ext)
+                        if draft.kind == .productionChain, case .productionChain(let stages) = draft.source, !stages.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(stages) { st in
+                                    HStack(spacing: 6) {
+                                        Text("\(st.label) · \(st.field.displayName)")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.white.opacity(0.85))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Button {
+                                            if case .productionChain(var cur) = draft.source {
+                                                cur.removeAll { $0.id == st.id }
+                                                draft.source = .productionChain(stages: cur)
+                                            }
+                                        } label: {
+                                            Image(systemName: "minus.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(Color.red.opacity(0.85))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 }
-                                if draft.label.isEmpty || draft.label == draft.kind.displayName {
-                                    draft.label = blk.name
-                                }
-                            } label: {
-                                Label("Bind Inspected: \(blk.name) (\(blk.x), \(blk.y), \(blk.z))", systemImage: "cube.transparent")
+                            }
+                        }
+
+                        if draft.kind != .sectionLabel {
+                            if let blk = inspectedBlock {
+                                Button {
+                                    if draft.kind == .wailaThumbnail {
+                                        draft.source = .wailaSnapshot(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, dim: currentDim)
+                                    } else if draft.kind == .productionChain {
+                                        appendChainStage(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: .fluidLevel, dim: currentDim)
+                                    } else {
+                                        let ext: BlockFieldExtractor = (draft.kind == .progressBar || draft.kind == .runway) ? .fluidLevel : (draft.kind == .statusBadge ? .machineStatus : .energyRate)
+                                        draft.source = .worldBlock(x: blk.x, y: blk.y, z: blk.z, blockName: blk.name, field: ext, dim: currentDim)
+                                    }
+                                    if draft.label.isEmpty || draft.label == draft.kind.displayName {
+                                        draft.label = blk.name
+                                    }
+                                } label: {
+                                    Label(
+                                        draft.kind == .productionChain
+                                            ? "Add Stage: \(blk.name) (\(blk.x), \(blk.y), \(blk.z))"
+                                            : "Bind Inspected: \(blk.name) (\(blk.x), \(blk.y), \(blk.z))",
+                                        systemImage: draft.kind == .productionChain ? "plus.circle" : "cube.transparent"
+                                    )
                                     .font(.caption.bold())
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
                             }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                        }
 
-                        if !recentBlocks.isEmpty {
-                            Menu {
-                                ForEach(recentBlocks.prefix(8)) { entry in
-                                    Button("\(entry.name) (\(entry.x), \(entry.y), \(entry.z))") {
-                                        if draft.kind == .wailaThumbnail {
-                                            draft.source = .wailaSnapshot(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name)
-                                        } else {
-                                            let ext: BlockFieldExtractor = {
-                                                switch entry.category {
-                                                case .fluid: return .fluidLevel
-                                                case .item: return .storageCount
-                                                case .power: return .energyCharge
-                                                case .machine: return .machineProgress
-                                                }
-                                            }()
-                                            draft.source = .worldBlock(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, field: ext)
-                                        }
-                                        if draft.label.isEmpty || draft.label == draft.kind.displayName {
-                                            draft.label = entry.name
+                            if !recentBlocks.isEmpty {
+                                Menu {
+                                    ForEach(recentBlocks.prefix(8)) { entry in
+                                        Button("\(entry.name) (\(entry.x), \(entry.y), \(entry.z))") {
+                                            if draft.kind == .wailaThumbnail {
+                                                draft.source = .wailaSnapshot(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, dim: entry.dim ?? currentDim)
+                                            } else if draft.kind == .productionChain {
+                                                let ext = defaultField(for: entry.category, kind: .productionChain)
+                                                appendChainStage(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, field: ext, dim: entry.dim ?? currentDim)
+                                            } else {
+                                                let ext = defaultField(for: entry.category, kind: draft.kind)
+                                                draft.source = .worldBlock(x: entry.x, y: entry.y, z: entry.z, blockName: entry.name, field: ext, dim: entry.dim ?? currentDim)
+                                            }
+                                            if draft.label.isEmpty || draft.label == draft.kind.displayName {
+                                                draft.label = entry.name
+                                            }
                                         }
                                     }
-                                }
-                            } label: {
-                                Label("Pick Recent Block", systemImage: "clock.arrow.circlepath")
+                                } label: {
+                                    Label(
+                                        draft.kind == .productionChain ? "Add Recent Block Stage" : "Pick Recent Block",
+                                        systemImage: "clock.arrow.circlepath"
+                                    )
                                     .font(.caption.bold())
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
                             }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                        }
 
-                        if case .worldBlock(let bx, let by, let bz, let bName, let currentField) = draft.source {
-                            Picker("Block Field", selection: Binding(
-                                get: { currentField },
-                                set: { newField in
-                                    draft.source = .worldBlock(x: bx, y: by, z: bz, blockName: bName, field: newField)
-                                }
-                            )) {
-                                ForEach(BlockFieldExtractor.allCases) { ext in
-                                    Text(ext.displayName).tag(ext)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                        } else if case .multiBlockAggregate(let blocks, let currentField, let currentOp) = draft.source {
-                            Picker("Block Field", selection: Binding(
-                                get: { currentField },
-                                set: { newField in
-                                    draft.source = .multiBlockAggregate(blocks: blocks, field: newField, op: currentOp)
-                                }
-                            )) {
-                                ForEach(BlockFieldExtractor.allCases) { ext in
-                                    Text(ext.displayName).tag(ext)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            Picker("Combine Mode", selection: Binding(
-                                get: { currentOp },
-                                set: { newOp in
-                                    draft.source = .multiBlockAggregate(blocks: blocks, field: currentField, op: newOp)
-                                }
-                            )) {
-                                ForEach(AggregateOp.allCases) { op in
-                                    Text(op.displayName).tag(op)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                        }
+                            let allowedFields: [BlockFieldExtractor] = draft.kind == .runway
+                                ? BlockFieldExtractor.allCases.filter(\.supportsRunway)
+                                : BlockFieldExtractor.allCases
 
-                        HStack(spacing: 8) {
-                            Menu {
-                                ForEach(SystemMetricKind.allCases) { metric in
-                                    Button(metric.displayName) {
-                                        draft.source = .systemMetric(metric)
-                                        enableThreshold = false
-                                        if draft.label.isEmpty || draft.label == draft.kind.displayName {
-                                            draft.label = metric.displayName
-                                        }
+                            if case .worldBlock(let bx, let by, let bz, let bName, let currentField, let bDim) = draft.source {
+                                Picker("Block Field", selection: Binding(
+                                    get: { currentField },
+                                    set: { newField in
+                                        draft.source = .worldBlock(x: bx, y: by, z: bz, blockName: bName, field: newField, dim: bDim)
+                                        if !newField.supportsThresholdPercent { enableThreshold = false }
+                                    }
+                                )) {
+                                    ForEach(allowedFields) { ext in
+                                        Text(ext.displayName).tag(ext)
                                     }
                                 }
-                            } label: {
-                                Label("System Metric", systemImage: "waveform.path.ecg")
-                                    .font(.caption.bold())
+                                .pickerStyle(.menu)
+                            } else if case .multiBlockAggregate(let blocks, let currentField, let currentOp) = draft.source {
+                                Picker("Block Field", selection: Binding(
+                                    get: { currentField },
+                                    set: { newField in
+                                        draft.source = .multiBlockAggregate(blocks: blocks, field: newField, op: currentOp)
+                                        if !newField.supportsThresholdPercent { enableThreshold = false }
+                                    }
+                                )) {
+                                    ForEach(allowedFields) { ext in
+                                        Text(ext.displayName).tag(ext)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                Picker("Combine Mode", selection: Binding(
+                                    get: { currentOp },
+                                    set: { newOp in
+                                        draft.source = .multiBlockAggregate(blocks: blocks, field: currentField, op: newOp)
+                                    }
+                                )) {
+                                    ForEach(AggregateOp.allCases) { op in
+                                        Text(op.displayName).tag(op)
+                                    }
+                                }
+                                .pickerStyle(.menu)
                             }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
+                        }
 
-                            Button {
-                                draft.source = .staticText(staticBodyText)
-                                enableThreshold = false
-                            } label: {
-                                Label("Static Text", systemImage: "text.alignleft")
-                                    .font(.caption.bold())
+                        if draft.kind != .sectionLabel && draft.kind != .wailaThumbnail && draft.kind != .productionChain && draft.kind != .runway {
+                            HStack(spacing: 8) {
+                                Menu {
+                                    ForEach(SystemMetricKind.allCases) { metric in
+                                        Button(metric.displayName) {
+                                            draft.source = .systemMetric(metric)
+                                            enableThreshold = false
+                                            if draft.label.isEmpty || draft.label == draft.kind.displayName {
+                                                draft.label = metric.displayName
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Label("System Metric", systemImage: "waveform.path.ecg")
+                                        .font(.caption.bold())
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+
+                                Button {
+                                    draft.source = .staticText(staticBodyText)
+                                    enableThreshold = false
+                                } label: {
+                                    Label("Static Text", systemImage: "text.alignleft")
+                                        .font(.caption.bold())
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
                             }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
+                        }
+
+                        if !isSourceValidForKind {
+                            Text("Pinch or pick a compatible block first for \(draft.kind.displayName).")
+                                .font(.caption2)
+                                .foregroundStyle(Color.orange)
                         }
                     }
 

@@ -49,6 +49,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.renderer.RenderBlocks;
 import net.minecraft.client.renderer.Tessellator;
+import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.nbt.NBTTagCompound;
@@ -80,17 +81,31 @@ import net.minecraftforge.fluids.IFluidHandler;
 @SideOnly(Side.CLIENT)
 public class ClientCaptureEngine implements IGtnhVisionEngine {
 
-    private LanWebSocketServer wsServer;
+    private static final class BaseAnchor {
+        static final BaseAnchor NONE = new BaseAnchor(false, 0, 0, 64, 0);
+
+        final boolean pinBaseAnchor;
+        final int dim;
+        final int x;
+        final int y;
+        final int z;
+
+        BaseAnchor(boolean pinBaseAnchor, int dim, int x, int y, int z) {
+            this.pinBaseAnchor = pinBaseAnchor;
+            this.dim = dim;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+    }
+
+    private volatile LanWebSocketServer wsServer;
     private Supplier<byte[]> atlasFrameSupplier;
     private volatile int chunkRadius = 3;
     private volatile boolean pendingRadiusChange = false;
     private volatile boolean pendingRadiusShrinkEvict = false;
-    // Pinned Base Anchor (mode bit 0x02 on 0x07 CAMERA_FOCUS): locks HD sphere & DH rings to base coordinates
-    private volatile boolean pinBaseAnchor = false;
-    private volatile int baseAnchorDim = 0;
-    private volatile int baseAnchorX = 0;
-    private volatile int baseAnchorY = 64;
-    private volatile int baseAnchorZ = 0;
+    // Immutable Pinned Base Anchor (mode bit 0x02 on 0x07 CAMERA_FOCUS): locks HD sphere & DH rings atomically
+    private volatile BaseAnchor pinnedAnchor = BaseAnchor.NONE;
     private int subchunksPerFrame = 2;
 
     private boolean atlasExported = false;
@@ -140,6 +155,49 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private long lastRenderWorldLastMs = 0L;
     private int totalTriangles = 0;
     private boolean hadClients = false;
+    private long lastSeenConnectionGen = 0L;
+
+    // Hot-reload ABI-safe cached reflection for new LanWebSocketServer methods in LaunchClassLoader
+    private static volatile Method mWsGetConnGen;
+    private static volatile Method mWsSendHelloToNewClients;
+    private static volatile boolean wsReflectResolved = false;
+
+    private static void ensureWsReflection(LanWebSocketServer ws) {
+        if (wsReflectResolved || ws == null) return;
+        wsReflectResolved = true;
+        try {
+            mWsGetConnGen = ws.getClass().getMethod("getConnectionGeneration");
+        } catch (Throwable ignored) {}
+        try {
+            mWsSendHelloToNewClients = ws.getClass().getMethod("sendHelloToNewClients", byte[].class, long.class);
+        } catch (Throwable ignored) {}
+    }
+
+    private long getWsConnectionGeneration(LanWebSocketServer ws) {
+        if (ws == null) return 0L;
+        ensureWsReflection(ws);
+        Method m = mWsGetConnGen;
+        if (m != null) {
+            try {
+                Object r = m.invoke(ws);
+                if (r instanceof Number) return ((Number) r).longValue();
+            } catch (Throwable ignored) {}
+        }
+        return ws.hasClients() ? (hadClients ? lastSeenConnectionGen : lastSeenConnectionGen + 1L) : lastSeenConnectionGen;
+    }
+
+    private void sendHelloAtlasToNewClients(LanWebSocketServer ws, byte[] frame, long sinceSessionId) {
+        if (ws == null || frame == null) return;
+        ensureWsReflection(ws);
+        Method m = mWsSendHelloToNewClients;
+        if (m != null && sinceSessionId > 0L) {
+            try {
+                m.invoke(ws, frame, sinceSessionId);
+                return;
+            } catch (Throwable ignored) {}
+        }
+        ws.setHelloAtlas(frame);
+    }
 
     // Rolling real-time server TPS/MSPT tracker (5-second window on multiplayer; exact tickTimeArray in integrated server)
     private static final int TPS_WINDOW = 20;
@@ -193,6 +251,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         this.chunkRadius = Math.max(1, Math.min(4, chunkRadius));
         this.subchunksPerFrame = subchunksPerFrame;
         this.atlasFrameSupplier = atlasFrameSupplier;
+        this.lastSeenConnectionGen = 0L;
+        this.hadClients = false;
         this.wailaNbtPoller.attachWailaEngine(this.waila);
         this.wsServer = new LanWebSocketServer(port);
         try {
@@ -208,19 +268,54 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
     @Override
     public void stop() {
+        // P1-1.5: Stop WebSocket server FIRST so no incoming WS thread invokes engine/DH methods during teardown
+        LanWebSocketServer ws = this.wsServer;
+        this.wsServer = null;
+        if (ws != null) {
+            ws.stop();
+        }
         wailaNbtPoller.shutdown();
         waila.shutdown();
         dhLodEngine.shutdown();
         detachWorldAccess();
-        if (wsServer != null) {
-            wsServer.stop();
-            wsServer = null;
+        clearWorldTrackingMaps();
+        lastDim = Integer.MIN_VALUE;
+        hadClients = false;
+        lastSeenConnectionGen = 0L;
+        atlasExported = false;
+    }
+
+    private void unloadAllLoadedSubchunks(int unloadDim) {
+        if (unloadDim == Integer.MIN_VALUE || loadedSubchunks.isEmpty()) return;
+        LanWebSocketServer ws = this.wsServer;
+        if (ws == null) return;
+        for (Long kObj : loadedSubchunks) {
+            long k = kObj.longValue();
+            ws.broadcast(encodeMeshUnloadLocal((byte) 0, unloadDim, unpackCx(k), unpackCy(k), unpackCz(k)));
         }
+    }
+
+    private void clearWorldTrackingMaps() {
         captureQueue.clear();
         queuedKeys.clear();
         loadedSubchunks.clear();
         emittedLayers.clear();
-        atlasExported = false;
+        layerTriCounts.clear();
+        lastFluidHashes.clear();
+        lastCropHashes.clear();
+        lastDisplayHashes.clear();
+        lastSubchunkCaptureTick.clear();
+        deferredDirtySubchunks.clear();
+        recentBlockStates.clear();
+        subchunkBurstTracker.clear();
+        lastLayerFrameHash.clear();
+        pendingInspectRequests.clear();
+        pendingValidateRequests.clear();
+        pendingWidgetPollRequests.clear();
+        tpsSampleCount = 0;
+        tpsSampleCursor = 0;
+        lastObservedWorldTime = Long.MIN_VALUE;
+        totalTriangles = 0;
     }
 
     @Override
@@ -228,16 +323,23 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
     @Override
     public void onClientTick() {
-        if (wsServer == null) return;
+        LanWebSocketServer ws = this.wsServer;
+        if (ws == null) return;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.theWorld == null || mc.thePlayer == null) {
-            detachWorldAccess();
-            waila.cancel();
-            wailaNbtPoller.clearCache();
-            dhLodEngine.onDimensionChanged(wsServer);
-            if (atlasExported) {
-                atlasExported = false;
-                atlasPacker.reset();
+            if (hookedWorld != null || lastDim != Integer.MIN_VALUE || atlasExported || !loadedSubchunks.isEmpty()) {
+                detachWorldAccess();
+                waila.cancel();
+                wailaNbtPoller.clearCache();
+                dhLodEngine.onDimensionChanged(ws);
+                unloadAllLoadedSubchunks(lastDim);
+                ws.clearCache();
+                clearWorldTrackingMaps();
+                lastDim = Integer.MIN_VALUE;
+                if (atlasExported) {
+                    atlasExported = false;
+                    atlasPacker.reset();
+                }
             }
             return;
         }
@@ -246,33 +348,18 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int dim = mc.theWorld.provider.dimensionId;
         boolean dimChanged = false;
         if (dim != lastDim || mc.theWorld != hookedWorld) {
+            boolean sameDimNewWorld = (mc.theWorld != hookedWorld && dim == lastDim && !loadedSubchunks.isEmpty());
             detachWorldAccess();
             waila.cancel();
             wailaNbtPoller.clearCache();
-            dhLodEngine.onDimensionChanged(wsServer);
+            dhLodEngine.onDimensionChanged(ws);
+            if (sameDimNewWorld) {
+                unloadAllLoadedSubchunks(lastDim);
+            }
             dimChanged = (lastDim != Integer.MIN_VALUE && dim != lastDim);
             lastDim = dim;
-            wsServer.clearCache();
-            captureQueue.clear();
-            queuedKeys.clear();
-            loadedSubchunks.clear();
-            emittedLayers.clear();
-            layerTriCounts.clear();
-            lastFluidHashes.clear();
-            lastCropHashes.clear();
-            lastDisplayHashes.clear();
-            lastSubchunkCaptureTick.clear();
-            deferredDirtySubchunks.clear();
-            recentBlockStates.clear();
-            subchunkBurstTracker.clear();
-            lastLayerFrameHash.clear();
-            pendingInspectRequests.clear();
-            pendingValidateRequests.clear();
-            pendingWidgetPollRequests.clear();
-            tpsSampleCount = 0;
-            tpsSampleCursor = 0;
-            lastObservedWorldTime = Long.MIN_VALUE;
-            totalTriangles = 0;
+            ws.clearCache();
+            clearWorldTrackingMaps();
             attachWorldAccess(mc.theWorld);
         }
 
@@ -281,9 +368,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             updateLiveServerTps(mc.theWorld);
         }
 
-        if (!wsServer.hasClients()) {
+        if (!ws.hasClients()) {
             if (hadClients) {
                 hadClients = false;
+                lastSeenConnectionGen = getWsConnectionGeneration(ws);
                 dhLodEngine.onAllClientsDisconnected();
             }
             waila.cancel();
@@ -291,36 +379,44 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             if (tickCounter % 40 == 0) {
                 int pwx = MathHelper.floor_double(mc.thePlayer.posX);
                 int pwz = MathHelper.floor_double(mc.thePlayer.posZ);
-                boolean useBase = pinBaseAnchor && dim == baseAnchorDim;
+                BaseAnchor anchor = this.pinnedAnchor;
+                boolean useBase = anchor.pinBaseAnchor && dim == anchor.dim;
                 dhLodEngine.prewarmOnWorldJoin(
                         mc.theWorld,
                         dim,
-                        useBase ? baseAnchorX : pwx,
-                        useBase ? baseAnchorZ : pwz,
+                        useBase ? anchor.x : pwx,
+                        useBase ? anchor.z : pwz,
                         chunkRadius,
                         loadedSubchunks);
             }
             return;
         }
+        long currentConnGen = getWsConnectionGeneration(ws);
+        long prevConnGen = lastSeenConnectionGen;
         boolean justConnected = !hadClients;
+        boolean newClientJoined = justConnected || (currentConnGen > prevConnGen);
         hadClients = true;
+        if (currentConnGen > lastSeenConnectionGen) {
+            lastSeenConnectionGen = currentConnGen;
+        }
 
         int px = MathHelper.floor_double(mc.thePlayer.posX);
         int py = MathHelper.floor_double(mc.thePlayer.posY);
         int pz = MathHelper.floor_double(mc.thePlayer.posZ);
-        boolean basePinnedNow = pinBaseAnchor && dim == baseAnchorDim;
-        int ax = basePinnedNow ? baseAnchorX : px;
-        int ay = basePinnedNow ? baseAnchorY : py;
-        int az = basePinnedNow ? baseAnchorZ : pz;
+        BaseAnchor anchor = this.pinnedAnchor;
+        boolean basePinnedNow = anchor.pinBaseAnchor && dim == anchor.dim;
+        int ax = basePinnedNow ? anchor.x : px;
+        int ay = basePinnedNow ? anchor.y : py;
+        int az = basePinnedNow ? anchor.z : pz;
 
         // 1. Live Player Beacon + Crosshair Target Block at 10 Hz (every 2 ticks) — encoded locally for 100% hot-reload safety
-        if (justConnected || dimChanged || tickCounter % 2 == 0) {
+        if (newClientJoined || dimChanged || tickCounter % 2 == 0) {
             MovingObjectPosition mop = mc.objectMouseOver;
             boolean hasLook = mop != null && mop.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK;
             int lx = hasLook ? mop.blockX : 0;
             int ly = hasLook ? mop.blockY : 0;
             int lz = hasLook ? mop.blockZ : 0;
-            wsServer.broadcast(encodePlayerBeaconLocal(
+            ws.broadcast(encodePlayerBeaconLocal(
                     dim,
                     (float) mc.thePlayer.posX,
                     (float) mc.thePlayer.posY,
@@ -332,13 +428,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         // 2. Discover newly entered chunks & evict far chunks immediately on connect/dim-change/radius-change, then every 20 ticks (1s)
         boolean radiusChangedNow = pendingRadiusChange;
         if (radiusChangedNow) pendingRadiusChange = false;
-        if (justConnected || dimChanged || radiusChangedNow || tickCounter % 20 == 0) {
-            // ONLY broadcast a fresh 0x01 HELLO_ATLAS on `justConnected` (when a new client arrives after tiles grew);
-            // NEVER re-broadcast 0x01 mid-session because 0x0C already patches connected clients without stalling GPU!
-            if (justConnected && atlasExported && atlasPacker.isAtlasDirtyForNewClients()) {
+        if (newClientJoined || dimChanged || radiusChangedNow || tickCounter % 20 == 0) {
+            // ONLY stream a fresh 0x01 HELLO_ATLAS to newly joined client(s) when tiles grew;
+            // NEVER re-broadcast 0x01 to healthy existing sessions (0x0C already patches them without stalling GPU!).
+            if (newClientJoined && atlasExported && atlasPacker.isAtlasDirtyForNewClients()) {
                 byte[] freshHello = atlasPacker.encodeFullHelloAtlasFrame("GTNH 2.9.0 (Live Client)");
                 if (freshHello != null) {
-                    wsServer.setHelloAtlas(freshHello);
+                    sendHelloAtlasToNewClients(ws, freshHello, prevConnGen);
                 }
             }
             enqueueNewNearbySubchunks(mc.theWorld, ax, ay, az);
@@ -362,7 +458,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     py,
                     pz,
                     envFields);
-            wsServer.broadcast(WireProtocol.encodeTelemetryJson(json));
+            ws.broadcast(WireProtocol.encodeTelemetryJson(json));
         }
 
         // 2a. Drain deferred dirty subchunks EVERY tick (zero 250ms polling stall!) respecting per-entry readyTick
@@ -400,7 +496,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         }
 
         // 3. Scan loaded GregTech machines & multiblocks for maintenance / fault beacons on connect & every 40 ticks (2s)
-        if (justConnected || tickCounter % 40 == 0) {
+        if (newClientJoined || tickCounter % 40 == 0) {
             scanAndBroadcastAlertBeacons(mc.theWorld);
         }
 
@@ -410,6 +506,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         while (budget-- > 0 && (req = pendingInspectRequests.poll()) != null) {
             if (req.length == 0) {
                 waila.cancelPrimary();
+            } else if (req.length >= 4 && ((int) req[3]) != dim) {
+                // P1-1.9: Drop stale inspect request targeting another dimension
             } else {
                 handleInspectRequest(mc.theWorld, req[0], req[1], req[2]);
             }
@@ -432,13 +530,22 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         }
 
         // 5. Phase 3 Distant Horizons multi-ring LOD streaming (strictly off-tick; active ONLY in 1:1 Immersive mode!)
-        if (justConnected) {
-            dhLodEngine.sendBlockAtlasIfPresent(wsServer);
-            if (dhLodEngine.isDhEnabled()) {
-                dhLodEngine.replayCachedTiles(wsServer);
+        if (newClientJoined) {
+            if (justConnected) {
+                dhLodEngine.sendBlockAtlasIfPresent(ws);
+                if (dhLodEngine.isDhEnabled()) {
+                    dhLodEngine.replayCachedTiles(ws);
+                }
+            } else {
+                // 2nd client or Wi-Fi reconnect while stale session is still open: unicast ONLY to new session(s)!
+                if (dhLodEngine.isDhEnabled()) {
+                    dhLodEngine.replayCachedTilesToNewClients(ws, prevConnGen);
+                } else {
+                    dhLodEngine.sendBlockAtlasToNewClients(ws, prevConnGen);
+                }
             }
         }
-        dhLodEngine.onClientTick(mc.theWorld, dim, ax, az, chunkRadius, loadedSubchunks, wsServer);
+        dhLodEngine.onClientTick(mc.theWorld, dim, ax, az, chunkRadius, loadedSubchunks, ws);
         if (!dhLodEngine.isDhEnabled() && tickCounter % 40 == 0) {
             dhLodEngine.prewarmOnWorldJoin(mc.theWorld, dim, ax, az, chunkRadius, loadedSubchunks);
         }
@@ -495,7 +602,15 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     }
 
     private void drainCaptureQueue(Minecraft mc) {
-        if (captureQueue.isEmpty()) return;
+        if (captureQueue.isEmpty() || mc == null || mc.theWorld == null || mc.thePlayer == null) return;
+        int curDim = mc.theWorld.provider.dimensionId;
+        BaseAnchor anchor = this.pinnedAnchor;
+        boolean basePinnedNow = anchor.pinBaseAnchor && curDim == anchor.dim;
+        int pcx = (basePinnedNow ? anchor.x : MathHelper.floor_double(mc.thePlayer.posX)) >> 4;
+        int pcz = (basePinnedNow ? anchor.z : MathHelper.floor_double(mc.thePlayer.posZ)) >> 4;
+        int r = chunkRadius;
+        int maxDistSq = (r + 1) * (r + 1) + 2;
+
         // Adaptive burst budget: 6.5 ms / up to 14 subchunks during initial load or radius expansion (>12 queued),
         // dropping back to 2.5 ms / 6 subchunks for steady-state block edits so Minecraft FPS stays silky!
         boolean burstMode = captureQueue.size() > 12;
@@ -511,7 +626,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             int cy = (int) coords[2];
             int cz = (int) coords[3];
             queuedKeys.remove(packKey(cx, cy, cz));
-            if (dim == mc.theWorld.provider.dimensionId) {
+            int dx = cx - pcx;
+            int dz = cz - pcz;
+            if (dim == curDim && (dx * dx + dz * dz <= maxDistSq)) {
                 captureSubchunk(mc.theWorld, dim, cx, cy, cz);
                 done++;
             }
@@ -520,9 +637,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             }
         }
         // Broadcast any newly allocated active atlas tiles IMMEDIATELY before/alongside the new meshes!
+        LanWebSocketServer ws = this.wsServer;
         byte[] patch;
-        while ((patch = atlasPacker.drainPendingPatchFrame()) != null) {
-            wsServer.broadcast(patch);
+        while (ws != null && (patch = atlasPacker.drainPendingPatchFrame()) != null) {
+            ws.broadcast(patch);
         }
     }
 
@@ -638,9 +756,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (cy < 0 || cy > 15 || wsServer == null || !wsServer.hasClients()) return;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null) return;
-        boolean basePinnedNow = pinBaseAnchor && dim == baseAnchorDim;
-        int pcx = (basePinnedNow ? baseAnchorX : MathHelper.floor_double(mc.thePlayer.posX)) >> 4;
-        int pcz = (basePinnedNow ? baseAnchorZ : MathHelper.floor_double(mc.thePlayer.posZ)) >> 4;
+        BaseAnchor anchor = this.pinnedAnchor;
+        boolean basePinnedNow = anchor.pinBaseAnchor && dim == anchor.dim;
+        int pcx = (basePinnedNow ? anchor.x : MathHelper.floor_double(mc.thePlayer.posX)) >> 4;
+        int pcz = (basePinnedNow ? anchor.z : MathHelper.floor_double(mc.thePlayer.posZ)) >> 4;
         int r = chunkRadius;
         int ddx = cx - pcx;
         int ddz = cz - pcz;
@@ -748,6 +867,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             int dz = cz - pcz;
             if (dx * dx + dz * dz > maxDistSq) {
                 it.remove();
+                lastSubchunkCaptureTick.remove(k);
+                subchunkBurstTracker.remove(k);
+                deferredDirtySubchunks.remove(k);
                 Set<Byte> layers = emittedLayers.remove(k);
                 byte[] unloadFrame = encodeMeshUnloadLocal((byte) 0, dim, cx, cy, cz);
                 if (layers != null && !layers.isEmpty()) {
@@ -756,11 +878,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         Integer old = layerTriCounts.remove(key);
                         if (old != null) totalTriangles = Math.max(0, totalTriangles - old);
                         lastLayerFrameHash.remove(key);
-                        wsServer.removeAndBroadcastSubchunk(key, unloadFrame);
+                        // Remove cached layer key without spamming duplicate 0x04 frames per layer
+                        wsServer.removeAndBroadcastSubchunk(key, null);
                     }
-                } else {
-                    wsServer.broadcast(unloadFrame);
                 }
+                wsServer.broadcast(unloadFrame);
             }
         }
     }
@@ -819,7 +941,6 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
                     byte layer = classifyBlockLayer(world, block, te, wx, wy, wz);
                     MeshBuilder mb = builders.computeIfAbsent(layer, k -> new MeshBuilder());
-                    int beforeIdx = mb.indexCount;
                     boolean isEmissiveLayer = (layer == WireProtocol.LAYER_EMISSIVE);
                     boolean isDoubleSidedLayer = (layer == WireProtocol.LAYER_CUTOUT
                             || layer == WireProtocol.LAYER_EMISSIVE
@@ -831,6 +952,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     blockPlaneLayersScratch.clear();
                     blockDoubleSidedSeenScratch.clear();
                     Set<Long> blockDoubleSidedSeen = isDoubleSidedLayer ? blockDoubleSidedSeenScratch : null;
+                    boolean anyPassEmitted = false;
+                    boolean renderThrew = false;
                     for (int pass = 0; pass <= 1; pass++) {
                         if (!block.canRenderInPass(pass)) {
                             continue;
@@ -841,25 +964,34 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 ? builders.computeIfAbsent(WireProtocol.LAYER_TRANSLUCENT, k -> new MeshBuilder())
                                 : mb;
                         boolean passIsTranslucent = (passMb == builders.get(WireProtocol.LAYER_TRANSLUCENT));
+                        int passBeforeIdx = passMb.indexCount;
                         try {
                             ForgeHooksClient.setRenderPass(pass);
                             tess.startDrawingQuads();
                             tess.setTranslation(-baseX, -baseY, -baseZ);
                             rb.renderBlockByRenderType(block, wx, wy, wz);
+                            if (tess.vertexCount > 0) {
+                                anyPassEmitted = true;
+                            }
                             extractTessellatorQuads(
                                     world, block, wx, wy, wz, lx, ly, lz,
                                     tess, passMb, isEmissiveLayer, pass == 1,
                                     passIsTranslucent || block.getMaterial() == Material.glass || block.getMaterial() == Material.leaves,
                                     blockPlaneLayersScratch,
                                     passIsTranslucent ? null : blockDoubleSidedSeen);
+                            if (passMb.indexCount > passBeforeIdx) {
+                                anyPassEmitted = true;
+                            }
                         } catch (Throwable ignored) {
+                            renderThrew = true;
                         } finally {
                             safeResetTessellator(tess);
                             ForgeHooksClient.setRenderPass(-1);
                         }
                     }
 
-                    if (mb.indexCount == beforeIdx && (block.getRenderType() != -1 || te != null)) {
+                    // P0-1.2: Never emit fallback cubes for submerged water or culled interior glass/ice!
+                    if (!anyPassEmitted && ((renderThrew && !block.getMaterial().isLiquid()) || isTesrCandidate(block, te))) {
                         emitTesrFallbackBox(world, block, te, wx, wy, wz, baseX, baseY, baseZ, builders, mb);
                     }
                     // Enchanting Table floating book is a TESR skipped by RenderBlocks: emit a crisp miniature book above it!
@@ -937,6 +1069,17 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
     private static boolean isOpaqueOrLeaves(Block b) {
         return b != null && (b.isOpaqueCube() || b.getMaterial() == Material.leaves);
+    }
+
+    private static boolean isTesrCandidate(Block block, TileEntity te) {
+        if (te == null) return false;
+        int rt = block.getRenderType();
+        if (rt == -1 || rt == 22) return true;
+        try {
+            return TileEntityRendererDispatcher.instance.getSpecialRenderer(te) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
@@ -1145,28 +1288,28 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             float z0 = Float.intBitsToFloat(raw[base + 2]);
             float u0 = Float.intBitsToFloat(raw[base + 3]);
             float vMc0 = Float.intBitsToFloat(raw[base + 4]);
-            int c0 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 5]) : 0xFFFFFFFF, hasBrightness ? raw[base + 7] : 0, isEmissive);
+            int c0 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 5]) : 0xFFFFFFFF, hasBrightness ? raw[base + 7] : -1, isEmissive);
 
             float x1 = Float.intBitsToFloat(raw[base + 8]);
             float y1 = Float.intBitsToFloat(raw[base + 9]);
             float z1 = Float.intBitsToFloat(raw[base + 10]);
             float u1 = Float.intBitsToFloat(raw[base + 11]);
             float vMc1 = Float.intBitsToFloat(raw[base + 12]);
-            int c1 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 13]) : 0xFFFFFFFF, hasBrightness ? raw[base + 15] : 0, isEmissive);
+            int c1 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 13]) : 0xFFFFFFFF, hasBrightness ? raw[base + 15] : -1, isEmissive);
 
             float x2 = Float.intBitsToFloat(raw[base + 16]);
             float y2 = Float.intBitsToFloat(raw[base + 17]);
             float z2 = Float.intBitsToFloat(raw[base + 18]);
             float u2 = Float.intBitsToFloat(raw[base + 19]);
             float vMc2 = Float.intBitsToFloat(raw[base + 20]);
-            int c2 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 21]) : 0xFFFFFFFF, hasBrightness ? raw[base + 23] : 0, isEmissive);
+            int c2 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 21]) : 0xFFFFFFFF, hasBrightness ? raw[base + 23] : -1, isEmissive);
 
             float x3 = Float.intBitsToFloat(raw[base + 24]);
             float y3 = Float.intBitsToFloat(raw[base + 25]);
             float z3 = Float.intBitsToFloat(raw[base + 26]);
             float u3 = Float.intBitsToFloat(raw[base + 27]);
             float vMc3 = Float.intBitsToFloat(raw[base + 28]);
-            int c3 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 29]) : 0xFFFFFFFF, hasBrightness ? raw[base + 31] : 0, isEmissive);
+            int c3 = applySmoothLight(hasColor ? sanitizeColor(raw[base + 29]) : 0xFFFFFFFF, hasBrightness ? raw[base + 31] : -1, isEmissive);
 
             if (!inSubchunkBounds(x0, y0, z0) || !inSubchunkBounds(x1, y1, z1)
                     || !inSubchunkBounds(x2, y2, z2) || !inSubchunkBounds(x3, y3, z3)
@@ -1297,7 +1440,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         float g = ((rgba >>> 8) & 0xFF) / 255.0f;
         float b = ((rgba >>> 16) & 0xFF) / 255.0f;
 
-        if (!isEmissive && brightness != 0) {
+        if (!isEmissive && brightness >= 0) {
             int skyL = (brightness >>> 20) & 0xF;
             int blkL = (brightness >>> 4) & 0xF;
             int effL = Math.max(skyL, blkL);
@@ -1766,6 +1909,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private static final Map<Class<?>, Method> AE2_GET_PART_CACHE = new HashMap<>();
     private static final Map<Class<?>, Method> AE2_GET_DISPLAYED_CACHE = new HashMap<>();
     private static final Map<Class<?>, Method> AE2_GET_ITEMSTACK_CACHE = new HashMap<>();
+    private static final Map<Class<?>, Method> AE2_GET_STACKSIZE_CACHE = new HashMap<>();
     private static final Map<Class<?>, Method> PLACED_GET_STACK_CACHE = new HashMap<>();
     private static final Map<Class<?>, Field> PLACED_ROT_FIELD_CACHE = new HashMap<>();
 
@@ -2256,6 +2400,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     boolean tracked = false;
                     if (cls.startsWith("com.jaquadro.minecraft.storagedrawers.")) {
                         tracked = true;
+                        Method shroudedM = findNoArgMethodCached(DRAWER_IS_SHROUDED_CACHE, te.getClass(), "isShrouded");
+                        if (shroudedM != null && Boolean.TRUE.equals(shroudedM.invoke(te))) {
+                            hash = 1;
+                        }
                         Method countM = findNoArgMethodCached(DRAWER_GET_COUNT_CACHE, te.getClass(), "getDrawerCount");
                         Method getDrawerM = DRAWER_GET_DRAWER_CACHE.computeIfAbsent(te.getClass(), c -> {
                             try { return c.getMethod("getDrawer", int.class); } catch (Throwable t) { return null; }
@@ -2265,8 +2413,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             for (int i = 0; i < Math.min(4, count); i++) {
                                 Object d = getDrawerM.invoke(te, i);
                                 if (d == null) continue;
+                                Method em = findNoArgMethodCached(IDRAWER_IS_EMPTY_CACHE, d.getClass(), "isEmpty");
+                                boolean empty = em != null && Boolean.TRUE.equals(em.invoke(d));
                                 Method pm = findNoArgMethodCached(IDRAWER_GET_PROTO_CACHE, d.getClass(), "getStoredItemPrototype");
                                 ItemStack st = pm != null ? (ItemStack) pm.invoke(d) : null;
+                                hash = hash * 31 + (empty ? 1 : 2);
                                 hash = hash * 31 + hashItemStackIdentity(st);
                             }
                         }
@@ -2274,6 +2425,53 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         tracked = true;
                         Method sm = findNoArgMethodCached(JABBA_GET_STORED_CACHE, te.getClass(), "getStoredItemType");
                         hash = hashItemStackIdentity(sm != null ? (ItemStack) sm.invoke(te) : null);
+                        Field orientF = JABBA_ORIENT_FIELD_CACHE.computeIfAbsent(te.getClass(), c -> findFieldOnClass(c, "orientation"));
+                        if (orientF != null) {
+                            Object ov = orientF.get(te);
+                            if (ov instanceof ForgeDirection) {
+                                hash = hash * 31 + ((ForgeDirection) ov).ordinal();
+                            }
+                        }
+                        Field upgF = JABBA_SIDE_UPG_FIELD_CACHE.computeIfAbsent(te.getClass(), c -> findFieldOnClass(c, "sideUpgrades"));
+                        if (upgF != null) {
+                            Object uv = upgF.get(te);
+                            if (uv instanceof int[]) {
+                                for (int sideUpg : (int[]) uv) {
+                                    hash = hash * 31 + sideUpg;
+                                }
+                            }
+                        }
+                    } else if (cls.equals("appeng.tile.networking.TileCableBus")) {
+                        Method getPartM = AE2_GET_PART_CACHE.computeIfAbsent(te.getClass(), c -> {
+                            try { return c.getMethod("getPart", ForgeDirection.class); } catch (Throwable t) { return null; }
+                        });
+                        if (getPartM != null) {
+                            for (int side = 0; side < 6; side++) {
+                                Object part = getPartM.invoke(te, ForgeDirection.getOrientation(side));
+                                if (part == null) continue;
+                                Method getDispM = findNoArgMethodCached(AE2_GET_DISPLAYED_CACHE, part.getClass(), "getDisplayed");
+                                if (getDispM == null) continue;
+                                tracked = true;
+                                Object aeStack = getDispM.invoke(part);
+                                if (aeStack == null) {
+                                    hash = hash * 31 + (side + 1);
+                                    continue;
+                                }
+                                Method toItemM = findNoArgMethodCached(AE2_GET_ITEMSTACK_CACHE, aeStack.getClass(), "getItemStack");
+                                Object isObj = toItemM != null ? toItemM.invoke(aeStack) : null;
+                                if (isObj instanceof ItemStack) {
+                                    hash = hash * 31 + hashItemStackIdentity((ItemStack) isObj);
+                                }
+                                Method szM = findNoArgMethodCached(AE2_GET_STACKSIZE_CACHE, aeStack.getClass(), "getStackSize");
+                                if (szM != null) {
+                                    Object sz = szM.invoke(aeStack);
+                                    if (sz instanceof Number) {
+                                        long cnt = ((Number) sz).longValue();
+                                        hash = hash * 31 + (int) (cnt ^ (cnt >>> 32));
+                                    }
+                                }
+                            }
+                        }
                     } else if (cls.endsWith(".TilePlacedItem")) {
                         tracked = true;
                         Method gm = findNoArgMethodCached(PLACED_GET_STACK_CACHE, te.getClass(), "getStack");
@@ -2355,7 +2553,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         try {
             return world.getLightBrightnessForSkyBlocks(wx + ox, wy + oy, wz + oz, 0);
         } catch (Throwable ignored) {
-            return 0;
+            return -1;
         }
     }
 
@@ -2472,6 +2670,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             ActiveAtlasPacker.AtlasSlot slot, MeshBuilder mb) {
         int ox = slot.innerX;
         int oy = slot.innerY;
+        float sx = slot.innerW / 128.0f;
+        float sy = slot.innerH / 128.0f;
         float aw = (float) ActiveAtlasPacker.ATLAS_SIZE;
         float ah = (float) ActiveAtlasPacker.ATLAS_SIZE;
         int w = 0xFFFFFFFF;
@@ -2480,18 +2680,18 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         float ix0 = bx + 0.0625f, ix1 = bx + 0.9375f;
         float iy0 = by, iy1 = by + 0.9375f;
         float iz0 = bz + 0.0625f, iz1 = bz + 0.9375f;
-        addSkinQuad(mb, ox, oy, aw, ah, 51, 3, 8, 5, w, ix0, iy1, iz1, ix1, iy1, iz1, ix1, iy1, iz0, ix0, iy1, iz0, 0, 1, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, 24, 4, 16, 16, w, ix0, iy0, iz0, ix1, iy0, iz0, ix1, iy0, iz1, ix0, iy0, iz1, 0, -1, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, 51, 3, 8, 5, w, ix1, iy0, iz1, ix1, iy0, iz0, ix1, iy1, iz0, ix1, iy1, iz1, 1, 0, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, 51, 3, 8, 5, w, ix0, iy0, iz0, ix0, iy0, iz1, ix0, iy1, iz1, ix0, iy1, iz0, -1, 0, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, 51, 3, 8, 5, w, ix0, iy0, iz1, ix1, iy0, iz1, ix1, iy1, iz1, ix0, iy1, iz1, 0, 0, 1);
-        addSkinQuad(mb, ox, oy, aw, ah, 51, 3, 8, 5, w, ix1, iy0, iz0, ix0, iy0, iz0, ix0, iy1, iz0, ix1, iy1, iz0, 0, 0, -1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 51, 3, 8, 5, w, ix0, iy1, iz1, ix1, iy1, iz1, ix1, iy1, iz0, ix0, iy1, iz0, 0, 1, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 24, 4, 16, 16, w, ix0, iy0, iz0, ix1, iy0, iz0, ix1, iy0, iz1, ix0, iy0, iz1, 0, -1, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 51, 3, 8, 5, w, ix1, iy0, iz1, ix1, iy0, iz0, ix1, iy1, iz0, ix1, iy1, iz1, 1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 51, 3, 8, 5, w, ix0, iy0, iz0, ix0, iy0, iz1, ix0, iy1, iz1, ix0, iy1, iz0, -1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 51, 3, 8, 5, w, ix0, iy0, iz1, ix1, iy0, iz1, ix1, iy1, iz1, ix0, iy1, iz1, 0, 0, 1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 51, 3, 8, 5, w, ix1, iy0, iz0, ix0, iy0, iz0, ix0, iy1, iz0, ix1, iy1, iz0, 0, 0, -1);
 
         // 2. Four 4x16x4 corner frame columns (`column1..4`) sampled from opaque column texture (4,4,4,16)
-        emitSkinBox(mb, ox, oy, aw, ah, 4, 4, 4, 16, bx, by, bz, bx + 0.25f, by + 1.0f, bz + 0.25f);
-        emitSkinBox(mb, ox, oy, aw, ah, 4, 4, 4, 16, bx + 0.75f, by, bz, bx + 1.0f, by + 1.0f, bz + 0.25f);
-        emitSkinBox(mb, ox, oy, aw, ah, 4, 4, 4, 16, bx, by, bz + 0.75f, bx + 0.25f, by + 1.0f, bz + 1.0f);
-        emitSkinBox(mb, ox, oy, aw, ah, 4, 4, 4, 16, bx + 0.75f, by, bz + 0.75f, bx + 1.0f, by + 1.0f, bz + 1.0f);
+        emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 4, 4, 4, 16, bx, by, bz, bx + 0.25f, by + 1.0f, bz + 0.25f);
+        emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 4, 4, 4, 16, bx + 0.75f, by, bz, bx + 1.0f, by + 1.0f, bz + 0.25f);
+        emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 4, 4, 4, 16, bx, by, bz + 0.75f, bx + 0.25f, by + 1.0f, bz + 1.0f);
+        emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 4, 4, 4, 16, bx + 0.75f, by, bz + 0.75f, bx + 1.0f, by + 1.0f, bz + 1.0f);
     }
 
     /**
@@ -2547,6 +2747,8 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (chestSlot == null) return;
         int ox = chestSlot.innerX;
         int oy = chestSlot.innerY;
+        float sx = chestSlot.innerW / 64.0f;
+        float sy = chestSlot.innerH / 64.0f;
         float aw = (float) ActiveAtlasPacker.ATLAS_SIZE;
         float ah = (float) ActiveAtlasPacker.ATLAS_SIZE;
 
@@ -2554,28 +2756,28 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int white = 0xFFFFFFFF;
 
         // Top & bottom faces
-        addSkinQuad(mb, ox, oy, aw, ah, 14, 0, 14, 14, white, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, 28, 19, 14, 14, white, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 14, 0, 14, 14, white, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 28, 19, 14, 14, white, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
 
         // South (+Z)
         int sU = (front == 3) ? 14 : (front == 2 ? 42 : 0);
-        addSkinQuad(mb, ox, oy, aw, ah, sU, 33, 14, 10, white, x0, y0, z1, x1, y0, z1, x1, yMid, z1, x0, yMid, z1, 0, 0, 1);
-        addSkinQuad(mb, ox, oy, aw, ah, sU, 14, 14, 5, white, x0, yMid, z1, x1, yMid, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, sU, 33, 14, 10, white, x0, y0, z1, x1, y0, z1, x1, yMid, z1, x0, yMid, z1, 0, 0, 1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, sU, 14, 14, 5, white, x0, yMid, z1, x1, yMid, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
 
         // North (-Z)
         int nU = (front == 2) ? 14 : (front == 3 ? 42 : 0);
-        addSkinQuad(mb, ox, oy, aw, ah, nU, 33, 14, 10, white, x1, y0, z0, x0, y0, z0, x0, yMid, z0, x1, yMid, z0, 0, 0, -1);
-        addSkinQuad(mb, ox, oy, aw, ah, nU, 14, 14, 5, white, x1, yMid, z0, x0, yMid, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, nU, 33, 14, 10, white, x1, y0, z0, x0, y0, z0, x0, yMid, z0, x1, yMid, z0, 0, 0, -1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, nU, 14, 14, 5, white, x1, yMid, z0, x0, yMid, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
 
         // East (+X)
         int eU = (front == 5) ? 14 : (front == 4 ? 42 : 0);
-        addSkinQuad(mb, ox, oy, aw, ah, eU, 33, 14, 10, white, x1, y0, z1, x1, y0, z0, x1, yMid, z0, x1, yMid, z1, 1, 0, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, eU, 14, 14, 5, white, x1, yMid, z1, x1, yMid, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, eU, 33, 14, 10, white, x1, y0, z1, x1, y0, z0, x1, yMid, z0, x1, yMid, z1, 1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, eU, 14, 14, 5, white, x1, yMid, z1, x1, yMid, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
 
         // West (-X)
         int wU = (front == 4) ? 14 : (front == 5 ? 42 : 0);
-        addSkinQuad(mb, ox, oy, aw, ah, wU, 33, 14, 10, white, x0, y0, z0, x0, y0, z1, x0, yMid, z1, x0, yMid, z0, -1, 0, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, wU, 14, 14, 5, white, x0, yMid, z0, x0, yMid, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, wU, 33, 14, 10, white, x0, y0, z0, x0, y0, z1, x0, yMid, z1, x0, yMid, z0, -1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, wU, 14, 14, 5, white, x0, yMid, z0, x0, yMid, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
 
         // Protruding 3D latch
         float cx = (x0 + x1) * 0.5f;
@@ -2583,20 +2785,22 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         float ly0 = y0 + 0.44f, ly1 = y0 + 0.69f;
         float lx0 = cx - 0.0625f, lx1 = cx + 0.0625f;
         float lz0 = cz - 0.0625f, lz1 = cz + 0.0625f;
-        if (front == 2) emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, lx0, ly0, z0 - 0.0625f, lx1, ly1, z0);
-        else if (front == 4) emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, x0 - 0.0625f, ly0, lz0, x0, ly1, lz1);
-        else if (front == 5) emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, x1, ly0, lz0, x1 + 0.0625f, ly1, lz1);
-        else emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, lx0, ly0, z1, lx1, ly1, z1 + 0.0625f);
+        if (front == 2) emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, lx0, ly0, z0 - 0.0625f, lx1, ly1, z0);
+        else if (front == 4) emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, x0 - 0.0625f, ly0, lz0, x0, ly1, lz1);
+        else if (front == 5) emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, x1, ly0, lz0, x1 + 0.0625f, ly1, lz1);
+        else emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, lx0, ly0, z1, lx1, ly1, z1 + 0.0625f);
     }
 
     /**
-     * Emits a seamless 2-block-wide Minecraft ModelLargeChest mapped to `normal_double.png` (128x64).
+     * Emits a seamless 2-block-wide Minecraft ModelLargeChest mapped to `normal_double.png` (128x64, HD-scaled).
      */
     private void emitDoubleChest(
             float x0, float y0, float z0, float x1, float y1, float z1, int front, MeshBuilder mb) {
         if (doubleChestSlot == null) return;
         int ox = doubleChestSlot.innerX;
         int oy = doubleChestSlot.innerY;
+        float sx = doubleChestSlot.innerW / 128.0f;
+        float sy = doubleChestSlot.innerH / 64.0f;
         float aw = (float) ActiveAtlasPacker.ATLAS_SIZE;
         float ah = (float) ActiveAtlasPacker.ATLAS_SIZE;
         float yMid = y0 + (y1 - y0) * (10.0f / 14.0f);
@@ -2604,36 +2808,36 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
 
         if (front == 2 || front == 3) {
             // Wide along X (30px wide front/back, 14px wide east/west sides)
-            addSkinQuad(mb, ox, oy, aw, ah, 14, 0, 30, 14, white, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, 44, 19, 30, 14, white, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 14, 0, 30, 14, white, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 44, 19, 30, 14, white, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
 
             int sU = (front == 3) ? 14 : 58;
             int nU = (front == 2) ? 14 : 58;
-            addSkinQuad(mb, ox, oy, aw, ah, sU, 33, 30, 10, white, x0, y0, z1, x1, y0, z1, x1, yMid, z1, x0, yMid, z1, 0, 0, 1);
-            addSkinQuad(mb, ox, oy, aw, ah, sU, 14, 30, 5, white, x0, yMid, z1, x1, yMid, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
-            addSkinQuad(mb, ox, oy, aw, ah, nU, 33, 30, 10, white, x1, y0, z0, x0, y0, z0, x0, yMid, z0, x1, yMid, z0, 0, 0, -1);
-            addSkinQuad(mb, ox, oy, aw, ah, nU, 14, 30, 5, white, x1, yMid, z0, x0, yMid, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, sU, 33, 30, 10, white, x0, y0, z1, x1, y0, z1, x1, yMid, z1, x0, yMid, z1, 0, 0, 1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, sU, 14, 30, 5, white, x0, yMid, z1, x1, yMid, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, nU, 33, 30, 10, white, x1, y0, z0, x0, y0, z0, x0, yMid, z0, x1, yMid, z0, 0, 0, -1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, nU, 14, 30, 5, white, x1, yMid, z0, x0, yMid, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
 
-            addSkinQuad(mb, ox, oy, aw, ah, 0, 33, 14, 10, white, x1, y0, z1, x1, y0, z0, x1, yMid, z0, x1, yMid, z1, 1, 0, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, 0, 14, 14, 5, white, x1, yMid, z1, x1, yMid, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, 44, 33, 14, 10, white, x0, y0, z0, x0, y0, z1, x0, yMid, z1, x0, yMid, z0, -1, 0, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, 44, 14, 14, 5, white, x0, yMid, z0, x0, yMid, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 0, 33, 14, 10, white, x1, y0, z1, x1, y0, z0, x1, yMid, z0, x1, yMid, z1, 1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 0, 14, 14, 5, white, x1, yMid, z1, x1, yMid, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 44, 33, 14, 10, white, x0, y0, z0, x0, y0, z1, x0, yMid, z1, x0, yMid, z0, -1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 44, 14, 14, 5, white, x0, yMid, z0, x0, yMid, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
         } else {
             // Wide along Z (30px wide east/west front/back, 14px wide north/south sides)
-            addSkinQuad(mb, ox, oy, aw, ah, 14, 0, 30, 14, white, x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, 0, 1, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, 44, 19, 30, 14, white, x1, y0, z0, x1, y0, z1, x0, y0, z1, x0, y0, z0, 0, -1, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 14, 0, 30, 14, white, x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, 0, 1, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 44, 19, 30, 14, white, x1, y0, z0, x1, y0, z1, x0, y0, z1, x0, y0, z0, 0, -1, 0);
 
             int eU = (front == 5) ? 14 : 58;
             int wU = (front == 4) ? 14 : 58;
-            addSkinQuad(mb, ox, oy, aw, ah, eU, 33, 30, 10, white, x1, y0, z1, x1, y0, z0, x1, yMid, z0, x1, yMid, z1, 1, 0, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, eU, 14, 30, 5, white, x1, yMid, z1, x1, yMid, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, wU, 33, 30, 10, white, x0, y0, z0, x0, y0, z1, x0, yMid, z1, x0, yMid, z0, -1, 0, 0);
-            addSkinQuad(mb, ox, oy, aw, ah, wU, 14, 30, 5, white, x0, yMid, z0, x0, yMid, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, eU, 33, 30, 10, white, x1, y0, z1, x1, y0, z0, x1, yMid, z0, x1, yMid, z1, 1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, eU, 14, 30, 5, white, x1, yMid, z1, x1, yMid, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, wU, 33, 30, 10, white, x0, y0, z0, x0, y0, z1, x0, yMid, z1, x0, yMid, z0, -1, 0, 0);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, wU, 14, 30, 5, white, x0, yMid, z0, x0, yMid, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
 
-            addSkinQuad(mb, ox, oy, aw, ah, 0, 33, 14, 10, white, x0, y0, z1, x1, y0, z1, x1, yMid, z1, x0, yMid, z1, 0, 0, 1);
-            addSkinQuad(mb, ox, oy, aw, ah, 0, 14, 14, 5, white, x0, yMid, z1, x1, yMid, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
-            addSkinQuad(mb, ox, oy, aw, ah, 44, 33, 14, 10, white, x1, y0, z0, x0, y0, z0, x0, yMid, z0, x1, yMid, z0, 0, 0, -1);
-            addSkinQuad(mb, ox, oy, aw, ah, 44, 14, 14, 5, white, x1, yMid, z0, x0, yMid, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 0, 33, 14, 10, white, x0, y0, z1, x1, y0, z1, x1, yMid, z1, x0, yMid, z1, 0, 0, 1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 0, 14, 14, 5, white, x0, yMid, z1, x1, yMid, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 44, 33, 14, 10, white, x1, y0, z0, x0, y0, z0, x0, yMid, z0, x1, yMid, z0, 0, 0, -1);
+            addSkinQuad(mb, ox, oy, sx, sy, aw, ah, 44, 14, 14, 5, white, x1, yMid, z0, x0, yMid, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
         }
 
         // Single centered 3D latch
@@ -2642,26 +2846,31 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         float ly0 = y0 + 0.44f, ly1 = y0 + 0.69f;
         float lx0 = cx - 0.0625f, lx1 = cx + 0.0625f;
         float lz0 = cz - 0.0625f, lz1 = cz + 0.0625f;
-        if (front == 2) emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, lx0, ly0, z0 - 0.0625f, lx1, ly1, z0);
-        else if (front == 4) emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, x0 - 0.0625f, ly0, lz0, x0, ly1, lz1);
-        else if (front == 5) emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, x1, ly0, lz0, x1 + 0.0625f, ly1, lz1);
-        else emitSkinBox(mb, ox, oy, aw, ah, 1, 1, 2, 4, lx0, ly0, z1, lx1, ly1, z1 + 0.0625f);
+        if (front == 2) emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, lx0, ly0, z0 - 0.0625f, lx1, ly1, z0);
+        else if (front == 4) emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, x0 - 0.0625f, ly0, lz0, x0, ly1, lz1);
+        else if (front == 5) emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, x1, ly0, lz0, x1 + 0.0625f, ly1, lz1);
+        else emitSkinBox(mb, ox, oy, sx, sy, aw, ah, 1, 1, 2, 4, lx0, ly0, z1, lx1, ly1, z1 + 0.0625f);
     }
 
     private void addSkinQuad(
-            MeshBuilder mb, int ox, int oy, float aw, float ah,
+            MeshBuilder mb, int ox, int oy, float sx, float sy, float aw, float ah,
             int px, int py, int pw, int ph, int color,
             float x0, float y0, float z0, float x1, float y1, float z1,
             float x2, float y2, float z2, float x3, float y3, float z3,
             float nx, float ny, float nz) {
+        // Scale ref-space skin coordinates by actual packed slot innerW/innerH (supports HD 32x/64x resource packs!)
+        float spx = px * sx;
+        float spy = py * sy;
+        float spw = pw * sx;
+        float sph = ph * sy;
         // Half-texel interior inset prevents RealityKit bilinear filtering from sampling adjacent transparent
-        // margins in 64x64 chest / 128x128 compartment sheets (eliminates all chest lid/body seam gaps!).
-        float padU = pw > 1 ? 0.5f : 0.0f;
-        float padV = ph > 1 ? 0.5f : 0.0f;
-        float u0 = (ox + px + padU) / aw;
-        float u1 = (ox + px + pw - padU) / aw;
-        float vTop = 1.0f - (oy + py + padV) / ah;
-        float vBot = 1.0f - (oy + py + ph - padV) / ah;
+        // margins in chest / compartment sheets (eliminates all chest lid/body seam gaps!).
+        float padU = spw > 1.0f ? 0.5f : 0.0f;
+        float padV = sph > 1.0f ? 0.5f : 0.0f;
+        float u0 = (ox + spx + padU) / aw;
+        float u1 = (ox + spx + spw - padU) / aw;
+        float vTop = 1.0f - (oy + spy + padV) / ah;
+        float vBot = 1.0f - (oy + spy + sph - padV) / ah;
         mb.addQuad(
                 x0, y0, z0, u0, vBot, color,
                 x1, y1, z1, u1, vBot, color,
@@ -2671,16 +2880,16 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     }
 
     private void emitSkinBox(
-            MeshBuilder mb, int ox, int oy, float aw, float ah,
+            MeshBuilder mb, int ox, int oy, float sx, float sy, float aw, float ah,
             int px, int py, int pw, int ph,
             float x0, float y0, float z0, float x1, float y1, float z1) {
         int w = 0xFFFFFFFF;
-        addSkinQuad(mb, ox, oy, aw, ah, px, py, pw, ph, w, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, px, py, pw, ph, w, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, px, py, pw, ph, w, x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, px, py, pw, ph, w, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
-        addSkinQuad(mb, ox, oy, aw, ah, px, py, pw, ph, w, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
-        addSkinQuad(mb, ox, oy, aw, ah, px, py, pw, ph, w, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, px, py, pw, ph, w, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, px, py, pw, ph, w, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, px, py, pw, ph, w, x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, px, py, pw, ph, w, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, px, py, pw, ph, w, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
+        addSkinQuad(mb, ox, oy, sx, sy, aw, ah, px, py, pw, ph, w, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1);
     }
 
     private IIcon safeGetIcon(World world, Block block, int wx, int wy, int wz, int side) {
@@ -3040,6 +3249,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         double euPercent = -1.0;
         String euRate = "";
         double euRateNum = 0.0;
+        boolean hasEuRate = false;
         String fluidName = "";
         long fluidStored = 0L;
         long fluidCap = 0L;
@@ -3057,32 +3267,44 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             if (blk != null && blk.getMaterial() != Material.air) {
                 name = blk.getLocalizedName();
             }
-            TileEntity te = world.getTileEntity(x, y, z);
-            if (te != null) {
-                String teCls = te.getClass().getName();
-                long gtRealTankCap = -1L;
-                boolean isGtLsc = false;
-                boolean isGtBaseTile = teCls.contains("BaseMetaTileEntity");
-                boolean needsWailaFallback = false;
+        } catch (Throwable ignored) {}
 
-                // 1. GregTech BaseMetaTileEntity (LSC, Battery Buffers, Super Chests, Super Tanks, Machines & Hatches)
-                if (isGtBaseTile) {
+        TileEntity te = null;
+        try {
+            te = world.getTileEntity(x, y, z);
+        } catch (Throwable ignored) {}
+
+        if (te != null) {
+            String teCls = te.getClass().getName();
+            long gtRealTankCap = -1L;
+            boolean isGtLsc = false;
+            boolean isGtBaseTile = teCls.contains("BaseMetaTileEntity");
+            boolean needsWailaFallback = false;
+
+            // 1. GregTech BaseMetaTileEntity (LSC, Battery Buffers, Super Chests, Super Tanks, Machines & Hatches)
+            if (isGtBaseTile) {
+                Object mte = null;
+                try {
                     Method mteM = findNoArgMethodCached(MTE_GETTER_CACHE, te.getClass(), "getMetaTileEntity");
-                    Object mte = mteM != null ? mteM.invoke(te) : null;
-                    if (mte != null) {
+                    mte = mteM != null ? mteM.invoke(te) : null;
+                } catch (Throwable ignored) {}
+                if (mte != null) {
+                    try {
                         name = resolveMachineName(mte);
-                        // MTEDigitalTankBase Void Excess trap: getCapacity() returns Integer.MAX_VALUE; always prefer getRealCapacity()!
-                        try {
-                            Method realCapM = findNoArgMethodCached(GT_REAL_CAP_CACHE, mte.getClass(), "getRealCapacity");
-                            if (realCapM != null) {
-                                Object rcObj = realCapM.invoke(mte);
-                                if (rcObj instanceof Number && ((Number) rcObj).longValue() > 0L) {
-                                    gtRealTankCap = ((Number) rcObj).longValue();
-                                }
+                    } catch (Throwable ignored) {}
+                    // MTEDigitalTankBase Void Excess trap: getCapacity() returns Integer.MAX_VALUE; always prefer getRealCapacity()!
+                    try {
+                        Method realCapM = findNoArgMethodCached(GT_REAL_CAP_CACHE, mte.getClass(), "getRealCapacity");
+                        if (realCapM != null) {
+                            Object rcObj = realCapM.invoke(mte);
+                            if (rcObj instanceof Number && ((Number) rcObj).longValue() > 0L) {
+                                gtRealTankCap = ((Number) rcObj).longValue();
                             }
-                        } catch (Throwable ignored) {}
-                        if (mte.getClass().getName().contains("LapotronicSuperCapacitor")) {
-                            isGtLsc = true;
+                        }
+                    } catch (Throwable ignored) {}
+                    if (mte.getClass().getName().contains("LapotronicSuperCapacitor")) {
+                        isGtLsc = true;
+                        try {
                             Method gsM = findNoArgMethodCached(LSC_GET_STORED_CACHE, mte.getClass(), "getStored");
                             Method gcM = findNoArgMethodCached(LSC_GET_CAP_CACHE, mte.getClass(), "getEnergyCapacity");
                             Object sObj = gsM != null ? gsM.invoke(mte) : null;
@@ -3091,20 +3313,25 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 BigInteger st = (BigInteger) sObj, cap = (BigInteger) cObj;
                                 euStored = formatBigEu(st);
                                 euCapacity = formatBigEu(cap);
-                                euStoredNum = st.doubleValue();
-                                euCapacityNum = cap.doubleValue();
-                                euPercent = Math.max(0.0, Math.min(100.0,
-                                        new BigDecimal(st).multiply(BigDecimal.valueOf(100.0))
-                                                .divide(new BigDecimal(cap), 2, RoundingMode.HALF_UP).doubleValue()));
+                                double stD = st.doubleValue();
+                                double capD = cap.doubleValue();
+                                euStoredNum = Double.isFinite(stD) ? stD : -1.0;
+                                euCapacityNum = Double.isFinite(capD) ? capD : -1.0;
+                                double pct = new BigDecimal(st).multiply(BigDecimal.valueOf(100.0))
+                                        .divide(new BigDecimal(cap), 2, RoundingMode.HALF_UP).doubleValue();
+                                euPercent = Double.isFinite(pct) ? Math.max(0.0, Math.min(100.0, pct)) : -1.0;
                                 Field inF = LSC_IN_LAST_CACHE.computeIfAbsent(mte.getClass(), cls -> findFieldOnClass(cls, "inputLastTick"));
                                 Field outF = LSC_OUT_LAST_CACHE.computeIfAbsent(mte.getClass(), cls -> findFieldOnClass(cls, "outputLastTick"));
                                 long net = (inF != null ? inF.getLong(mte) : 0L) - (outF != null ? outF.getLong(mte) : 0L);
                                 euRateNum = (double) net;
                                 euRate = formatSignedEuRate(net);
+                                hasEuRate = true;
                             }
-                        }
-                        // 1b. GregTech Battery Buffers (`MTEBasicBatteryBuffer.getStoredEnergy()`)
-                        if (euPercent < 0.0) {
+                        } catch (Throwable ignored) {}
+                    }
+                    // 1b. GregTech Battery Buffers (`MTEBasicBatteryBuffer.getStoredEnergy()`)
+                    if (euPercent < 0.0) {
+                        try {
                             Method batM = findNoArgMethodCached(GT_BATTERY_STORED_ENERGY_CACHE, mte.getClass(), "getStoredEnergy");
                             if (batM != null) {
                                 Object arrObj = batM.invoke(mte);
@@ -3121,9 +3348,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                     }
                                 }
                             }
-                        }
-                        // 1c. GregTech Super Chests & Quantum Chests (`MTEDigitalChestBase` / `IDigitalChest`)
-                        if (itemCount < 0L) {
+                        } catch (Throwable ignored) {}
+                    }
+                    // 1c. GregTech Super Chests & Quantum Chests (`MTEDigitalChestBase` / `IDigitalChest`)
+                    if (itemCount < 0L) {
+                        try {
                             Method digItemsM = findNoArgMethodCached(GT_DIGITAL_ITEMS_CACHE, mte.getClass(), "getStoredItemData");
                             Method digMaxM = findNoArgMethodCached(GT_DIGITAL_MAX_CACHE, mte.getClass(), "getMaxItemCount");
                             if (digItemsM != null && digMaxM != null) {
@@ -3148,9 +3377,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                     status = String.format(Locale.US, "%d / %d", itemCount, itemCap);
                                 }
                             }
-                        }
+                        } catch (Throwable ignored) {}
                     }
-                    if (euPercent < 0.0) {
+                }
+                if (euPercent < 0.0) {
+                    try {
                         Method capM = findNoArgMethodCached(GT_CAP_EU_CACHE, te.getClass(), "getEUCapacity");
                         Method stM = findNoArgMethodCached(GT_STORED_EU_CACHE, te.getClass(), "getStoredEU");
                         if (capM != null && stM != null) {
@@ -3164,16 +3395,26 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 euPercent = Math.max(0.0, Math.min(100.0, (st * 100.0) / (double) cap));
                             }
                         }
-                    }
-                    if (euPercent >= 0.0 && euRate.isEmpty()) {
+                    } catch (Throwable ignored) {}
+                }
+                // P1-1.10: Read EU rate even when euCapacity == 0 (transformers, hatches, dynamos, machines)
+                if (euRate.isEmpty()) {
+                    try {
                         Method inM = findNoArgMethodCached(GT_AVG_IN_CACHE, te.getClass(), "getAverageElectricInput");
                         Method outM = findNoArgMethodCached(GT_AVG_OUT_CACHE, te.getClass(), "getAverageElectricOutput");
                         if (inM != null && outM != null) {
-                            long net = ((Number) inM.invoke(te)).longValue() - ((Number) outM.invoke(te)).longValue();
-                            euRateNum = (double) net;
-                            euRate = formatSignedEuRate(net);
+                            long avgIn = ((Number) inM.invoke(te)).longValue();
+                            long avgOut = ((Number) outM.invoke(te)).longValue();
+                            long net = avgIn - avgOut;
+                            if (euPercent >= 0.0 || avgIn != 0L || avgOut != 0L) {
+                                euRateNum = (double) net;
+                                euRate = formatSignedEuRate(net);
+                                hasEuRate = true;
+                            }
                         }
-                    }
+                    } catch (Throwable ignored) {}
+                }
+                try {
                     Method actM = findNoArgMethodCached(GT_ACTIVE_CACHE, te.getClass(), "isActive");
                     boolean active = actM != null && Boolean.TRUE.equals(actM.invoke(te));
                     Method errM = findNoArgMethodCached(ERROR_ID_GETTER_CACHE, te.getClass(), "getErrorDisplayID");
@@ -3184,7 +3425,9 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         // Preserve Super/Quantum Chest storage readout instead of clobbering it with "Idle"!
                         status = active ? "Running" : "Idle";
                     }
+                } catch (Throwable ignored) {}
 
+                try {
                     Method prM = findNoArgMethodCached(GT_PROG_CACHE, te.getClass(), "getProgress");
                     Method mpM = findNoArgMethodCached(GT_MAX_PROG_CACHE, te.getClass(), "getMaxProgress");
                     if (prM != null && mpM != null) {
@@ -3195,11 +3438,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             progressText = String.format(Locale.US, "%.1fs / %.1fs", pr / 20.0f, mp / 20.0f);
                         }
                     }
-                    // GT5u dedicated MP never syncs fluid/EU/progress/itemCount to client TEs outside ModularUI!
-                    needsWailaFallback = true;
-                }
+                } catch (Throwable ignored) {}
+                // GT5u dedicated MP never syncs fluid/EU/progress/itemCount to client TEs outside ModularUI!
+                needsWailaFallback = true;
+            }
 
-                // 2. Fluid Tanks (Railcraft Iron/Steel Tank Wall/Gauge/Valve + GT Tanks + OpenBlocks/EnderIO/BuildCraft)
+            // 2. Fluid Tanks (Railcraft Iron/Steel Tank Wall/Gauge/Valve + GT Tanks + OpenBlocks/EnderIO/BuildCraft)
+            try {
                 FluidTankInfo[] tanks = readTileFluidTanks(te);
                 if (tanks != null) {
                     long bestEmptyCap = 0L;
@@ -3227,11 +3472,14 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                 } else if (te instanceof IFluidHandler || (teCls.contains("railcraft") && teCls.contains("Tank"))) {
                     needsWailaFallback = true;
                 }
+            } catch (Throwable ignored) {}
 
-                // 2b. Authoritative Dedicated-MP WAILA NBT Enrichment (server-safe, rate-limited, zero crosshair flicker!)
-                if (needsWailaFallback) {
+            // 2b. Authoritative Dedicated-MP WAILA NBT Enrichment (server-safe, rate-limited, zero crosshair flicker!)
+            if (needsWailaFallback) {
+                try {
                     wailaNbtPoller.requestIfDue(world, x, y, z);
-                    net.minecraft.nbt.NBTTagCompound wTag = wailaNbtPoller.getCached(x, y, z);
+                    int pollDim = (world.provider != null) ? world.provider.dimensionId : 0;
+                    net.minecraft.nbt.NBTTagCompound wTag = wailaNbtPoller.getCached(pollDim, x, y, z);
                     if (wTag != null) {
                         // Fluid extraction: GT "mFluid" -> WAILAPlugins "fluidInfo" list -> Railcraft "tankFluid" -> generic "tank"
                         net.minecraftforge.fluids.FluidStack wFluid = null;
@@ -3279,7 +3527,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                             fluidPercent = 0.0;
                         }
 
-                        // GT Battery Buffer WAILA NBT ("mStored", "mMax", "AvgIn", "AvgOut")
+                        // GT Battery Buffer / Machine WAILA NBT ("mStored", "mMax", "AvgIn", "AvgOut")
                         if (wTag.hasKey("mMax")) {
                             long wMax = wTag.getLong("mMax");
                             if (wMax > 0L) {
@@ -3292,7 +3540,14 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                                 long wNet = wTag.getLong("AvgIn") - wTag.getLong("AvgOut");
                                 euRateNum = (double) wNet;
                                 euRate = formatSignedEuRate(wNet);
+                                hasEuRate = true;
                             }
+                        }
+                        if (!hasEuRate && (wTag.hasKey("AvgIn") || wTag.hasKey("AvgOut"))) {
+                            long wNet = wTag.getLong("AvgIn") - wTag.getLong("AvgOut");
+                            euRateNum = (double) wNet;
+                            euRate = formatSignedEuRate(wNet);
+                            hasEuRate = true;
                         }
 
                         // GT Multiblock ("progress"/"maxProgress") AND Singleblock ("progressSingleBlock"/"maxProgressSingleBlock")
@@ -3327,17 +3582,23 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     if (isGtLsc && euPercent < 0.0 && ("Idle".equals(status) || "Running".equals(status))) {
                         status = status + " (MP LSC EU: bind Battery Buffer)";
                     }
-                }
+                } catch (Throwable ignored) {}
+            }
 
-                // 3. JABBA Barrels & Storage Drawers (1x1, 1x2, 2x2, Compacting) item counts
+            // 3. JABBA Barrels, Storage Drawers, AE2 TileCableBus Monitors & Generic IInventory fallback
+            try {
                 if (teCls.equals("mcp.mobius.betterbarrels.common.blocks.TileEntityBarrel")) {
                     Method sm = findNoArgMethodCached(JABBA_GET_STORED_CACHE, te.getClass(), "getStoredItemType");
                     ItemStack st = sm != null ? (ItemStack) sm.invoke(te) : null;
                     itemCap = invokeInt(te, "getMaxStoredCount", 0);
                     if (st != null) {
                         itemName = st.getDisplayName();
-                        itemCount = st.stackSize;
+                        itemCount = Math.max(0L, (long) st.stackSize);
                         status = itemCap > 0 ? String.format(Locale.US, "%d / %d", itemCount, itemCap) : String.valueOf(itemCount);
+                    } else {
+                        // P1-1.10: Always emit itemCount=0 on empty JABBA barrels so < X% alarms fire!
+                        itemCount = 0L;
+                        status = itemCap > 0 ? String.format(Locale.US, "0 / %d", itemCap) : "Empty";
                     }
                 } else if (teCls.contains("storagedrawers")) {
                     Method cntM = findNoArgMethodCached(SD_DRAWER_COUNT_CACHE, te.getClass(), "getDrawerCount");
@@ -3349,26 +3610,36 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                     });
                     if (cntM != null && getM != null) {
                         int dCount = Math.min(8, Math.max(0, ((Number) cntM.invoke(te)).intValue()));
+                        long firstKnownCap = -1L;
+                        String firstLockedName = "";
                         for (int s = 0; s < dCount; s++) {
-                            if (enM != null && !Boolean.TRUE.equals(enM.invoke(te, s))) continue;
-                            Object drawer = getM.invoke(te, s);
-                            if (drawer == null) continue;
-                            Method emptyM = findNoArgMethodCached(SD_IS_EMPTY_CACHE, drawer.getClass(), "isEmpty");
-                            Method protoM = findNoArgMethodCached(SD_PROTO_CACHE, drawer.getClass(), "getStoredItemPrototype");
-                            Method scM = findNoArgMethodCached(SD_COUNT_CACHE, drawer.getClass(), "getStoredItemCount");
-                            Method capM = findNoArgMethodCached(SD_MAX_CAP_CACHE, drawer.getClass(), "getMaxCapacity");
-                            boolean isEmpty = emptyM != null && Boolean.TRUE.equals(emptyM.invoke(drawer));
-                            ItemStack proto = (!isEmpty && protoM != null) ? (ItemStack) protoM.invoke(drawer) : null;
-                            long sc = (!isEmpty && scM != null) ? ((Number) scM.invoke(drawer)).longValue() : 0L;
-                            long cap = (capM != null) ? ((Number) capM.invoke(drawer)).longValue() : 0L;
-                            String sName = (proto != null) ? proto.getDisplayName() : "";
+                            boolean enabled = (enM == null) || Boolean.TRUE.equals(enM.invoke(te, s));
+                            Object drawer = enabled ? getM.invoke(te, s) : null;
+                            String sName = "";
+                            long sc = 0L;
+                            long cap = 0L;
+                            ItemStack proto = null;
+                            if (drawer != null) {
+                                Method emptyM = findNoArgMethodCached(SD_IS_EMPTY_CACHE, drawer.getClass(), "isEmpty");
+                                Method protoM = findNoArgMethodCached(SD_PROTO_CACHE, drawer.getClass(), "getStoredItemPrototype");
+                                Method scM = findNoArgMethodCached(SD_COUNT_CACHE, drawer.getClass(), "getStoredItemCount");
+                                Method capM = findNoArgMethodCached(SD_MAX_CAP_CACHE, drawer.getClass(), "getMaxCapacity");
+                                boolean isEmpty = emptyM != null && Boolean.TRUE.equals(emptyM.invoke(drawer));
+                                // Keep locked-empty prototype item name even when isEmpty == true!
+                                proto = (protoM != null) ? (ItemStack) protoM.invoke(drawer) : null;
+                                sc = (!isEmpty && scM != null) ? Math.max(0L, ((Number) scM.invoke(drawer)).longValue()) : 0L;
+                                cap = (capM != null) ? Math.max(0L, ((Number) capM.invoke(drawer)).longValue()) : 0L;
+                                sName = (proto != null && proto.getItem() != null) ? proto.getDisplayName() : "";
+                                if (firstKnownCap < 0L && cap > 0L) firstKnownCap = cap;
+                                if (firstLockedName.isEmpty() && !sName.isEmpty()) firstLockedName = sName;
+                            }
                             if (drawerSlotsJson == null) drawerSlotsJson = new StringBuilder("[");
                             else drawerSlotsJson.append(',');
                             drawerSlotsJson.append("{\"slot\":").append(s)
                                     .append(",\"itemName\":\"").append(escapeJson(sName)).append("\"")
                                     .append(",\"itemCount\":").append(sc)
                                     .append(",\"itemCapacity\":").append(cap).append('}');
-                            if (itemCount < 0L && proto != null) {
+                            if (itemCount < 0L && sc > 0L && proto != null) {
                                 itemName = sName;
                                 itemCount = sc;
                                 itemCap = cap;
@@ -3378,13 +3649,79 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         if (drawerSlotsJson != null) drawerSlotsJson.append(']');
                         if (itemCount < 0L && dCount > 0) {
                             itemCount = 0L;
-                            itemCap = 0L;
-                            status = "Empty";
+                            itemCap = Math.max(0L, firstKnownCap);
+                            if (!firstLockedName.isEmpty()) itemName = firstLockedName;
+                            status = itemCap > 0L ? String.format(Locale.US, "0 / %d", itemCap) : "Empty";
+                        }
+                    }
+                } else if (teCls.equals("appeng.tile.networking.TileCableBus")) {
+                    Method getPartM = AE2_GET_PART_CACHE.computeIfAbsent(te.getClass(), c -> {
+                        try { return c.getMethod("getPart", ForgeDirection.class); } catch (Throwable t) { return null; }
+                    });
+                    if (getPartM != null) {
+                        for (ForgeDirection dir : ForgeDirection.VALID_DIRECTIONS) {
+                            Object part = getPartM.invoke(te, dir);
+                            if (part == null) continue;
+                            Method getDispM = findNoArgMethodCached(AE2_GET_DISPLAYED_CACHE, part.getClass(), "getDisplayed");
+                            if (getDispM == null) continue;
+                            Object aeStack = getDispM.invoke(part);
+                            if (aeStack == null) continue;
+                            Method szM = findNoArgMethodCached(AE2_GET_STACKSIZE_CACHE, aeStack.getClass(), "getStackSize");
+                            long cnt = (szM != null && szM.invoke(aeStack) instanceof Number)
+                                    ? Math.max(0L, ((Number) szM.invoke(aeStack)).longValue())
+                                    : 0L;
+                            Method toItemM = findNoArgMethodCached(AE2_GET_ITEMSTACK_CACHE, aeStack.getClass(), "getItemStack");
+                            Object isObj = toItemM != null ? toItemM.invoke(aeStack) : null;
+                            if (isObj instanceof ItemStack && ((ItemStack) isObj).getItem() != null) {
+                                itemName = ((ItemStack) isObj).getDisplayName();
+                                itemCount = cnt;
+                                itemCap = Math.max(1L, cnt);
+                                status = String.valueOf(cnt);
+                                break;
+                            }
+                        }
+                    }
+                } else if (itemCount < 0L && !isGtBaseTile && euPercent < 0.0 && fluidPercent < 0.0 && te instanceof IInventory) {
+                    IInventory inv = (IInventory) te;
+                    int sz = inv.getSizeInventory();
+                    if (sz > 0) {
+                        long totalItems = 0L;
+                        long totalCap = 0L;
+                        int defaultLimit = Math.max(1, inv.getInventoryStackLimit());
+                        String topName = "";
+                        int topStack = -1;
+                        int scanLimit = Math.min(sz, 540);
+                        for (int i = 0; i < scanLimit; i++) {
+                            ItemStack st = inv.getStackInSlot(i);
+                            if (st != null && st.getItem() != null && st.stackSize > 0) {
+                                totalItems += st.stackSize;
+                                totalCap += Math.min(defaultLimit, Math.max(1, st.getMaxStackSize()));
+                                if (st.stackSize > topStack) {
+                                    topStack = st.stackSize;
+                                    topName = st.getDisplayName();
+                                }
+                            } else {
+                                totalCap += defaultLimit;
+                            }
+                        }
+                        itemCount = totalItems;
+                        itemCap = totalCap;
+                        itemName = topName;
+                        if ("Idle".equals(status)) {
+                            status = totalCap > 0L ? String.format(Locale.US, "%d / %d", totalItems, totalCap) : String.valueOf(totalItems);
                         }
                     }
                 }
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
+
+        // P1-1.10: Strict finite guards before JSON formatting so NaN/Infinity never corrupt wire JSON
+        if (!Float.isFinite(progress)) progress = 0f;
+        if (!Double.isFinite(euPercent)) euPercent = -1.0;
+        if (!Double.isFinite(euStoredNum)) euStoredNum = -1.0;
+        if (!Double.isFinite(euCapacityNum)) euCapacityNum = -1.0;
+        if (!Double.isFinite(euRateNum)) euRateNum = 0.0;
+        if (!Double.isFinite(fluidPercent)) fluidPercent = -1.0;
 
         StringBuilder jb = new StringBuilder(224);
         jb.append("{\"x\":").append(x).append(",\"y\":").append(y).append(",\"z\":").append(z)
@@ -3395,13 +3732,15 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (euPercent >= 0.0) {
             jb.append(",\"euStored\":\"").append(escapeJson(euStored)).append("\"")
               .append(",\"euCapacity\":\"").append(escapeJson(euCapacity)).append("\"")
-              .append(",\"euPercent\":").append(String.format(Locale.US, "%.1f", euPercent))
-              .append(",\"euRate\":\"").append(escapeJson(euRate)).append("\"")
-              .append(",\"euRateNum\":").append(String.format(Locale.US, "%.1f", euRateNum));
-            if (euStoredNum >= 0.0) {
+              .append(",\"euPercent\":").append(String.format(Locale.US, "%.1f", euPercent));
+            if (euStoredNum >= 0.0 && euCapacityNum >= 0.0) {
                 jb.append(",\"euStoredNum\":").append(String.format(Locale.US, "%.1f", euStoredNum))
                   .append(",\"euCapacityNum\":").append(String.format(Locale.US, "%.1f", euCapacityNum));
             }
+        }
+        if (euPercent >= 0.0 || hasEuRate) {
+            jb.append(",\"euRate\":\"").append(escapeJson(euRate)).append("\"")
+              .append(",\"euRateNum\":").append(String.format(Locale.US, "%.1f", euRateNum));
         }
         if (fluidPercent >= 0.0) {
             jb.append(",\"fluidName\":\"").append(escapeJson(fluidName)).append("\"")
@@ -3424,6 +3763,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     private static String formatBigEu(BigInteger val) {
         if (val == null) return "0 EU";
         double d = val.doubleValue();
+        if (!Double.isFinite(d)) {
+            BigDecimal scaled = new BigDecimal(val).divide(new BigDecimal("1000000000000000000"), 2, RoundingMode.HALF_UP);
+            return scaled.toPlainString() + "E EU";
+        }
         double abs = Math.abs(d);
         if (abs >= 1e18) return String.format(Locale.US, "%.2fE EU", d / 1e18);
         if (abs >= 1e15) return String.format(Locale.US, "%.2fP EU", d / 1e15);
@@ -3715,6 +4058,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         if (data == null || data.length < 5) return;
         byte msgType = data[0];
         if (msgType == 0x07 && data.length >= 24) { // CAMERA_FOCUS: honor Base Anchor (mode bit 0x02), nearRadius (1..5), DH flags
+            int payloadLen = (data[1] & 0xFF)
+                    | ((data[2] & 0xFF) << 8)
+                    | ((data[3] & 0xFF) << 16)
+                    | ((data[4] & 0xFF) << 24);
+            if (payloadLen < 19 || payloadLen > data.length - 5) return;
             int focusDim = (data[5] & 0xFF)
                     | ((data[6] & 0xFF) << 8)
                     | ((data[7] & 0xFF) << 16)
@@ -3737,16 +4085,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             int nextAx = MathHelper.floor_float(fx);
             int nextAy = MathHelper.floor_float(fy);
             int nextAz = MathHelper.floor_float(fz);
-            if (wantBaseAnchor != pinBaseAnchor
-                    || (wantBaseAnchor && (focusDim != baseAnchorDim
-                            || nextAx != baseAnchorX || nextAy != baseAnchorY || nextAz != baseAnchorZ))) {
-                pinBaseAnchor = wantBaseAnchor;
-                if (wantBaseAnchor) {
-                    baseAnchorDim = focusDim;
-                    baseAnchorX = nextAx;
-                    baseAnchorY = nextAy;
-                    baseAnchorZ = nextAz;
-                }
+            BaseAnchor curAnchor = this.pinnedAnchor;
+            if (wantBaseAnchor != curAnchor.pinBaseAnchor
+                    || (wantBaseAnchor && (focusDim != curAnchor.dim
+                            || nextAx != curAnchor.x || nextAy != curAnchor.y || nextAz != curAnchor.z))) {
+                this.pinnedAnchor = wantBaseAnchor
+                        ? new BaseAnchor(true, focusDim, nextAx, nextAy, nextAz)
+                        : BaseAnchor.NONE;
                 pendingRadiusShrinkEvict = true;
                 pendingRadiusChange = true;
             }
@@ -3765,7 +4110,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             int dhFlags = data[23] & 0xFF;
             int requestedDhRange = dhFlags & 0x0F; // 0=Off, 1=Near, 2=Med, 3=Far, 4=Ultra, 5=512ch, 6=8km
             int requestedDhQuality = (dhFlags >>> 4) & 0x03; // bits 4..5: 0=Fast, 1=Ultra, 2=Max, 3=Extreme <=8x8
-            dhLodEngine.setDhConfig(requestedDhRange, requestedDhQuality, wsServer);
+            dhLodEngine.setDhConfig(requestedDhRange, requestedDhQuality, this.wsServer);
         } else if (msgType == 0x08) { // INSPECT_REQUEST or persisted locked-element VALIDATE request
             int len = (data[1] & 0xFF)
                     | ((data[2] & 0xFF) << 8)
@@ -3793,10 +4138,13 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         int bx = json.get("x").getAsInt();
                         int by = json.get("y").getAsInt();
                         int bz = json.get("z").getAsInt();
-                        String expected = json.has("expectedName") ? json.get("expectedName").getAsString() : "";
-                        String liveFlag = (json.has("liveRefresh") && json.get("liveRefresh").getAsBoolean()) ? "1" : "0";
+                        String expected = json.has("expectedName") && !json.get("expectedName").isJsonNull()
+                                ? json.get("expectedName").getAsString() : "";
+                        String liveFlag = (json.has("liveRefresh") && !json.get("liveRefresh").isJsonNull() && json.get("liveRefresh").getAsBoolean()) ? "1" : "0";
+                        String dimStr = (json.has("dim") && !json.get("dim").isJsonNull())
+                                ? String.valueOf(json.get("dim").getAsInt()) : "";
                         if (pendingValidateRequests.size() < 64) {
-                            pendingValidateRequests.offer(new String[] { vid, String.valueOf(bx), String.valueOf(by), String.valueOf(bz), expected, liveFlag });
+                            pendingValidateRequests.offer(new String[] { vid, String.valueOf(bx), String.valueOf(by), String.valueOf(bz), expected, liveFlag, dimStr });
                         }
                     } else if (json.has("cancel") && json.get("cancel").getAsBoolean()) {
                         pendingInspectRequests.offer(new double[0]);
@@ -3805,7 +4153,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
                         double fy = json.get("fy").getAsDouble();
                         double fz = json.get("fz").getAsDouble();
                         if (Double.isFinite(fx) && Double.isFinite(fy) && Double.isFinite(fz) && pendingInspectRequests.size() < 32) {
-                            pendingInspectRequests.offer(new double[] { fx, fy, fz });
+                            if (json.has("dim") && !json.get("dim").isJsonNull()) {
+                                pendingInspectRequests.offer(new double[] { fx, fy, fz, (double) json.get("dim").getAsInt() });
+                            } else {
+                                pendingInspectRequests.offer(new double[] { fx, fy, fz });
+                            }
                         }
                     }
                 } catch (RuntimeException malformed) {
@@ -3820,13 +4172,51 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
      * without disturbing the user's active live WAILA capture stream!
      */
     private void handleValidateRequest(World world, String[] req) {
-        if (world == null || wsServer == null || req.length < 5) return;
+        LanWebSocketServer ws = this.wsServer;
+        if (world == null || ws == null || req.length < 5) return;
         String validateId = req[0];
         int bx = Integer.parseInt(req[1]);
         int by = Integer.parseInt(req[2]);
         int bz = Integer.parseInt(req[3]);
         String expectedName = req[4];
         boolean liveRefresh = req.length >= 6 && "1".equals(req[5]);
+        Integer requestedDim = null;
+        if (req.length >= 7 && req[6] != null && !req[6].isEmpty()) {
+            try {
+                requestedDim = Integer.valueOf(Integer.parseInt(req[6]));
+            } catch (NumberFormatException ignored) {}
+        }
+
+        // P1-1.9: Dimension guard — never validate/capture a locked card from another dimension!
+        int currentDim = (world.provider != null) ? world.provider.dimensionId : 0;
+        if (requestedDim != null && requestedDim.intValue() != currentDim) {
+            waila.invalidatePinnedHash(validateId);
+            if (liveRefresh) {
+                return;
+            }
+            String displayName = (expectedName != null && !expectedName.isEmpty()) ? expectedName : "Other Dimension";
+            String errMsg = "Block is in dimension " + requestedDim + " (currently in dim " + currentDim + ")";
+            StringBuilder ob = new StringBuilder(256);
+            ob.append("{\"x\":").append(bx)
+              .append(",\"y\":").append(by)
+              .append(",\"z\":").append(bz)
+              .append(",\"meta\":0")
+              .append(",\"name\":\"").append(escapeJson(displayName)).append("\"")
+              .append(",\"mod\":\"minecraft\",\"category\":\"validate\"")
+              .append(",\"status\":\"Other Dim\"")
+              .append(",\"statusColor\":\"orange\"")
+              .append(",\"progress\":-1,\"progressText\":\"\",\"euText\":\"\",\"lines\":[],\"items\":[]")
+              .append(",\"validateId\":\"").append(escapeJson(validateId)).append("\"")
+              .append(",\"isValid\":false")
+              .append(",\"wailaError\":\"").append(escapeJson(errMsg)).append("\"}");
+            byte[] payload = ob.toString().getBytes(StandardCharsets.UTF_8);
+            ByteBuffer buf = ByteBuffer.allocate(5 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+            buf.put((byte) 0x09);
+            buf.putInt(payload.length);
+            buf.put(payload);
+            ws.broadcast(buf.array());
+            return;
+        }
 
         boolean loaded = world.blockExists(bx, by, bz);
         Block block = loaded ? safeGetBlock(world, bx, by, bz) : null;
@@ -3856,6 +4246,11 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
             errMsg = "Block changed: expected " + expectedName + ", found " + actualName;
         }
 
+        if (!valid) {
+            // P1-1.1: Clear cached pixel hash when target becomes invalid so recovery on chunk reload isn't suppressed!
+            waila.invalidatePinnedHash(validateId);
+        }
+
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\"x\":").append(bx)
           .append(",\"y\":").append(by)
@@ -3875,7 +4270,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         String responseJson = sb.toString();
         if (valid && liveRefresh) {
             // Periodic round-robin live refresh: skip blank validation packet & only broadcast when PNG pixels change!
-            waila.requestOneShot(world, bx, by, bz, responseJson, wsServer, validateId, false);
+            waila.requestOneShot(world, bx, by, bz, responseJson, ws, validateId, false);
             return;
         }
         byte[] payload = responseJson.getBytes(StandardCharsets.UTF_8);
@@ -3883,10 +4278,10 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         buf.put((byte) 0x09);
         buf.putInt(payload.length);
         buf.put(payload);
-        wsServer.broadcast(buf.array());
+        ws.broadcast(buf.array());
         if (valid) {
             // Initial connect/reconnect or manual refresh: force a fresh 1:1 WAILA PNG capture immediately!
-            waila.requestOneShot(world, bx, by, bz, responseJson, wsServer, validateId, true);
+            waila.requestOneShot(world, bx, by, bz, responseJson, ws, validateId, true);
         }
     }
 

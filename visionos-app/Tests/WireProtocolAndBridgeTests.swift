@@ -459,4 +459,115 @@ final class WireProtocolAndBridgeTests: XCTestCase {
         XCTAssertFalse(client.isReconnecting)
         XCTAssertEqual(client.statusText, "Disconnected")
     }
+
+    // MARK: - 9. Domain 2 Hardening Regressions (Exact v1/v2 Size, Beacon NaN, Validate dim, connectIfIdle)
+
+    func testDecodeNearSubchunkRejectsTruncatedV2MisreadAsV1() {
+        // Build a valid v2 subchunk (3 verts * 36B + 3 indices * 4B + 25B = 145B; v1 would be 133B)
+        var v2 = Data()
+        appendI32(&v2, 0); appendI32(&v2, 1); appendI32(&v2, 2); appendI32(&v2, 3)
+        v2.append(RenderLayer.opaque.rawValue)
+        appendU32(&v2, 3); appendU32(&v2, 3)
+        for i in 0..<3 {
+            appendF32(&v2, Float(i)); appendF32(&v2, 64.0); appendF32(&v2, 0.0)
+            appendF32(&v2, 0.0); appendF32(&v2, 1.0); appendF32(&v2, 0.0)
+            appendF32(&v2, 0.5); appendF32(&v2, 0.5)
+            v2.append(contentsOf: [200, 200, 200, 255])
+        }
+        appendU32(&v2, 0); appendU32(&v2, 1); appendU32(&v2, 2)
+        XCTAssertEqual(v2.count, 145)
+        XCTAssertNotNil(WireDecoder.decodeNearSubchunk(v2))
+
+        // Truncated v2 falling between expectedV1 (133B) and expectedV2 (145B) MUST return nil (never misread as v1)
+        let truncatedBetween = v2.prefix(139)
+        XCTAssertNil(WireDecoder.decodeNearSubchunk(truncatedBetween))
+
+        // Trailing extra bytes past expectedV2 MUST also return nil
+        var padded = v2
+        padded.append(0x00)
+        XCTAssertNil(WireDecoder.decodeNearSubchunk(padded))
+    }
+
+    func testDecodePlayerBeaconRejectsNonFiniteCoordinatesAndYaw() {
+        func buildBeacon(x: Float, y: Float, z: Float, yaw: Float) -> Data {
+            var d = Data()
+            appendI32(&d, 0)
+            appendF32(&d, x)
+            appendF32(&d, y)
+            appendF32(&d, z)
+            appendF32(&d, yaw)
+            return d
+        }
+        XCTAssertNotNil(WireDecoder.decodePlayerBeacon(buildBeacon(x: 1.0, y: 64.0, z: -2.0, yaw: 90.0)))
+        XCTAssertNil(WireDecoder.decodePlayerBeacon(buildBeacon(x: .nan, y: 64.0, z: 0.0, yaw: 0.0)))
+        XCTAssertNil(WireDecoder.decodePlayerBeacon(buildBeacon(x: 0.0, y: .infinity, z: 0.0, yaw: 0.0)))
+        XCTAssertNil(WireDecoder.decodePlayerBeacon(buildBeacon(x: 0.0, y: 64.0, z: -.infinity, yaw: 0.0)))
+        XCTAssertNil(WireDecoder.decodePlayerBeacon(buildBeacon(x: 0.0, y: 64.0, z: 0.0, yaw: .nan)))
+    }
+
+    func testValidateRequestOptionalDimEncoding() throws {
+        // Omitting dim keeps backward-compatible JSON with no "dim" key
+        guard let noDimFrame = WireDecoder.encodeValidateRequest(
+            validateId: "v-no-dim", x: 10, y: 64, z: -20, expectedName: "EBF", liveRefresh: false
+        ), let (op1, payload1) = WireDecoder.decodeHeader(noDimFrame) else {
+            return XCTFail("Expected validate frame without dim")
+        }
+        XCTAssertEqual(op1, WireMsgType.inspectRequest.rawValue)
+        let obj1 = try JSONSerialization.jsonObject(with: payload1) as? [String: Any]
+        XCTAssertEqual(obj1?["validateId"] as? String, "v-no-dim")
+        XCTAssertNil(obj1?["dim"])
+        XCTAssertNil(obj1?["liveRefresh"])
+
+        // Supplying dim encodes exact Int32 dimension alongside liveRefresh
+        guard let dimFrame = WireDecoder.encodeValidateRequest(
+            validateId: "v-nether", x: -12, y: 70, z: 34, expectedName: "Lava Boiler", liveRefresh: true, dim: -1
+        ), let (op2, payload2) = WireDecoder.decodeHeader(dimFrame) else {
+            return XCTFail("Expected validate frame with dim")
+        }
+        XCTAssertEqual(op2, WireMsgType.inspectRequest.rawValue)
+        let obj2 = try JSONSerialization.jsonObject(with: payload2) as? [String: Any]
+        XCTAssertEqual(obj2?["validateId"] as? String, "v-nether")
+        XCTAssertEqual(obj2?["dim"] as? Int, -1)
+        XCTAssertEqual(obj2?["liveRefresh"] as? Bool, true)
+    }
+
+    @MainActor
+    func testBridgeClientConnectIfIdleAndNormalizationGuards() {
+        let savedHost = UserDefaults.standard.string(forKey: "gtnh.bridge.hostAddress")
+        let savedAuto = UserDefaults.standard.object(forKey: "gtnh.bridge.autoReconnect")
+        defer {
+            if let savedHost { UserDefaults.standard.set(savedHost, forKey: "gtnh.bridge.hostAddress") }
+            else { UserDefaults.standard.removeObject(forKey: "gtnh.bridge.hostAddress") }
+            if let savedAuto { UserDefaults.standard.set(savedAuto, forKey: "gtnh.bridge.autoReconnect") }
+            else { UserDefaults.standard.removeObject(forKey: "gtnh.bridge.autoReconnect") }
+        }
+
+        // Leading slash after scheme must be rejected, trailing slashes after /ws stripped cleanly
+        XCTAssertNil(BridgeClient.normalizeWebSocketURL(from: "ws:///foo"))
+        XCTAssertEqual(BridgeClient.normalizeWebSocketURL(from: "WSS://my-pc.local:8765/ws//")?.absoluteString, "ws://my-pc.local:8765/ws")
+
+        // connectIfIdle() connects when completely idle (invalid host transitions statusText to "Invalid host")
+        let client = BridgeClient()
+        client.hostAddress = "   "
+        client.connectIfIdle()
+        XCTAssertEqual(client.statusText, "Invalid host")
+
+        // After manual disconnect(), connectIfIdle() MUST NOT override userRequestedDisconnect
+        client.disconnect()
+        XCTAssertEqual(client.statusText, "Disconnected")
+        client.connectIfIdle()
+        XCTAssertEqual(client.statusText, "Disconnected")
+
+        // While reconnecting or connecting, connectIfIdle() MUST be a no-op
+        let client2 = BridgeClient()
+        client2.hostAddress = "   "
+        client2.isReconnecting = true
+        client2.connectIfIdle()
+        XCTAssertEqual(client2.statusText, "Disconnected")
+
+        // Contract APIs compile & no-op safely while disconnected
+        client2.sendActiveCameraFocus()
+        client2.sendValidateRequest(validateId: "v-1", x: 0, y: 64, z: 0, expectedName: "Test", liveRefresh: true, dim: -1)
+        client2.dismissInspector()
+    }
 }

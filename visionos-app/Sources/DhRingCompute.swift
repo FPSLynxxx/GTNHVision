@@ -20,6 +20,8 @@ final class DhRingMeshPool {
         var vertexCapacity: Int
         var indexCapacity: Int
         var useUInt16: Bool
+        var lastCommandBuffer: MTLCommandBuffer? = nil
+        var lastCommandGen: UInt64 = 0
 
         init(mesh: LowLevelMesh, resource: MeshResource, vertexCapacity: Int, indexCapacity: Int, useUInt16: Bool) {
             self.mesh = mesh
@@ -156,14 +158,28 @@ final class DhRingMeshPool {
                                 bounds: bounds
                             )
                         ])
+                        existing.lastCommandGen &+= 1
+                        let cmdGen = existing.lastCommandGen
+                        existing.lastCommandBuffer = cmdBuf
+                        cmdBuf.addCompletedHandler { [weak existing] _ in
+                            Task { @MainActor [weak existing] in
+                                if existing?.lastCommandGen == cmdGen {
+                                    existing?.lastCommandBuffer = nil
+                                }
+                            }
+                        }
                         cmdBuf.commit()
                         return existing.resource
                     } else {
                         cmdBuf.commit()
+                        cmdBuf.waitUntilCompleted()
                     }
                 }
             }
 
+            // Synchronize any in-flight GPU command buffer before writing vertex/index buffers on CPU.
+            existing.lastCommandBuffer?.waitUntilCompleted()
+            existing.lastCommandBuffer = nil
             fillCpuBuffers(
                 mesh: existing.mesh,
                 vertices: vertices,
@@ -232,8 +248,9 @@ final class DhRingMeshPool {
     ) {
         mesh.withUnsafeMutableBytes(bufferIndex: 0) { raw in
             vertices.withUnsafeBytes { src in
-                if let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
-                    memcpy(dstBase, srcBase, vertexBytes)
+                let copyBytes = min(vertexBytes, raw.count, src.count)
+                if copyBytes > 0, let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
+                    memcpy(dstBase, srcBase, copyBytes)
                 }
             }
         }
@@ -241,17 +258,19 @@ final class DhRingMeshPool {
             let idxBytes = indexCount * MemoryLayout<UInt16>.stride
             mesh.withUnsafeMutableIndices { raw in
                 idx16.withUnsafeBytes { src in
-                    if let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
-                        memcpy(dstBase, srcBase, idxBytes)
+                    let copyBytes = min(idxBytes, raw.count, src.count)
+                    if copyBytes > 0, let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
+                        memcpy(dstBase, srcBase, copyBytes)
                     }
                 }
             }
-        } else if let idx32 = indices32 {
+        } else if !wantUInt16, let idx32 = indices32 {
             let idxBytes = indexCount * MemoryLayout<UInt32>.stride
             mesh.withUnsafeMutableIndices { raw in
                 idx32.withUnsafeBytes { src in
-                    if let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
-                        memcpy(dstBase, srcBase, idxBytes)
+                    let copyBytes = min(idxBytes, raw.count, src.count)
+                    if copyBytes > 0, let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
+                        memcpy(dstBase, srcBase, copyBytes)
                     }
                 }
             }
@@ -259,7 +278,8 @@ final class DhRingMeshPool {
             mesh.withUnsafeMutableIndices { raw in
                 if wantUInt16 {
                     let ptr = raw.bindMemory(to: UInt16.self)
-                    for q in 0..<Int(quadCount) {
+                    let safeQuads = min(Int(quadCount), ptr.count / 6)
+                    for q in 0..<safeQuads {
                         let b = UInt16(truncatingIfNeeded: q * 4)
                         let o = q * 6
                         ptr[o + 0] = b; ptr[o + 1] = b &+ 1; ptr[o + 2] = b &+ 2
@@ -267,7 +287,8 @@ final class DhRingMeshPool {
                     }
                 } else {
                     let ptr = raw.bindMemory(to: UInt32.self)
-                    for q in 0..<Int(quadCount) {
+                    let safeQuads = min(Int(quadCount), ptr.count / 6)
+                    for q in 0..<safeQuads {
                         let b = UInt32(q * 4)
                         let o = q * 6
                         ptr[o + 0] = b; ptr[o + 1] = b &+ 1; ptr[o + 2] = b &+ 2

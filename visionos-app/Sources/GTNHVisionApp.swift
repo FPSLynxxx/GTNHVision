@@ -35,12 +35,10 @@ struct GTNHVisionApp: App {
                 .environmentObject(wm)
                 .environmentObject(dashboardStore)
                 .onAppear {
-                    bridge.sceneManager.isCompanionWindowOpen = true
-                    bridge.sceneManager.isControlHubOpenRequested = false
+                    bridge.sceneManager.controlHubDidAppear()
                 }
                 .onDisappear {
-                    bridge.sceneManager.isCompanionWindowOpen = false
-                    bridge.sceneManager.isControlHubOpenRequested = false
+                    bridge.sceneManager.controlHubDidDisappear()
                 }
         }
         .defaultWindowPlacement { _, context in
@@ -92,11 +90,6 @@ struct GTNHVisionApp: App {
     }
 }
 
-@MainActor
-private enum LegacyRedirectCoordinator {
-    static var hasRequestedTabletopOpen: Bool = false
-}
-
 private struct LegacySceneRedirectView: View {
     let sceneId: String
     var openControlHub: Bool = false
@@ -109,14 +102,15 @@ private struct LegacySceneRedirectView: View {
             .frame(width: 1, height: 1)
             .task {
                 try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
                 if !sceneManager.isTabletopOpen
                     && !sceneManager.isImmersiveOpen
-                    && !LegacyRedirectCoordinator.hasRequestedTabletopOpen {
-                    LegacyRedirectCoordinator.hasRequestedTabletopOpen = true
+                    && !sceneManager.isTabletopOpenRequested {
+                    sceneManager.markTabletopOpenRequested()
                     openWindow(id: "TabletopVolume")
                 }
                 if openControlHub && !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
-                    sceneManager.isControlHubOpenRequested = true
+                    sceneManager.markControlHubOpenRequested()
                     openWindow(id: "ControlHub")
                 }
                 dismissWindow(id: sceneId)
