@@ -124,56 +124,75 @@ function renderHtml(): string {
 <title>GTNHVision — Live Real-HMD E2E Diagnostics</title>
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px 22px; background: #0d1017; color: #e6edf3; font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 13px; }
-  .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 12px; flex-wrap: wrap; }
-  h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
-  .pill { padding: 4px 10px; border-radius: 999px; font-family: ui-monospace, monospace; font-weight: 700; font-size: 12px; }
+  html, body { height: 100%; margin: 0; padding: 0; background: #0d1017; color: #e6edf3; font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 13px; overflow: hidden; }
+  .app { display: flex; flex-direction: column; height: 100vh; padding: 12px 14px; gap: 10px; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; }
+  h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .pill { padding: 4px 10px; border-radius: 999px; font-family: ui-monospace, monospace; font-weight: 700; font-size: 11.5px; }
   .WAITING_FOR_HMD { background: #262c3a; color: #a5b4fc; }
   .RUNNING { background: #1d3a5f; color: #60a5fa; }
   .PASS { background: #123828; color: #34d399; }
   .FAIL, .TIMEOUT { background: #451a1f; color: #f87171; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 16px; }
-  .card { background: #151a24; border: 1px solid #263042; border-radius: 10px; padding: 10px 12px; }
-  .k { color: #8b98b1; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
-  .v { font-family: ui-monospace, monospace; font-size: 18px; font-weight: 700; margin-top: 3px; }
-  .cols { display: grid; grid-template-columns: 1fr 1.2fr; gap: 14px; }
-  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
-  .panel { background: #151a24; border: 1px solid #263042; border-radius: 10px; padding: 12px 14px; }
-  .panel h2 { margin: 0 0 10px 0; font-size: 13px; color: #cbd5e1; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid #202838; }
-  .st-PASS { color: #34d399; font-weight: 700; }
-  .st-FAIL { color: #f87171; font-weight: 700; }
-  .st-SKIP { color: #fbbf24; font-weight: 700; }
-  .st-RUNNING { color: #60a5fa; font-weight: 700; }
-  .logs { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; max-height: 360px; overflow-y: auto; line-height: 1.5; }
+  .main { display: grid; grid-template-columns: 46% 1fr; gap: 12px; flex: 1; min-height: 0; }
+  .right-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .panel { background: #151a24; border: 1px solid #263042; border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; min-height: 0; }
+  .panel h2 { margin: 0 0 8px 0; font-size: 12.5px; font-weight: 600; color: #cbd5e1; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; }
+  .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .card { background: #10151f; border: 1px solid #242e40; border-radius: 8px; padding: 8px 10px; }
+  .k { color: #8b98b1; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .v { font-family: ui-monospace, monospace; font-size: 15px; font-weight: 700; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .logs { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; flex: 1; overflow-y: auto; line-height: 1.55; padding-right: 4px; }
   .log-pass { color: #34d399; }
   .log-fail { color: #f87171; }
   .log-warn { color: #fbbf24; }
   .log-info { color: #cbd5e1; }
-  .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; margin-top: 14px; }
-  .shot { background: #151a24; border: 1px solid #263042; border-radius: 8px; overflow: hidden; }
+  .steps-wrap { flex: 1; overflow-y: auto; min-height: 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid #202838; vertical-align: top; }
+  th { color: #8b98b1; font-size: 11px; position: sticky; top: 0; background: #151a24; }
+  .st-PASS { color: #34d399; font-weight: 700; }
+  .st-FAIL { color: #f87171; font-weight: 700; }
+  .st-SKIP { color: #fbbf24; font-weight: 700; }
+  .st-RUNNING { color: #60a5fa; font-weight: 700; }
+  .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; flex-shrink: 0; }
+  .shot { background: #10151f; border: 1px solid #263042; border-radius: 8px; overflow: hidden; }
   .shot img { width: 100%; display: block; background: #000; }
-  .shot .cap { padding: 6px 8px; font-size: 11px; color: #94a3b8; font-family: ui-monospace, monospace; }
+  .shot .cap { padding: 5px 7px; font-size: 10.5px; color: #94a3b8; font-family: ui-monospace, monospace; }
 </style>
 </head>
 <body>
+<div class="app">
   <div class="top">
     <h1>GTNHVision — Live Apple Vision Pro E2E Diagnostics</h1>
     <span id="status" class="pill WAITING_FOR_HMD">WAITING_FOR_HMD</span>
   </div>
-  <div class="grid" id="kpis"></div>
-  <div class="cols">
+  <div class="main">
+    <!-- Left Column (Full Height): Live Diagnostics Log -->
     <div class="panel">
-      <h2>E2E Steps</h2>
-      <table><thead><tr><th>Step</th><th>Status</th><th>ms</th><th>Detail</th></tr></thead><tbody id="steps"></tbody></table>
-    </div>
-    <div class="panel">
-      <h2>Live Diagnostics Log</h2>
+      <h2><span>Live Diagnostics Log</span><span id="logCount" style="color:#64748b;font-weight:400;font-size:11px">0 lines</span></h2>
       <div class="logs" id="logs"></div>
     </div>
+
+    <!-- Right Column: Top KPIs + Bottom E2E Steps & Screenshots -->
+    <div class="right-col">
+      <div class="panel" style="flex:0 0 auto;">
+        <h2>Live Vision Pro Telemetry</h2>
+        <div class="grid" id="kpis"></div>
+      </div>
+
+      <div class="panel" style="flex:1 1 auto;">
+        <h2>E2E Steps</h2>
+        <div class="steps-wrap">
+          <table>
+            <thead><tr><th>Step</th><th>Status</th><th>ms</th><th>Detail</th></tr></thead>
+            <tbody id="steps"></tbody>
+          </table>
+          <div class="shots" id="shots"></div>
+        </div>
+      </div>
+    </div>
   </div>
-  <div class="shots" id="shots"></div>
+</div>
 <script>
 async function poll() {
   try {
@@ -191,7 +210,7 @@ async function poll() {
       ['Triangles', L.triangles.toLocaleString()],
       ['DH Tiles', L.dhTiles + ' (' + L.dhTriangles.toLocaleString() + ')'],
       ['Bridge', L.bridgeConnected ? 'Connected' : 'Offline'],
-      ['Mode', (L.isImmersiveOpen ? '1:1 Immersive' : 'Tabletop') + ' · Y≤' + L.maxSubchunkY],
+      ['Mode', (L.isImmersiveOpen ? '1:1' : 'Tabletop') + ' · Y≤' + L.maxSubchunkY],
     ];
     document.getElementById('kpis').innerHTML = kpis.map(([k,v]) =>
       '<div class="card"><div class="k">' + k + '</div><div class="v">' + v + '</div></div>'
@@ -199,6 +218,7 @@ async function poll() {
     document.getElementById('steps').innerHTML = s.steps.map(x =>
       '<tr><td>' + x.step + '</td><td class="st-' + x.status + '">' + x.status + '</td><td>' + (x.durationMs || '') + '</td><td>' + (x.detail || '') + '</td></tr>'
     ).join('');
+    document.getElementById('logCount').textContent = s.logs.length + ' lines';
     const logEl = document.getElementById('logs');
     logEl.innerHTML = s.logs.map(l =>
       '<div class="log-' + l.level + '">[' + l.time + '] [' + l.kind + '] ' + l.text.replace(/</g,'&lt;') + '</div>'

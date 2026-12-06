@@ -23,7 +23,7 @@ param(
     [string]$BridgeHost = "",
     [string]$ReportHost = "",
     [int]$ReportPort = 8799,
-    [switch]$OpenDashboard,
+    [switch]$NoOpenDashboard,
     [switch]$SkipImmersive,
     [switch]$AllowOffline,
     [switch]$NoScreenshots,
@@ -101,14 +101,7 @@ if ($Install) {
     Write-Host "`n[2/5] Skipping install (using currently installed Vision Pro app)." -ForegroundColor DarkGray
 }
 
-# 3. Start background hardware FPS sampler & live Bun diagnostics server
-$fpsLog = Join-Path $OutDir "dvt-fps.jsonl"
-$fpsJob = Start-Job -ScriptBlock {
-    param($outPath)
-    $ErrorActionPreference = "Continue"
-    pymobiledevice3 developer dvt fps --remotepairing 2>$null | Out-File -FilePath $outPath -Encoding utf8
-} -ArgumentList $fpsLog
-
+# 3. Start live Bun diagnostics server (avoid concurrent RemotePairing tunnels; HMD streams 1 Hz FPS/RSS over HTTP!)
 $dashScript = Join-Path $repoRoot "scripts\hmd-e2e-dashboard.ts"
 $dashArgs = @("run", $dashScript, "--port", "$ReportPort", "--out-dir", $OutDir, "--timeout", "$TimeoutSeconds")
 if ($NoScreenshots) { $dashArgs += "--no-screenshots" }
@@ -126,7 +119,7 @@ $dashProc.StartInfo = $dashPsi
 [void]$dashProc.Start()
 Start-Sleep -Milliseconds 600
 
-if ($OpenDashboard) {
+if (-not $NoOpenDashboard) {
     orca tab create --url "http://127.0.0.1:${ReportPort}/" 2>$null | Out-Null
 }
 
@@ -135,8 +128,13 @@ Write-Host "`n[3/5] Launching $bundleId (streaming live diagnostics -> $reportUr
 pymobiledevice3 developer dvt pkill GTNHVision --remotepairing 2>$null | Out-Null
 Start-Sleep -Seconds 1
 
+$appArgStr = "$bundleId --e2e-run --e2e-report $reportUrl --e2e-step-delay $StepDelayMs --e2e-connect-timeout $ConnectTimeoutSec"
+if ($BridgeHost) { $appArgStr += " --e2e-bridge $BridgeHost" }
+if ($SkipImmersive) { $appArgStr += " --e2e-skip-immersive" }
+if ($AllowOffline) { $appArgStr += " --e2e-allow-offline" }
+
 $launchArgs = @(
-    "developer", "dvt", "launch", $bundleId,
+    "developer", "dvt", "launch", $appArgStr,
     "--env", "GTNH_E2E_RUN=1",
     "--env", "GTNH_E2E_REPORT_URL=$reportUrl",
     "--env", "GTNH_E2E_STEP_DELAY_MS=$StepDelayMs",
@@ -174,10 +172,6 @@ try {
 finally {
     if (-not $dashProc.HasExited) {
         try { $dashProc.Kill() } catch {}
-    }
-    if ($fpsJob) {
-        Stop-Job -Job $fpsJob -ErrorAction SilentlyContinue | Out-Null
-        Remove-Job -Job $fpsJob -Force -ErrorAction SilentlyContinue | Out-Null
     }
     pymobiledevice3 developer dvt pkill GTNHVision --remotepairing 2>$null | Out-Null
 }

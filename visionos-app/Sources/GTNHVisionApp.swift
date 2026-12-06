@@ -2,10 +2,29 @@ import SwiftUI
 
 @main
 struct GTNHVisionApp: App {
-    @StateObject private var bridge = BridgeClient()
-    @StateObject private var wm = WMStore()
-    @StateObject private var dashboardStore = CustomDashboardStore()
+    @StateObject private var bridge: BridgeClient
+    @StateObject private var wm: WMStore
+    @StateObject private var dashboardStore: CustomDashboardStore
     @State private var immersionStyle: ImmersionStyle = .progressive(0.0...1.0, initialAmount: 1.0)
+
+    init() {
+        let b = BridgeClient()
+        let w = WMStore()
+        let d = CustomDashboardStore()
+        _bridge = StateObject(wrappedValue: b)
+        _wm = StateObject(wrappedValue: w)
+        _dashboardStore = StateObject(wrappedValue: d)
+        if HeadsetE2EDriver.isEnabled {
+            Task { @MainActor in
+                HeadsetE2EDriver.shared.startIfEnabled(
+                    bridge: b,
+                    sceneManager: b.sceneManager,
+                    wm: w,
+                    dashboardStore: d
+                )
+            }
+        }
+    }
 
     var body: some Scene {
         // 1. Primary Shared-Space Tabletop Volume (`UIWindowSceneSessionRoleVolumetricApplication`):

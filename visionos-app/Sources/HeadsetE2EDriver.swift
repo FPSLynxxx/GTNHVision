@@ -73,9 +73,18 @@ final class HeadsetE2EDriver {
 
     private init() {}
 
+    private static func argValue(_ flag: String) -> String? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
     static var isEnabled: Bool {
         let env = ProcessInfo.processInfo.environment
-        return env["GTNH_E2E_RUN"] == "1" || env["GTNH_E2E_RUN"]?.lowercased() == "true"
+        if env["GTNH_E2E_RUN"] == "1" || env["GTNH_E2E_RUN"]?.lowercased() == "true" {
+            return true
+        }
+        return ProcessInfo.processInfo.arguments.contains("--e2e-run")
     }
 
     func registerDioramaActions(
@@ -105,7 +114,9 @@ final class HeadsetE2EDriver {
         guard Self.isEnabled, !hasStarted else { return }
         hasStarted = true
 
-        if let rawURL = ProcessInfo.processInfo.environment["GTNH_E2E_REPORT_URL"],
+        let env = ProcessInfo.processInfo.environment
+        let rawReport = env["GTNH_E2E_REPORT_URL"] ?? Self.argValue("--e2e-report")
+        if let rawURL = rawReport,
            let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)) {
             self.reportURL = url
         }
@@ -199,10 +210,11 @@ final class HeadsetE2EDriver {
         dashboardStore: CustomDashboardStore
     ) async {
         let env = ProcessInfo.processInfo.environment
-        let stepDelayMs = UInt64(env["GTNH_E2E_STEP_DELAY_MS"].flatMap { Int($0) } ?? 1800)
-        let skipImmersive = env["GTNH_E2E_SKIP_IMMERSIVE"] == "1"
-        let requireConnection = env["GTNH_E2E_ALLOW_OFFLINE"] != "1"
-        let connectTimeoutSec = Double(env["GTNH_E2E_CONNECT_TIMEOUT"].flatMap { Int($0) } ?? 20)
+        let stepDelayMs = UInt64((env["GTNH_E2E_STEP_DELAY_MS"] ?? Self.argValue("--e2e-step-delay")).flatMap { Int($0) } ?? 1800)
+        let skipImmersive = env["GTNH_E2E_SKIP_IMMERSIVE"] == "1" || ProcessInfo.processInfo.arguments.contains("--e2e-skip-immersive")
+        let requireConnection = env["GTNH_E2E_ALLOW_OFFLINE"] != "1" && !ProcessInfo.processInfo.arguments.contains("--e2e-allow-offline")
+        let connectTimeoutSec = Double((env["GTNH_E2E_CONNECT_TIMEOUT"] ?? Self.argValue("--e2e-connect-timeout")).flatMap { Int($0) } ?? 20)
+        let overrideBridgeHost = env["GTNH_E2E_BRIDGE"] ?? Self.argValue("--e2e-bridge")
         let suiteStart = CFAbsoluteTimeGetCurrent()
         var results: [HeadsetE2EStepResult] = []
 
@@ -269,7 +281,7 @@ final class HeadsetE2EDriver {
         // ── Step 1: Real Bridge Connection & World Mesh Load ─────────────────────
         do {
             let t0 = CFAbsoluteTimeGetCurrent()
-            if let overrideHost = env["GTNH_E2E_BRIDGE"], !overrideHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let overrideHost = overrideBridgeHost, !overrideHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let cleaned = overrideHost
                     .replacingOccurrences(of: "ws://", with: "")
                     .replacingOccurrences(of: "wss://", with: "")
