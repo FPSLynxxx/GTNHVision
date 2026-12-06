@@ -361,6 +361,10 @@ struct ImmersiveWorldView: View {
                     await dismissImmersiveSpace()
                 }
             }
+            HeadsetE2EDriver.shared.registerImmersiveActions(
+                openWindow: { id in openWindow(id: id) },
+                dismissImmersive: { await dismissImmersiveSpace() }
+            )
             bridge.onInspectResult = { result in
                 wm.applyLiveWailaUpdate(result)
                 dashboardStore.recordBlockInspect(result)

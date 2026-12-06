@@ -18,7 +18,7 @@ This document defines the architecture, engineering constraints, performance bud
 - **Target Device:** Apple Vision Pro (`visionOS 2.0`, `arm64`, `RealityDevice14,1`) — 90 Hz stereo rendering.
 - **Dev & Deploy Pipeline (No Mac, No Paid Apple Developer Account):**
   - **Code & Bridge Host:** Windows (PowerShell 5.1).
-  - **visionOS Cloud Build:** GitHub Actions on **`macos-15`** (Apple Silicon) using XcodeGen (`project.yml`) → unsigned `.ipa`.
+  - **visionOS Cloud Build:** GitHub Actions on **`macos-26`** (Apple Silicon default, with `macos-15` fallback) using XcodeGen (`project.yml`) → unsigned `.ipa`.
   - **Signing:** Local free Apple ID signing via `plumesign.exe` (7-day cert refresh; max 3 active sideloaded apps per free team).
   - **Deployment:** Wireless Wi-Fi in-place install via `pymobiledevice3 --remotepairing`.
 
@@ -29,12 +29,14 @@ This document defines the architecture, engineering constraints, performance bud
 The repository is split into three cleanly decoupled components sharing a compact binary WebSocket protocol. **Target deployment is 100% server-side + Apple Vision Pro (zero client-side Minecraft rendering):** every rendering/compute responsibility belongs on either the **server/bridge host** (off-tick background threads) or **Apple Vision Pro** (M2 GPU / native SwiftUI & RealityKit), whichever minimizes performance impact and fits the workload cleanly.
 
 ```text
-gtnh-vision-viewer/
+GTNHVision/
 ├── AGENTS.md                 # This specification
-├── protocol/                 # Shared binary wire format spec & schemas
-├── server-mod/               # Lightweight Forge 1.7.10 server companion mod (GTNH 2.9.0)
-├── bridge/                   # Off-tick async mesher, .jar texture atlas baker & DH LOD reader
-└── visionos-app/             # Native SwiftUI + RealityKit visionOS 2.0 app (XcodeGen)
+├── protocol/                 # Shared binary wire format spec (SPEC.md)
+├── mc-mod/                   # Forge 1.7.10 mod (GTNH 2.9.0; client capture bridge -> target pure server-side)
+├── bridge/                   # Rust off-tick async mesher, .jar texture atlas baker & DH LOD reader
+├── visionos-app/             # Native SwiftUI + RealityKit visionOS 2.0 app (XcodeGen)
+├── scripts/                  # Build, deploy, hot-reload, preview HTML & HMD E2E/soak test harnesses
+└── tests/                    # Cross-stack TypeScript protocol/invariant tests & mock soak bridge
 ```
 
 ### Component Responsibilities
@@ -124,8 +126,11 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
 | `0x05 ENTITY_BATCH` | Server → AVP | 10–20 Hz player positions, yaw/pitch, and active machine beacon states |
 | `0x06 TELEMETRY_TICK` | Server → AVP | 1 Hz server TPS, MSPT, loaded chunk count, LSC EU stored/rate |
 | `0x07 CAMERA_FOCUS` | AVP → Server | Current viewer focus `(dim, x, y, z)`, viewing mode (`diorama` vs `immersive`), desired radii |
-| `0x08 INSPECT_REQUEST` | AVP → Server | Raycasted block `(dim, x, y, z)` tapped by user |
-| `0x09 INSPECT_RESPONSE` | Server → AVP | JSON/binary payload with block/GT machine/multiblock details |
+| `0x08 INSPECT_REQUEST` | AVP → Server | Raycasted block `(dim, x, y, z)` inspect, cancel, validate, or `pollBlocks` (up to 64) |
+| `0x09 INSPECT_RESPONSE` | Server → AVP | JSON payload with block/GT machine/WAILA PNG, polled block metrics, or `runSelfTest` trigger |
+| `0x0A CLIENT_PERF` | AVP → Server | 1 Hz FPS/frame-time/RSS telemetry or Tier C `SelfTestReport` JSON |
+| `0x0B ALERT_BEACONS` | Server → AVP | Active GregTech power-fail, structure, muffler, and maintenance alert beacons |
+| `0x0C ATLAS_TILE_PATCH` | Server → AVP | Incremental PNG tile blits into the live `2048×2048` active GPU atlas (`LowLevelTexture`) |
 
 ---
 
@@ -133,7 +138,7 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
 
 ### Build, Sign & Push Pipeline
 1. **XcodeGen Only:** Manage the Xcode project via `visionos-app/project.yml` (`platform: visionOS`, `deploymentTarget: "2.0"`, `SDKROOT: xros`, `SUPPORTED_PLATFORMS: "xros xrsimulator"`, `TARGETED_DEVICE_FAMILY: "7"`). **Never** hand-edit `.pbxproj` or generated `Info.plist`.
-2. **GitHub Actions Runner:** Always use **`macos-15`** (Apple Silicon). Never use `macos-*-intel` or congested `macos-latest`. Build unsigned with `CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""`.
+2. **GitHub Actions Runner:** Default to **`macos-26`** (Apple Silicon, with `macos-15` fallback). Never use `macos-*-intel` or congested `macos-latest`. Build unsigned with `CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""`.
 3. **SHA-256 Git Repos:** Never use `actions/checkout@v4` on SHA-256 GitHub repos—use `git clone --depth 1` with `${{ github.token }}`.
 4. **Never Uninstall to Update:** Always run `pymobiledevice3 developer dvt pkill <AppName> --remotepairing` followed by `pymobiledevice3 apps install --remotepairing <signed.ipa>` for clean in-place updates.
 5. **PowerShell 5.1 Gotchas:**
@@ -147,6 +152,10 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
 - **HIG Eye-Tracking Targets:** All Liquid Glass ornament buttons must be at least `48×48pt` (`>= 60pt` center-to-center spacing) with `.hoverEffect(.highlight)` or `.hoverEffect(.lift)`.
 - **Swift 5.9 / visionOS 2.0 Pitfalls:** Use explicit `Color` types in `.foregroundStyle` ternaries, switch exhaustively on `Bool?`, guard `simd_length(v) > 0.001` before `simd_normalize(v)`, and use `CGImageAlphaInfo.premultipliedLast` for any `CGContext` texture generation.
 - **On-Device Profiling:** Because Vision Pro syslog drops `NSLog`, expose a toggleable in-app Liquid Glass **Perf Overlay** showing live FPS, frame time (`ms`), active draw calls, near/DH triangle counts, and RSS memory.
+- **Automated Verification Entry Points:**
+  - **4-Suite Local Tests (`132+` tests):** `.\scripts\run-tests.ps1` (Rust `bridge/`, Java `mc-mod/`, TypeScript `tests/protocol-and-invariants.test.ts`; Swift `visionos-app/Tests/` runs on `macos-26` CI).
+  - **Unattended Real-HMD E2E Test:** `.\scripts\test-hmd-e2e.ps1` launches the real Vision Pro app with `GTNH_E2E_RUN=1` (`HeadsetE2EDriver.swift`) to drive live Tabletop, Y-Slicer, X-Ray, `ControlHub`, `SpatialWM` v2, WAILA `0x08→0x09`, Custom GUI pop-out, and 1:1 `FullScaleSpace` + DH LODs while capturing real `dvt fps`, `dvt screenshot`, RSS, and crash diffs.
+  - **Real-HMD Mock Soak & M2 Self-Test:** `.\scripts\test-hmd-soak.ps1 -Soak` (`tests/mock-soak-bridge.ts` + `OnDeviceSelfTest.swift`).
 
 ---
 

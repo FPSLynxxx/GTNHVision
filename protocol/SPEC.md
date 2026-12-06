@@ -139,14 +139,14 @@ Sent when the user pans, switches modes, or changes radii.
 
 ### `0x08` — `INSPECT_REQUEST` (AVP → Server)
 
-UTF-8 JSON payload. Two forms:
+UTF-8 JSON payload. Four forms:
 
 | Form | Payload | Effect |
 | :--- | :--- | :--- |
 | Start | `{"dim":0,"fx":12.5,"fy":64.0,"fz":-3.2}` | Inspect the block at the raycast hit point (world coordinates). Starts the tooltip stream for that target and replaces any active stream. |
 | Cancel | `{"cancel":true}` | Stops the active tooltip stream. No-op when none is active. |
 | Validate | `{"validateId":"...","x":12,"y":64,"z":-4,"expectedName":"..."}` | Checks whether a persisted locked WAILA block still exists without interrupting the primary WAILA stream. |
-| Poll Assigned Blocks | `{"pollBlocks":[[x,y,z], ...]}` | Polls live read-only metrics ONLY for blocks explicitly assigned by the user in Custom Spatial GUIs (max 32). |
+| Poll Assigned Blocks | `{"pollBlocks":[[x,y,z], ...]}` | Polls live read-only metrics ONLY for blocks explicitly assigned by the user in Custom Spatial GUIs (max 64). |
 
 Clients send Cancel when the inspector is dismissed (Close, tap on empty space, view disappears, preview page closes). Selecting a new block sends a new Start without Cancel.
 

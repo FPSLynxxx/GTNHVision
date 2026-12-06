@@ -180,6 +180,17 @@ struct DioramaView: View {
             wm.onEnterImmersiveFromTabletop = {
                 enterFullScaleSpace()
             }
+            HeadsetE2EDriver.shared.registerDioramaActions(
+                openWindow: { id in openWindow(id: id) },
+                dismissWindow: { id in dismissWindow(id: id) },
+                openImmersive: { id in await openImmersiveSpace(id: id) }
+            )
+            HeadsetE2EDriver.shared.startIfEnabled(
+                bridge: bridge,
+                sceneManager: sceneManager,
+                wm: wm,
+                dashboardStore: dashboardStore
+            )
             if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
                 sceneManager.markControlHubOpenRequested()
                 openWindow(id: "ControlHub")
