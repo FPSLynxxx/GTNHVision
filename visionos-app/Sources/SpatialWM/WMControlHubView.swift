@@ -147,7 +147,13 @@ struct WMControlHubView: View {
                 openWindow: { id in openWindow(id: id) },
                 dismissWindow: { id in dismissWindow(id: id) },
                 openImmersive: { id in await openImmersiveSpace(id: id) },
-                dismissImmersive: { await dismissImmersiveSpace() }
+                dismissImmersive: {
+                    if !sceneManager.isTabletopOpen && !sceneManager.isTabletopOpenRequested {
+                        sceneManager.markTabletopOpenRequested()
+                        openWindow(id: "TabletopVolume")
+                    }
+                    await dismissImmersiveSpace()
+                }
             )
             // Real visionOS scene-restoration fix: if visionOS restored ControlHub alone
             // (e.g. after a previous 1:1 session dismissed TabletopVolume), auto-restore
