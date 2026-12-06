@@ -142,6 +142,24 @@ struct WMControlHubView: View {
         .ornament(attachmentAnchor: .scene(.bottom), contentAlignment: .top) {
             bottomToolbarOrnament
         }
+        .onAppear {
+            HeadsetE2EDriver.shared.registerControlHubActions(
+                openWindow: { id in openWindow(id: id) },
+                dismissWindow: { id in dismissWindow(id: id) },
+                openImmersive: { id in await openImmersiveSpace(id: id) },
+                dismissImmersive: { await dismissImmersiveSpace() }
+            )
+            // Real visionOS scene-restoration fix: if visionOS restored ControlHub alone
+            // (e.g. after a previous 1:1 session dismissed TabletopVolume), auto-restore
+            // TabletopVolume after a short grace window so the 3D base is always visible.
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                if !sceneManager.isTabletopOpen && !sceneManager.isImmersiveOpen && !sceneManager.isTabletopOpenRequested {
+                    sceneManager.markTabletopOpenRequested()
+                    openWindow(id: "TabletopVolume")
+                }
+            }
+        }
     }
 
     // MARK: - Clean Native Header (Zero Clutter)

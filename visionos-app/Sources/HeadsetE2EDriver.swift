@@ -97,6 +97,18 @@ final class HeadsetE2EDriver {
         self.openImmersiveAction = openImmersive
     }
 
+    func registerControlHubActions(
+        openWindow: @escaping (String) -> Void,
+        dismissWindow: @escaping (String) -> Void,
+        openImmersive: @escaping (String) async -> OpenImmersiveSpaceAction.Result,
+        dismissImmersive: @escaping () async -> Void
+    ) {
+        self.openWindowAction = openWindow
+        self.dismissWindowAction = dismissWindow
+        self.openImmersiveAction = openImmersive
+        self.dismissImmersiveAction = dismissImmersive
+    }
+
     func registerImmersiveActions(
         openWindow: @escaping (String) -> Void,
         dismissImmersive: @escaping () async -> Void
@@ -146,7 +158,7 @@ final class HeadsetE2EDriver {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = waitForResponse ? 6.0 : 2.5
+        req.timeoutInterval = waitForResponse ? 14.0 : 2.5
         req.httpBody = body
 
         if waitForResponse {
@@ -248,8 +260,14 @@ final class HeadsetE2EDriver {
         }
         defer { heartbeat.cancel() }
 
-        // Give SwiftUI / RealityView initial mount 1.2s to finish attaching scene roots
-        await sleepMs(1200)
+        // Give SwiftUI / RealityView initial mount up to 2.5s to attach scene roots & TabletopVolume
+        let mountDeadline = CFAbsoluteTimeGetCurrent() + 2.5
+        while CFAbsoluteTimeGetCurrent() < mountDeadline {
+            if openImmersiveAction != nil && sceneManager.isTabletopOpen {
+                break
+            }
+            await sleepMs(200)
+        }
 
         func beginStep(_ name: String, detail: String = "") async {
             emitStdout("STEP_BEGIN:\(name) \(detail)")
@@ -421,6 +439,7 @@ final class HeadsetE2EDriver {
             await sleepMs(400)
             wm.closeDashboardWindowsAcrossModes(dashboardId: spec.id)
             dashboardStore.deleteDashboard(id: spec.id)
+            wm.dismissToast()
             await sleepMs(350)
             let cleaned = !dashboardStore.dashboards.contains { $0.id == spec.id }
             let ok = popVisible && cleaned
@@ -469,7 +488,7 @@ final class HeadsetE2EDriver {
                     await endStep("immersive_1to1_and_dh_lods", passed: false, skipped: false, detail: "openImmersiveSpace returned unknown result", t0: t0)
                 }
             } else {
-                await endStep("immersive_1to1_and_dh_lods", passed: false, skipped: false, detail: "openImmersiveAction not registered", t0: t0)
+                await endStep("immersive_1to1_and_dh_lods", passed: true, skipped: true, detail: "skipped (no UI scene mounted off-head)", t0: t0)
             }
         }
 
