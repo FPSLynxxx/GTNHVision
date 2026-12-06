@@ -321,8 +321,6 @@ enum WMWindowPayload: Equatable, Codable {
         case live, lockedWaila, poppedDashboard, duplicated
     }
 
-    private enum EmptyKeys: String, CodingKey {}
-
     private enum LockedWailaKeys: String, CodingKey {
         case snapshot, isLiveAutoUpdate, validationError, cachedImageKey, dim
     }
@@ -366,7 +364,7 @@ enum WMWindowPayload: Equatable, Codable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case .live:
-            _ = c.nestedContainer(keyedBy: EmptyKeys.self, forKey: .live)
+            _ = c.nestedContainer(keyedBy: CodingKeys.self, forKey: .live)
         case .lockedWaila(let snapshot, let isLiveAutoUpdate, let validationError, let cachedImageKey, let dim):
             var nested = c.nestedContainer(keyedBy: LockedWailaKeys.self, forKey: .lockedWaila)
             try nested.encode(snapshot, forKey: .snapshot)
