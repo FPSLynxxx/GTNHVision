@@ -149,13 +149,14 @@ final class SpatialWMTests: XCTestCase {
         XCTAssertLessThan(newChildX, oldChildX - 0.10)
 
         // Pulling the last remaining snapped child past breakaway mid-drag immediately clears Master status on root!
-        store.undock(id: child.id)
+        store.undock(id: child2.id)
+        XCTAssertEqual(store.window(id: child.id)?.dock?.parentId, root.id)
         XCTAssertTrue(store.isDockMaster(id: root.id))
-        store.beginDrag(id: child2.id)
-        store.updateDrag(id: child2.id, deltaWorkspace: SIMD3<Float>(0.16, 0, 0))
-        XCTAssertEqual(store.activeBreakawayChildId, child2.id)
+        store.beginDrag(id: child.id)
+        store.updateDrag(id: child.id, deltaWorkspace: SIMD3<Float>(0.18, 0, 0))
+        XCTAssertEqual(store.activeBreakawayChildId, child.id)
         XCTAssertFalse(store.isDockMaster(id: root.id), "Master status must clear the instant the last child breaks away mid-drag")
-        store.endDrag(id: child2.id)
+        store.endDrag(id: child.id)
         XCTAssertFalse(store.isDockMaster(id: root.id))
         XCTAssertNil(store.dockMasterWindow(for: root.id))
     }
