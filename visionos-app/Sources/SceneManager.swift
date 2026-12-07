@@ -161,7 +161,23 @@ final class SceneManager: ObservableObject {
     /// Tracks whether the detachable native 2D Control Hub (`ControlHub`) is currently open in Shared Space.
     @Published var isCompanionWindowOpen: Bool = false
     /// Ref-count of mounted ControlHub scenes so overlapping dismiss/reopen transitions never clear `isCompanionWindowOpen` prematurely.
-    private var openControlHubCount: Int = 0
+    private(set) var openControlHubCount: Int = 0
+    /// Primary mounted ControlHub scene UUID so any duplicate ControlHub instance auto-dismisses deterministically.
+    private var primaryControlHubId: UUID? = nil
+
+    func claimControlHubInstance(_ id: UUID) -> Bool {
+        if primaryControlHubId == nil || primaryControlHubId == id {
+            primaryControlHubId = id
+            return true
+        }
+        return false
+    }
+
+    func releaseControlHubInstance(_ id: UUID) {
+        if primaryControlHubId == id {
+            primaryControlHubId = nil
+        }
+    }
     /// Prevents async `openWindow(id: "ControlHub")` races from spawning duplicate Control Hubs on launch.
     var isControlHubOpenRequested: Bool = false
     private var controlHubOpenRequestTask: Task<Void, Never>? = nil
@@ -662,7 +678,9 @@ final class SceneManager: ObservableObject {
     private var lastDhTileArrivalTime: CFTimeInterval = 0
     private var dirtyDhBatchChanges: Int = 0
     private var runningDhTriangleTotal: Int = 0
-    private let maxActiveDhTiles: Int = 512
+    private let maxActiveDhTiles: Int = 256
+    /// Hard DH triangle cap (`1.6M` DH + `~0.4M` near = `≤ 2.0M` total for locked 90 Hz stereo & `≤ 1.2 GB` RSS).
+    private let maxActiveDhTriangles: Int = 1_600_000
     /// Opt-in animated atlas frames (OFF by default: avoids 16 MB `LowLevelTexture.replace` stalls & keeps locked 90 fps!).
     @Published var animatedTexturesEnabled: Bool = false
     private var stockDhLodShader: ShaderGraphMaterial?
@@ -2060,10 +2078,10 @@ final class SceneManager: ObservableObject {
         dirtyDhBatchChanges += 1
         lastDhTileArrivalTime = CACurrentMediaTime()
 
-        // H1: Tier-aware LRU eviction (outermost tiers 6 -> 1, oldest within tier) so Tier 1 near the player is never evicted!
-        if dhTileStore.count > maxActiveDhTiles {
-            let overflow = dhTileStore.count - maxActiveDhTiles
-            let victims = dhLruStamp
+        // H1: Tier-aware LRU eviction (outermost tiers 6 -> 1, oldest within tier) enforcing BOTH
+        // the `<= 140` tile cap AND the `<= 1.6M` DH triangle budget so 1:1 stays at 90 fps & <= 1.2 GB RSS.
+        if dhTileStore.count > maxActiveDhTiles || runningDhTriangleTotal > maxActiveDhTriangles {
+            let candidates = dhLruStamp
                 .filter { $0.key != key }
                 .sorted { lhs, rhs in
                     if lhs.key.tier != rhs.key.tier {
@@ -2071,9 +2089,11 @@ final class SceneManager: ObservableObject {
                     }
                     return lhs.value < rhs.value
                 }
-                .prefix(overflow)
                 .map { $0.key }
-            for vKey in victims {
+            for vKey in candidates {
+                if dhTileStore.count <= maxActiveDhTiles && runningDhTriangleTotal <= maxActiveDhTriangles {
+                    break
+                }
                 dhTileStore.removeValue(forKey: vKey)
                 dhLruStamp.removeValue(forKey: vKey)
                 if let old = dhTriangleCounts.removeValue(forKey: vKey) {

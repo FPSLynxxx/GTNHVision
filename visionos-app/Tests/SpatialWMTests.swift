@@ -96,6 +96,12 @@ final class SpatialWMTests: XCTestCase {
         let root = store.popOut(kind: .waila, title: "Root", near: SIMD3<Float>(0, 0.10, 0))
         let child = store.popOut(kind: .alerts, title: "Child", near: SIMD3<Float>(0.80, 0.10, 0))
 
+        // Standalone cards NEVER get Master status before anything is snapped to them!
+        XCTAssertFalse(store.isDockMaster(id: root.id))
+        XCTAssertFalse(store.isDockMaster(id: child.id))
+        XCTAssertNil(store.dockMasterWindow(for: root.id))
+        XCTAssertNil(store.dockMasterWindow(for: child.id))
+
         // Drag child close to root's right edge so magnetic snap triggers
         let rootW = root.widthMeters()
         let childW = child.widthMeters()
@@ -142,9 +148,14 @@ final class SpatialWMTests: XCTestCase {
         let newChildX = store.window(id: child.id)?.position.x ?? 0
         XCTAssertLessThan(newChildX, oldChildX - 0.10)
 
-        // Undocking all children clears Master status on the root
+        // Pulling the last remaining snapped child past breakaway mid-drag immediately clears Master status on root!
         store.undock(id: child.id)
-        store.undock(id: child2.id)
+        XCTAssertTrue(store.isDockMaster(id: root.id))
+        store.beginDrag(id: child2.id)
+        store.updateDrag(id: child2.id, deltaWorkspace: SIMD3<Float>(0.16, 0, 0))
+        XCTAssertEqual(store.activeBreakawayChildId, child2.id)
+        XCTAssertFalse(store.isDockMaster(id: root.id), "Master status must clear the instant the last child breaks away mid-drag")
+        store.endDrag(id: child2.id)
         XCTAssertFalse(store.isDockMaster(id: root.id))
         XCTAssertNil(store.dockMasterWindow(for: root.id))
     }
@@ -168,11 +179,18 @@ final class SpatialWMTests: XCTestCase {
         let newBX = store.window(id: b.id)?.position.x ?? 0
         XCTAssertGreaterThan(newBX, oldBX + 0.10)
 
-        // 3D resize & global UI scale
+        // Independent W × H 3D corner resize (GPU stretch mid-drag -> single baseWidthPt × baseHeightPt commit on release!) & global UI scale
+        let origW = store.window(id: a.id)?.baseWidthPt ?? 0
+        let origH = store.window(id: a.id)?.baseHeightPt ?? 0
         store.beginResize(id: a.id, corner: .bottomRight)
-        store.updateResize(id: a.id, deltaWorkspace: SIMD3<Float>(0.10, -0.10, 0))
+        store.updateResize(id: a.id, deltaWorkspace: SIMD3<Float>(0.12, 0, 0))
+        // Mid-drag: SwiftUI baseWidthPt is untouched (zero mid-drag backing texture reallocation!), while GPU liveScaleXY.x > 1.15
+        XCTAssertEqual(store.window(id: a.id)?.baseWidthPt ?? 0, origW, accuracy: 0.01)
+        XCTAssertGreaterThan(store.liveScaleXY[a.id]?.x ?? 1.0, 1.15)
+        XCTAssertEqual(store.liveScaleXY[a.id]?.y ?? 1.0, 1.0, accuracy: 0.01)
         store.endResize(id: a.id)
-        XCTAssertGreaterThan(store.window(id: a.id)?.userScale ?? 1.0, 1.05)
+        XCTAssertGreaterThan(store.window(id: a.id)?.baseWidthPt ?? 0, origW + 100.0)
+        XCTAssertEqual(store.window(id: a.id)?.baseHeightPt ?? 0, origH, accuracy: 0.5)
 
         store.setGlobalUIScale(1.25)
         XCTAssertEqual(store.globalUIScale, 1.25, accuracy: 0.001)
@@ -560,10 +578,10 @@ final class SpatialWMTests: XCTestCase {
         XCTAssertEqual(store.window(id: steamCard.id)?.payload.lockedSnapshot?.lines, ["1,300,000 / 2,000,000 L"])
 
         // 3. Cross-dim locked WAILA filtering skips cards from other dimensions while allowing nil-dim legacy cards
-        let netherCard = store.pinWailaInWorld(result: makeSampleInspect(x: 12, y: 40, z: 12, name: "Nether Pump"), dim: -1)
+        let netherCard = store.duplicateAndLockWaila(result: makeSampleInspect(x: 12, y: 40, z: 12, name: "Nether Pump"), dim: -1)
         let legacyCard = store.duplicateAndLockWaila(result: makeSampleInspect(x: 1, y: 64, z: 1, name: "Legacy Tank"))
         XCTAssertEqual(netherCard.payload.lockedDim, -1)
-        XCTAssertEqual(netherCard.presentation, .worldPinned(x: 12, y: 40, z: 12))
+        XCTAssertEqual(netherCard.presentation, .floating)
 
         let overworldLiveIds = Set(store.eligibleLiveWailaWindows(forDim: 0).map(\.id))
         XCTAssertTrue(overworldLiveIds.contains(steamCard.id))

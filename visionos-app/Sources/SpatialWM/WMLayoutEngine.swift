@@ -64,6 +64,24 @@ enum WMLayoutEngine {
         return SIMD3<Float>(theta * r, worldPos.y, r - radial)
     }
 
+    /// Converts a raw 3D Cartesian hand translation inside `workspaceRoot` into an exact cylindrical
+    /// `(dArcX, dY, dRadialOffset)` delta around the viewer's orbital ring so off-center card dragging
+    /// tracks 1:1 along the curved cylinder without plunging radially toward/away from the viewer.
+    static func orbitalDragDelta(startCylPos: SIMD3<Float>, worldDelta: SIMD3<Float>) -> SIMD3<Float> {
+        let startWorld = projectToOrbit(startCylPos).position
+        let targetCyl = unprojectFromOrbit(startWorld + worldDelta)
+        return targetCyl - startCylPos
+    }
+
+    /// Projects a 3D Cartesian hand translation inside `workspaceRoot` onto a card's true 3D local
+    /// tangent plane (`right`, `up`) so bottom-left / bottom-right corner resizing stays 100% linear
+    /// and foreshortening-free at any orbital yaw angle (`±140°`).
+    static func localPlaneResizeDelta(cardCylPos: SIMD3<Float>, worldDelta: SIMD3<Float>) -> SIMD2<Float> {
+        let pose = projectToOrbit(cardCylPos)
+        let rightAxis = pose.orientation.act(SIMD3<Float>(1, 0, 0))
+        return SIMD2<Float>(simd_dot(worldDelta, rightAxis), worldDelta.y)
+    }
+
     /// Exact Y-axis quaternion turning a panel's `+Z` front face straight toward `viewerPos`.
     static func facingRotation(from panelPos: SIMD3<Float>, toward viewerPos: SIMD3<Float>) -> simd_quatf {
         let dx = viewerPos.x - panelPos.x
@@ -335,16 +353,25 @@ enum WMLayoutEngine {
         movingClusterIds: Set<String>,
         globalScale: CGFloat,
         livePositions: [String: SIMD3<Float>] = [:],
-        liveScales: [String: CGFloat] = [:]
+        liveScales: [String: CGFloat] = [:],
+        liveSizesPt: [String: CGSize] = [:]
     ) -> WMSnapCandidate? {
         guard let src = windows.first(where: { $0.id == sourceId }),
               src.presentation == .floating else { return nil }
 
-        let srcHalf = src.halfSizeMeters(globalScale: globalScale, scaleOverride: liveScales[sourceId])
+        let srcHalf = src.halfSizeMeters(
+            globalScale: globalScale,
+            scaleOverride: liveScales[sourceId],
+            sizeOverridePt: liveSizesPt[sourceId]
+        )
         let occupied: [PanelBox] = windows.compactMap { w in
             guard w.isVisibleInSpace, w.presentation == .floating, !movingClusterIds.contains(w.id) else { return nil }
             let p = livePositions[w.id] ?? w.position
-            let h = w.halfSizeMeters(globalScale: globalScale, scaleOverride: liveScales[w.id])
+            let h = w.halfSizeMeters(
+                globalScale: globalScale,
+                scaleOverride: liveScales[w.id],
+                sizeOverridePt: liveSizesPt[w.id]
+            )
             return PanelBox(id: w.id, center: p, halfW: h.x, halfH: h.y)
         }
 
@@ -354,7 +381,11 @@ enum WMLayoutEngine {
         for dst in windows where dst.isVisibleInSpace && dst.presentation == .floating && !movingClusterIds.contains(dst.id) {
             let dstPos = livePositions[dst.id] ?? dst.position
             guard abs(proposedPos.z - dstPos.z) <= snapMaxZDiffMeters else { continue }
-            let dstHalf = dst.halfSizeMeters(globalScale: globalScale, scaleOverride: liveScales[dst.id])
+            let dstHalf = dst.halfSizeMeters(
+                globalScale: globalScale,
+                scaleOverride: liveScales[dst.id],
+                sizeOverridePt: liveSizesPt[dst.id]
+            )
 
             for edge in WMDockEdge.allCases {
                 let edgeDist: Float
@@ -460,7 +491,12 @@ enum WMLayoutEngine {
     // MARK: - Topologically Resolve All Docked Trees (Avoid Overlap While Docked)
 
     /// Recomputes every docked child's exact position from its parent, guaranteeing zero overlap among docked windows.
-    static func resolveDockedLayout(_ windows: inout [WMWindow], globalScale: CGFloat, clampMode: WMViewMode? = nil) {
+    static func resolveDockedLayout(
+        _ windows: inout [WMWindow],
+        globalScale: CGFloat,
+        clampMode: WMViewMode? = nil,
+        liveSizesPt: [String: CGSize] = [:]
+    ) {
         sanitizeDockGraph(&windows)
 
         // Build depth order (roots first, then children) so parents are always placed before children.
@@ -481,11 +517,11 @@ enum WMLayoutEngine {
         for idx in orderedIndices {
             let win = windows[idx]
             guard win.isVisibleInSpace, win.presentation == .floating else { continue }
-            let half = win.halfSizeMeters(globalScale: globalScale)
+            let half = win.halfSizeMeters(globalScale: globalScale, sizeOverridePt: liveSizesPt[win.id])
 
             if var dock = win.dock, let pIdx = indexById[dock.parentId] {
                 let parent = windows[pIdx]
-                let pHalf = parent.halfSizeMeters(globalScale: globalScale)
+                let pHalf = parent.halfSizeMeters(globalScale: globalScale, sizeOverridePt: liveSizesPt[parent.id])
                 let solved = overlapFreeSlideOffset(
                     childId: win.id,
                     childHalf: half,
@@ -537,7 +573,7 @@ enum WMLayoutEngine {
                 var lo = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
                 var hi = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
                 for idx in treeIndices {
-                    let half = windows[idx].halfSizeMeters(globalScale: globalScale)
+                    let half = windows[idx].halfSizeMeters(globalScale: globalScale, sizeOverridePt: liveSizesPt[windows[idx].id])
                     let b = positionBounds(halfSize: half, mode: mode)
                     let pos = windows[idx].position
                     lo = simd_max(lo, b.min - pos)
@@ -621,7 +657,8 @@ enum WMLayoutEngine {
                         let penY = reqY - abs(dy)
                         guard penX > 0 && penY > 0 else { continue }
 
-                        if penX <= penY {
+                        // Prefer sliding horizontally along the comfortable orbital ring unless stacked vertically!
+                        if penX * 0.65 <= penY {
                             let dir: Float = dx >= 0 ? 1 : -1
                             push.x += dir * (penX + 0.008)
                         } else {

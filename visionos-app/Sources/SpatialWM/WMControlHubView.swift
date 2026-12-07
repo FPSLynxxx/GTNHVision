@@ -50,6 +50,8 @@ struct WMControlHubView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
 
+    @State private var hubInstanceId = UUID()
+    @State private var didClaimHubSingleton = false
     @State private var selectedSection: WMHubSection = .windows
     @State private var newPresetName: String = ""
     @State private var renamingPresetId: String? = nil
@@ -143,6 +145,11 @@ struct WMControlHubView: View {
             bottomToolbarOrnament
         }
         .onAppear {
+            guard sceneManager.claimControlHubInstance(hubInstanceId) else {
+                dismissWindow()
+                return
+            }
+            didClaimHubSingleton = true
             HeadsetE2EDriver.shared.registerControlHubActions(
                 openWindow: { id in openWindow(id: id) },
                 dismissWindow: { id in dismissWindow(id: id) },
@@ -164,6 +171,12 @@ struct WMControlHubView: View {
                     sceneManager.markTabletopOpenRequested()
                     openWindow(id: "TabletopVolume")
                 }
+            }
+        }
+        .onDisappear {
+            if didClaimHubSingleton {
+                didClaimHubSingleton = false
+                sceneManager.releaseControlHubInstance(hubInstanceId)
             }
         }
     }

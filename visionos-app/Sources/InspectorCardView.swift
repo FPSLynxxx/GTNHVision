@@ -2,7 +2,7 @@ import SwiftUI
 import ImageIO
 
 /// Displays the 1:1 WAILA tooltip PNG scaled cleanly to fit with zero scrolling,
-/// plus Apple visionOS HIG 44pt capsule actions: `Duplicate & Lock`, `Pin 3D`, and `Fly Here`.
+/// plus Apple visionOS HIG 44pt capsule actions: `Duplicate & Lock` and `Teleport`.
 struct InspectorCardView: View {
     let result: InspectResult
     let isImmersive: Bool
@@ -12,7 +12,6 @@ struct InspectorCardView: View {
     var validationError: String? = nil
     let onFlyHere: () -> Void
     var onDuplicateAndLock: (() -> Void)? = nil
-    var onPinCopyIn3D: (() -> Void)? = nil
     var onRetryValidation: (() -> Void)? = nil
     let onDismiss: () -> Void
 
@@ -71,26 +70,6 @@ struct InspectorCardView: View {
                         .contentShape(.hoverEffect, Capsule())
                         .hoverEffect(.highlight)
                         .help("Create an independent copy locked to this block without locking WAILA")
-                    }
-
-                    if let onPinCopyIn3D {
-                        Button(action: onPinCopyIn3D) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "mappin.and.ellipse")
-                                Text("Pin 3D")
-                                    .font(.caption.bold())
-                                    .lineLimit(1)
-                                    .fixedSize()
-                            }
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .tint(Color.cyan)
-                        .contentShape(.hoverEffect, Capsule())
-                        .hoverEffect(.highlight)
-                        .help("Pin an independent copy in 3D space above this block")
                     }
                 }
 

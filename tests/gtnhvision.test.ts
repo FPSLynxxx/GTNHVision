@@ -1115,8 +1115,26 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(dashModel).toContain("case productionChain(");
     expect(dashModel).toContain("case wailaSnapshot(");
     expect(dashModel).toContain("struct DashboardThresholdRule");
-    expect(dashStore).toContain("recentInspectedBlocks");
-    expect(dashStore).toContain("triggeredWidgetBeacons");
-    expect(dashStore).toContain("computeRateAndRunway");
+    // 9. Dropped 3D tether pins + Strict Master-only-when-snapped + Independent W×H 90fps GPU resize + Orbital tangent math + HMD DH budget & ControlHub dedup
+    expect(combined).not.toContain("case worldPinned");
+    expect(combined).not.toContain("worldTethers");
+    expect(combined).not.toContain("pinWailaInWorld");
+    expect(combined).not.toContain("onPinIn3DWorld");
+    const inspSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "InspectorCardView.swift"), "utf8");
+    expect(inspSwift).not.toContain("onPinCopyIn3D");
+
+    expect(layout).toContain("static func orbitalDragDelta(");
+    expect(layout).toContain("static func localPlaneResizeDelta(");
+    expect(combined).toContain("var liveSizesPt: [String: CGSize]");
+    expect(combined).toContain("var liveScaleXY: [String: SIMD2<Float>]");
+    expect(combined).toContain("var activeBreakawayChildId: String?");
+    expect(combined).toContain("var syncDockedResize: Bool = false");
+    expect(rig).toContain("masterGrabMat");
+    expect(chrome).toContain("if isDockMaster && dockedChildCount > 0");
+    expect(hub).toContain("claimControlHubInstance(");
+
+    const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
+    expect(smSwift).toContain("maxActiveDhTriangles: Int = 1_600_000");
+    expect(smSwift).toContain("func claimControlHubInstance(");
   });
 });

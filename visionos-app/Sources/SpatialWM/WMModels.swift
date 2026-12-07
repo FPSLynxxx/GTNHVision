@@ -144,18 +144,15 @@ enum WMViewMode: String, Hashable, Codable, CaseIterable {
 }
 
 enum WMPresentationMode: Equatable, Hashable, Codable {
-    /// Free-floating 3D panel on the orbital workspace shell (supports drag, resize, dock, subtree move).
+    /// Free-floating 3D card on the viewer-centered orbital workspace shell (supports orbit drag, independent W×H resize, magnetic snap, master move).
     case floating
-    /// Compact 1-row capsule pinned to the workspace Status Bar.
+    /// Compact 1-row capsule pinned to the lazy-follow workspace Status Bar.
     case statusBar
-    /// Tethered directly to a 3D Minecraft block coordinate `(x, y, z)`.
-    case worldPinned(x: Int, y: Int, z: Int)
 
     var label: String {
         switch self {
         case .floating: return "Float"
         case .statusBar: return "Status"
-        case .worldPinned: return "3D Pin"
         }
     }
 
@@ -163,24 +160,18 @@ enum WMPresentationMode: Equatable, Hashable, Codable {
         switch self {
         case .floating: return "macwindow"
         case .statusBar: return "menubar.rectangle"
-        case .worldPinned: return "mappin.and.ellipse"
         }
     }
 
-    private enum CodingKeys: String, CodingKey { case type, x, y, z }
+    private enum CodingKeys: String, CodingKey { case type }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         switch try c.decode(String.self, forKey: .type) {
         case "statusBar":
             self = .statusBar
-        case "worldPinned":
-            self = .worldPinned(
-                x: try c.decode(Int.self, forKey: .x),
-                y: try c.decode(Int.self, forKey: .y),
-                z: try c.decode(Int.self, forKey: .z)
-            )
         default:
+            // Migrates any retired legacy `"worldPinned"` state cleanly to `.floating`.
             self = .floating
         }
     }
@@ -192,11 +183,6 @@ enum WMPresentationMode: Equatable, Hashable, Codable {
             try c.encode("floating", forKey: .type)
         case .statusBar:
             try c.encode("statusBar", forKey: .type)
-        case .worldPinned(let x, let y, let z):
-            try c.encode("worldPinned", forKey: .type)
-            try c.encode(x, forKey: .x)
-            try c.encode(y, forKey: .y)
-            try c.encode(z, forKey: .z)
         }
     }
 }
@@ -481,9 +467,13 @@ struct WMWindow: Identifiable, Equatable, Codable {
     static let titleBarHeightPt: CGFloat = 64.0
     /// Compact 1-row Status Bar capsule height (`64pt`) for effortless eye-gaze targeting.
     static let statusBarHeightPt: CGFloat = 64.0
-    /// Minimum & maximum dynamic content scale bounds.
+    /// Minimum & maximum dynamic content scale & independent W×H resize bounds.
     static let minScale: CGFloat = 0.55
     static let maxScale: CGFloat = 2.20
+    static let minBaseWidthPt: CGFloat = 300.0
+    static let maxBaseWidthPt: CGFloat = 980.0
+    static let minBaseHeightPt: CGFloat = 180.0
+    static let maxBaseHeightPt: CGFloat = 820.0
 
     let id: String
     var kind: WMWindowKind
@@ -534,20 +524,24 @@ struct WMWindow: Identifiable, Equatable, Codable {
         isOpen && !isMinimized
     }
 
-    func widthMeters(globalScale: CGFloat = 1.0, scaleOverride: CGFloat? = nil) -> Float {
+    func widthMeters(globalScale: CGFloat = 1.0, scaleOverride: CGFloat? = nil, sizeOverridePt: CGSize? = nil) -> Float {
         let s: CGFloat = presentation == .statusBar ? 1.0 : ((scaleOverride ?? CGFloat(userScale)) * globalScale)
-        return Float(displayBaseWidthPt * s) / Self.pointsPerMeter
+        let wPt: CGFloat = presentation == .statusBar ? kind.statusBarWidthPt : (sizeOverridePt?.width ?? CGFloat(baseWidthPt))
+        return Float(wPt * s) / Self.pointsPerMeter
     }
 
-    func heightMeters(globalScale: CGFloat = 1.0, scaleOverride: CGFloat? = nil) -> Float {
+    func heightMeters(globalScale: CGFloat = 1.0, scaleOverride: CGFloat? = nil, sizeOverridePt: CGSize? = nil) -> Float {
         let s: CGFloat = presentation == .statusBar ? 1.0 : ((scaleOverride ?? CGFloat(userScale)) * globalScale)
-        return Float(totalBaseHeightPt * s) / Self.pointsPerMeter
+        let hPt: CGFloat = presentation == .statusBar
+            ? Self.statusBarHeightPt
+            : ((sizeOverridePt?.height ?? CGFloat(baseHeightPt)) + Self.titleBarHeightPt)
+        return Float(hPt * s) / Self.pointsPerMeter
     }
 
-    func halfSizeMeters(globalScale: CGFloat = 1.0, scaleOverride: CGFloat? = nil) -> SIMD2<Float> {
+    func halfSizeMeters(globalScale: CGFloat = 1.0, scaleOverride: CGFloat? = nil, sizeOverridePt: CGSize? = nil) -> SIMD2<Float> {
         SIMD2<Float>(
-            widthMeters(globalScale: globalScale, scaleOverride: scaleOverride) * 0.5,
-            heightMeters(globalScale: globalScale, scaleOverride: scaleOverride) * 0.5
+            widthMeters(globalScale: globalScale, scaleOverride: scaleOverride, sizeOverridePt: sizeOverridePt) * 0.5,
+            heightMeters(globalScale: globalScale, scaleOverride: scaleOverride, sizeOverridePt: sizeOverridePt) * 0.5
         )
     }
 
@@ -599,7 +593,7 @@ struct WMLayoutSnapshot: Equatable, Codable {
     var lockGroups: [WMLockGroup] = []
     var globalUIScale: Double
     var areAllHidden: Bool
-    var syncDockedResize: Bool = true
+    var syncDockedResize: Bool = false
     var workspaceAnchor: WMVEC3
 
     func strippingInlineImageData() -> WMLayoutSnapshot {
@@ -626,7 +620,7 @@ extension WMLayoutSnapshot {
         let rawScale = try c.decodeIfPresent(Double.self, forKey: .globalUIScale) ?? 1.0
         self.globalUIScale = rawScale.isFinite ? min(max(rawScale, 0.70), 1.75) : 1.0
         self.areAllHidden = try c.decodeIfPresent(Bool.self, forKey: .areAllHidden) ?? false
-        self.syncDockedResize = try c.decodeIfPresent(Bool.self, forKey: .syncDockedResize) ?? true
+        self.syncDockedResize = try c.decodeIfPresent(Bool.self, forKey: .syncDockedResize) ?? false
         self.workspaceAnchor = try c.decodeIfPresent(WMVEC3.self, forKey: .workspaceAnchor)
             ?? WMVEC3(x: 0, y: 0.04, z: -0.04)
     }

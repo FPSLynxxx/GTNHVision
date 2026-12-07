@@ -374,7 +374,10 @@ final class HeadsetE2EDriver {
         do {
             let t0 = CFAbsoluteTimeGetCurrent()
             await beginStep("control_hub_and_wm", detail: "opening ControlHub + WAILA/Alerts/Dashboards")
-            openWindowAction?("ControlHub")
+            if !sceneManager.isCompanionWindowOpen && !sceneManager.isControlHubOpenRequested {
+                sceneManager.markControlHubOpenRequested()
+                openWindowAction?("ControlHub")
+            }
             await sleepMs(900)
             let wailaWin = wm.open(.waila)
             let alertsWin = wm.open(.alerts)

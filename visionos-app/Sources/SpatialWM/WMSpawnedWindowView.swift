@@ -16,31 +16,6 @@ struct WMSpawnedWindowView: View {
         return nil
     }
 
-    private var worldPinTargetInfo: (x: Int, y: Int, z: Int, label: String)? {
-        if let snap = window.payload.lockedSnapshot {
-            return (snap.x, snap.y, snap.z, "\(snap.name) · \(snap.x), \(snap.y), \(snap.z)")
-        }
-        if let dashId = window.payload.dashboardId,
-           let dash = dashboardStore.dashboards.first(where: { $0.id == dashId }) {
-            for widget in dash.widgets {
-                if let firstCoord = widget.source.boundBlockCoords {
-                    return (firstCoord.x, firstCoord.y, firstCoord.z, "\(widget.label) · \(firstCoord.x), \(firstCoord.y), \(firstCoord.z)")
-                }
-            }
-        }
-        if let r = sceneManager.inspectedBlock {
-            return (r.x, r.y, r.z, "\(r.name) · \(r.x), \(r.y), \(r.z)")
-        }
-        if let firstAlert = sceneManager.alertBeacons.first {
-            return (firstAlert.x, firstAlert.y, firstAlert.z, "\(firstAlert.label) · \(firstAlert.x), \(firstAlert.y), \(firstAlert.z)")
-        }
-        return nil
-    }
-
-    private var worldPinBlockTarget: (x: Int, y: Int, z: Int)? {
-        worldPinTargetInfo.map { ($0.x, $0.y, $0.z) }
-    }
-
     var body: some View {
         if window.kind == .tabletop && window.presentation != .statusBar {
             WMTabletopStageBarView(
@@ -76,12 +51,8 @@ struct WMSpawnedWindowView: View {
                 onMatchNeighborHeight: { wm.matchDockedNeighborHeight(id: window.id) },
                 onAdjustDockSlide: { wm.adjustDockedSlide(id: window.id, delta: $0) },
                 onUndock: { wm.undock(id: window.id) },
-                onCyclePresentation: { wm.cyclePresentation(id: window.id, worldBlock: worldPinBlockTarget) },
+                onCyclePresentation: { wm.cyclePresentation(id: window.id) },
                 onCollapseToStatusBar: { wm.setPresentation(id: window.id, mode: .statusBar) },
-                onPinIn3DWorld: worldPinBlockTarget.map { target in
-                    { wm.setPresentation(id: window.id, mode: .worldPinned(x: target.x, y: target.y, z: target.z)) }
-                },
-                worldPinTargetLabel: worldPinTargetInfo?.label,
                 onRestoreFromStatusBar: { wm.setPresentation(id: window.id, mode: .floating) },
                 onMinimize: { wm.minimize(id: window.id) },
                 onClose: { wm.close(id: window.id) }
@@ -177,7 +148,6 @@ struct WMSpawnedWindowView: View {
                     isImmersive: sceneManager.isImmersiveOpen,
                     onFlyHere: { sceneManager.teleportTo(x: snap.x, y: snap.y, z: snap.z) },
                     onDuplicateAndLock: { _ = wm.duplicateAndLockWaila(result: snap, dim: sceneManager.currentDimension) },
-                    onPinCopyIn3D: { _ = wm.pinWailaInWorld(result: snap, dim: sceneManager.currentDimension) },
                     onRetryValidation: {
                         if window.payload.isLockedWaila {
                             wm.validateLockedWindows(using: bridge, currentDim: sceneManager.currentDimension)
@@ -260,8 +230,9 @@ struct WMTabletopStageBarView: View {
 
     var body: some View {
         let shape = Capsule()
+        let showMaster = isDockMaster && dockedChildCount > 0
         let outlineColor: Color? = lockGroup?.color.swiftUIColor.opacity(0.75)
-            ?? (isDockMaster
+            ?? (showMaster
                 ? Color.yellow.opacity(0.76)
                 : (window.dock != nil ? Color.accentColor.opacity(0.55) : nil))
 
@@ -313,7 +284,7 @@ struct WMTabletopStageBarView: View {
                             .lineLimit(1)
                     }
 
-                    if isDockMaster {
+                    if isDockMaster && dockedChildCount > 0 {
                         Label("+\(dockedChildCount)", systemImage: "crown.fill")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Color.yellow)
@@ -424,7 +395,7 @@ struct WMTabletopStageBarView: View {
     }
 }
 
-/// Observes `WMImageCache.revision` so newly `Duplicate & Lock` / `Pin 3D` WAILA cards flip cleanly from
+/// Observes `WMImageCache.revision` so newly `Duplicate & Lock` WAILA cards flip cleanly from
 /// async PNG decode to rendered tooltip the millisecond decoding finishes (never stuck on fallback spinner!).
 private struct WMLockedAwareWailaBodyView: View {
     let window: WMWindow
@@ -433,7 +404,6 @@ private struct WMLockedAwareWailaBodyView: View {
     let isImmersive: Bool
     let onFlyHere: () -> Void
     let onDuplicateAndLock: () -> Void
-    let onPinCopyIn3D: () -> Void
     let onRetryValidation: () -> Void
     let onDismiss: () -> Void
 
@@ -460,7 +430,6 @@ private struct WMLockedAwareWailaBodyView: View {
                 validationError: window.payload.validationError,
                 onFlyHere: onFlyHere,
                 onDuplicateAndLock: onDuplicateAndLock,
-                onPinCopyIn3D: onPinCopyIn3D,
                 onRetryValidation: onRetryValidation,
                 onDismiss: onDismiss
             )

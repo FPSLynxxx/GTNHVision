@@ -72,8 +72,6 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
     let onUndock: () -> Void
     let onCyclePresentation: () -> Void
     var onCollapseToStatusBar: (() -> Void)? = nil
-    var onPinIn3DWorld: (() -> Void)? = nil
-    var worldPinTargetLabel: String? = nil
     var onRestoreFromStatusBar: (() -> Void)? = nil
     let onMinimize: () -> Void
     let onClose: () -> Void
@@ -112,10 +110,11 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
 
     private var fullCard: some View {
         let shape = RoundedRectangle(cornerRadius: Self.outerCornerRadius, style: .continuous)
+        let showMaster = isDockMaster && dockedChildCount > 0
         let accentOutline: Color? = window.payload.validationError != nil
             ? Color.red.opacity(0.75)
             : (lockGroup?.color.swiftUIColor.opacity(0.70)
-               ?? (isDockMaster
+               ?? (showMaster
                    ? Color.yellow.opacity(0.72)
                    : (window.dock != nil ? Color.accentColor.opacity(0.50) : nil)))
 
@@ -190,9 +189,9 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.84)
 
-                        if isDockMaster {
+                        if isDockMaster && dockedChildCount > 0 {
                             Label(
-                                dockedChildCount > 0 ? "Master · +\(dockedChildCount)" : "Master",
+                                "Master · +\(dockedChildCount)",
                                 systemImage: "crown.fill"
                             )
                             .font(.caption.weight(.bold))
@@ -286,14 +285,6 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
             if window.presentation == .floating {
                 Button(action: { (onCollapseToStatusBar ?? onCyclePresentation)() }) {
                     Label("Collapse to Status Bar", systemImage: "rectangle.compress.vertical")
-                }
-                if let onPinIn3DWorld, window.kind != .tabletop {
-                    Button(action: onPinIn3DWorld) {
-                        Label(
-                            worldPinTargetLabel.map { "Pin in 3D World (\($0))" } ?? "Pin in 3D World",
-                            systemImage: "mappin.and.ellipse"
-                        )
-                    }
                 }
             } else {
                 Button(action: { (onRestoreFromStatusBar ?? onCyclePresentation)() }) {

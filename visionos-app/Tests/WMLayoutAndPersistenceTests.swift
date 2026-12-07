@@ -234,13 +234,13 @@ final class WMLayoutAndPersistenceTests: XCTestCase {
         try Data("{not valid json!!!".utf8).write(to: fileURL)
         XCTAssertNil(persistence.load())
 
-        // Legacy v1/v2/v3 persisted state with out-of-bounds Tabletop anchor & worldPinned tabletop -> migrated cleanly on WMStore init!
+        // Legacy v1/v2/v3 persisted JSON with retired `"worldPinned"` presentation & out-of-bounds Tabletop anchor -> migrated cleanly to `.floating`!
         for legacyVersion in [1, 2, 3] {
             var legacyTabletopWin = makeWindow(
                 id: WMWindowKind.tabletop.id,
                 kind: .tabletop,
                 pos: SIMD3<Float>(0.9, 0.8, 0.5),
-                presentation: .worldPinned(x: 1, y: 2, z: 3)
+                presentation: .floating
             )
             legacyTabletopWin.isPopOutInstance = false
             let legacySnap = WMLayoutSnapshot(
@@ -248,7 +248,7 @@ final class WMLayoutAndPersistenceTests: XCTestCase {
                 lockGroups: [],
                 globalUIScale: 1.0,
                 areAllHidden: false,
-                syncDockedResize: true,
+                syncDockedResize: false,
                 workspaceAnchor: WMVEC3(x: 0, y: 0, z: 0.90)
             )
             let doc = WMPersistedStateV2(
@@ -261,7 +261,9 @@ final class WMLayoutAndPersistenceTests: XCTestCase {
             )
             let enc = JSONEncoder()
             enc.dateEncodingStrategy = .iso8601
-            try enc.encode(doc).write(to: fileURL)
+            var rawJson = String(decoding: try enc.encode(doc), as: UTF8.self)
+            rawJson = rawJson.replacingOccurrences(of: "\"type\":\"floating\"", with: "\"type\":\"worldPinned\",\"x\":1,\"y\":2,\"z\":3")
+            try Data(rawJson.utf8).write(to: fileURL)
 
             let store = WMStore(ephemeral: false, persistence: persistence)
             XCTAssertEqual(store.activeMode, .tabletop, "Cold launch must force .tabletop (v\(legacyVersion))")
@@ -300,21 +302,17 @@ final class WMLayoutAndPersistenceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let store = WMStore(ephemeral: true, imageCache: WMImageCache(directory: tmpDir))
 
-        // .tabletop cannot be worldPinned or duplicated
-        store.setPresentation(id: WMWindowKind.tabletop.id, mode: .worldPinned(x: 1, y: 64, z: 2))
-        XCTAssertEqual(store.window(id: WMWindowKind.tabletop.id)?.presentation, .floating)
+        // .tabletop cannot be duplicated
         XCTAssertNil(store.duplicateWindow(id: WMWindowKind.tabletop.id))
 
-        // Normal window supports floating -> statusBar -> worldPinned -> floating via cyclePresentation
+        // Normal window supports floating <-> statusBar via cyclePresentation (zero 3D tethers!)
         let alerts = store.open(.alerts)
-        store.cyclePresentation(id: alerts.id, worldBlock: (10, 64, -20))
+        store.cyclePresentation(id: alerts.id)
         XCTAssertEqual(store.window(id: alerts.id)?.presentation, .statusBar)
         XCTAssertTrue(store.hasStatusBarWindows)
-        store.cyclePresentation(id: alerts.id, worldBlock: (10, 64, -20))
-        XCTAssertEqual(store.window(id: alerts.id)?.presentation, .worldPinned(x: 10, y: 64, z: -20))
-        XCTAssertTrue(store.hasWorldPinnedWindows)
-        store.cyclePresentation(id: alerts.id, worldBlock: (10, 64, -20))
+        store.cyclePresentation(id: alerts.id)
         XCTAssertEqual(store.window(id: alerts.id)?.presentation, .floating)
+        XCTAssertFalse(store.hasStatusBarWindows)
 
         // Mode switching clears undo stack & preserves separate mode snapshots
         store.renameWindow(id: alerts.id, name: "Tabletop Alerts")

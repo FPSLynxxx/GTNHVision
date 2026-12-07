@@ -21,8 +21,8 @@ final class WMStore: ObservableObject {
     @Published private(set) var activeMode: WMViewMode = .tabletop
     @Published private(set) var globalUIScale: CGFloat = 1.0
     @Published private(set) var areAllHidden: Bool = false
-    /// When true, resizing a docked window scales its docked siblings in unison (#2).
-    @Published var syncDockedResize: Bool = true
+    /// When true, resizing a docked window scales its docked siblings in unison (#2). Defaults to `false` so 3D cards resize independently!
+    @Published var syncDockedResize: Bool = false
     /// Soft-delete / action Undo toast banner shown briefly after destructive confirmations (#3).
     @Published private(set) var recentToast: WMToastNotice? = nil
     /// True when visible floating windows exceed Apple HIG's comfortable `±38°` primary FoV (#6).
@@ -35,6 +35,8 @@ final class WMStore: ObservableObject {
     @Published private(set) var activeSnapPreview: WMSnapCandidate? = nil
     @Published private(set) var draggingWindowId: String? = nil
     @Published private(set) var resizingWindowId: String? = nil
+    /// Set once when a snapped child breaks away mid-drag so its former Master immediately drops Master status without waiting for release.
+    @Published private(set) var activeBreakawayChildId: String? = nil
     @Published private(set) var canUndo: Bool = false
     @Published private(set) var canRedo: Bool = false
     @Published private(set) var undoLabel: String? = nil
@@ -47,6 +49,10 @@ final class WMStore: ObservableObject {
 
     var livePositions: [String: SIMD3<Float>] = [:]
     var liveScales: [String: CGFloat] = [:]
+    /// Live independent `(baseWidthPt, baseHeightPt)` target during 90 Hz corner resize (committed once on `.onEnded`).
+    var liveSizesPt: [String: CGSize] = [:]
+    /// Non-uniform `(scaleX, scaleY)` GPU multiplier applied to `ViewAttachmentEntity` during 90 Hz resize (zero mid-drag texture thrash!).
+    var liveScaleXY: [String: SIMD2<Float>] = [:]
     var liveSnapPreview: WMSnapCandidate? = nil
 
     // MARK: - Callbacks
@@ -79,6 +85,7 @@ final class WMStore: ObservableObject {
     private var dragDidBreakaway: Bool = false
     private var resizeCorner: WMResizeCorner = .bottomRight
     private var resizeStartScale: CGFloat = 1.0
+    private var resizeStartBaseSizePt: CGSize = .zero
     private var resizeStartPos: SIMD3<Float> = .zero
     private var resizeStartHalfSize: SIMD2<Float> = .zero
 
@@ -109,9 +116,6 @@ final class WMStore: ObservableObject {
         if let idx = windows.firstIndex(where: { $0.id == WMWindowKind.tabletop.id }) {
             windows[idx].isOpen = true
             windows[idx].isMinimized = false
-            if case .worldPinned = windows[idx].presentation {
-                windows[idx].presentation = .floating
-            }
         }
         // Cold-launch Tabletop visibility invariant: never boot with an invisible hidden workspace.
         areAllHidden = false
@@ -214,16 +218,6 @@ final class WMStore: ObservableObject {
 
     var lockedWailaWindows: [WMWindow] {
         windows.filter { $0.isOpen && $0.payload.isLockedWaila }
-    }
-
-    var hasWorldPinnedWindows: Bool {
-        guard !areAllHidden else { return false }
-        return windows.contains { win in
-            guard win.isVisibleInSpace else { return false }
-            if activeMode == .immersive && win.kind == .tabletop { return false }
-            if case .worldPinned = win.presentation { return true }
-            return false
-        }
     }
 
     var hasStatusBarWindows: Bool {
@@ -802,16 +796,6 @@ final class WMStore: ObservableObject {
         )
     }
 
-    @discardableResult
-    func pinWailaInWorld(result: InspectResult, dim: Int32? = nil) -> WMWindow {
-        duplicateAndLockWaila(
-            result: result,
-            presentation: .worldPinned(x: result.x, y: result.y, z: result.z),
-            liveAutoUpdate: true,
-            dim: dim
-        )
-    }
-
     func toggleLiveAutoUpdate(id: String) {
         guard let idx = index(of: id),
               case .lockedWaila(let snap, let isLive, let err, let key, let dim) = windows[idx].payload else { return }
@@ -1088,14 +1072,10 @@ final class WMStore: ObservableObject {
         }
     }
 
-    // MARK: - Presentation Modes (Floating / Status Bar / 3D World Pin)
+    // MARK: - Presentation Modes (Floating 3D Card / Compact Lazy-Follow Status Bar)
 
     func setPresentation(id: String, mode: WMPresentationMode) {
         guard let idx = index(of: id), windows[idx].presentation != mode else { return }
-        // Forbid 3D world-pinning the `.tabletop` stage inside itself (would hide the hologram!)
-        if windows[idx].kind == .tabletop, case .worldPinned = mode {
-            return
-        }
         if activeMode == .immersive && windows[idx].kind == .tabletop {
             return
         }
@@ -1128,34 +1108,34 @@ final class WMStore: ObservableObject {
         bumpAndPersist()
     }
 
-    func cyclePresentation(id: String, worldBlock: (x: Int, y: Int, z: Int)?) {
+    func cyclePresentation(id: String) {
         guard let win = window(id: id) else { return }
-        if win.kind == .tabletop {
-            setPresentation(id: id, mode: win.presentation == .floating ? .statusBar : .floating)
-            return
-        }
-        switch win.presentation {
-        case .floating:
-            setPresentation(id: id, mode: .statusBar)
-        case .statusBar:
-            if let b = worldBlock {
-                setPresentation(id: id, mode: .worldPinned(x: b.x, y: b.y, z: b.z))
-            } else {
-                setPresentation(id: id, mode: .floating)
-            }
-        case .worldPinned:
-            setPresentation(id: id, mode: .floating)
-        }
+        setPresentation(id: id, mode: win.presentation == .floating ? .statusBar : .floating)
     }
 
-    // MARK: - Dock Hierarchy / Master Queries
+    // MARK: - Dock Hierarchy / Strict Master Queries (Master ONLY When Something Is Snapped To It!)
 
-    /// Counts all open docked descendants in the dock subtree rooted at `id` (excluding `id` itself).
+    private func isEligibleForActiveDock(_ win: WMWindow) -> Bool {
+        guard win.isVisibleInSpace, win.presentation == .floating else { return false }
+        if activeMode == .immersive && win.kind == .tabletop { return false }
+        return true
+    }
+
+    private func effectiveDockParentId(of win: WMWindow) -> String? {
+        guard win.id != activeBreakawayChildId else { return nil }
+        return win.dock?.parentId
+    }
+
+    /// Counts ONLY visible floating snapped descendants in the dock subtree rooted at `id` (excluding `id` itself).
+    /// Minimized, closed, Status-Bar, or actively broken-away windows never keep a stale Master assignment alive.
     func dockedDescendantCount(for id: String) -> Int {
+        guard let root = window(id: id), isEligibleForActiveDock(root) else { return 0 }
         var visited: Set<String> = [id]
         var queue: [String] = [id]
         while let cur = queue.popLast() {
-            for w in windows where w.isOpen && w.dock?.parentId == cur && !visited.contains(w.id) {
+            for w in windows where isEligibleForActiveDock(w)
+                && effectiveDockParentId(of: w) == cur
+                && !visited.contains(w.id) {
                 visited.insert(w.id)
                 queue.append(w.id)
             }
@@ -1163,28 +1143,31 @@ final class WMStore: ObservableObject {
         return max(0, visited.count - 1)
     }
 
-    /// True when `id` is the root ("Master") window driving at least one docked child window.
+    /// True ONLY when `id` is a visible floating root window with at least one visible floating card actively snapped to it.
+    /// Standalone unsnapped cards are NEVER assigned Master status.
     func isDockMaster(id: String) -> Bool {
-        guard let win = window(id: id), win.isOpen, win.dock == nil else { return false }
+        guard let win = window(id: id),
+              isEligibleForActiveDock(win),
+              effectiveDockParentId(of: win) == nil else { return false }
         return dockedDescendantCount(for: id) > 0
     }
 
-    /// Walks up `dock.parentId` links to find the root Master window for any docked cluster member.
-    /// Returns `nil` when `id` is standalone (neither docked nor owning docked children).
+    /// Walks up active `dock.parentId` links to find the root Master window for any snapped cluster member.
+    /// Returns `nil` whenever `id` is standalone (neither snapped to a parent nor having anything snapped to it).
     func dockMasterWindow(for id: String) -> WMWindow? {
-        guard var current = window(id: id), current.isOpen else { return nil }
-        if current.dock == nil {
+        guard var current = window(id: id), isEligibleForActiveDock(current) else { return nil }
+        if effectiveDockParentId(of: current) == nil {
             return dockedDescendantCount(for: current.id) > 0 ? current : nil
         }
         var seen: Set<String> = [current.id]
-        while let parentId = current.dock?.parentId,
+        while let parentId = effectiveDockParentId(of: current),
               !seen.contains(parentId),
               let parent = window(id: parentId),
-              parent.isOpen {
+              isEligibleForActiveDock(parent) {
             seen.insert(parentId)
             current = parent
         }
-        return current
+        return seen.count >= 2 ? current : nil
     }
 
     // MARK: - Lock Groups (Visual Color + Quick Config), Position Lock (#7) & Height-Matching Snap (#2)
@@ -1323,17 +1306,23 @@ final class WMStore: ObservableObject {
         bumpAndPersist()
     }
 
-    /// Matches a docked window's total height to its docked parent's height for flush side-by-side walls (#2).
+    /// Matches a docked window's total height to its docked parent's height for flush side-by-side walls (#2)
+    /// without altering its width or blowing up text scale.
     func matchDockedNeighborHeight(id: String) {
         guard let idx = index(of: id),
               !windows[idx].isPositionLocked,
               let dock = windows[idx].dock,
               let parent = window(id: dock.parentId) else { return }
         let parentTotalPt = parent.totalBaseHeightPt * CGFloat(parent.userScale)
-        let childBasePt = max(120, windows[idx].totalBaseHeightPt)
-        let targetScale = min(max(parentTotalPt / childBasePt, WMWindow.minScale), WMWindow.maxScale)
+        let childScale = max(0.25, CGFloat(windows[idx].userScale))
+        let desiredBodyH = (parentTotalPt / childScale) - WMWindow.titleBarHeightPt
         recordUndoPoint("Match Neighbor Height")
-        windows[idx].userScale = Double(targetScale)
+        if windows[idx].kind == .tabletop {
+            let childBasePt = max(120, windows[idx].totalBaseHeightPt)
+            windows[idx].userScale = Double(min(max(parentTotalPt / childBasePt, WMWindow.minScale), WMWindow.maxScale))
+        } else {
+            windows[idx].baseHeightPt = Double(min(max(desiredBodyH, WMWindow.minBaseHeightPt), WMWindow.maxBaseHeightPt))
+        }
         windows[idx].dock?.slideOffset = 0
         WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
         WMLayoutEngine.resolveNonDockedOverlaps(
@@ -1403,16 +1392,21 @@ final class WMStore: ObservableObject {
             || resizingWindowId != nil
             || !livePositions.isEmpty
             || !liveScales.isEmpty
+            || !liveSizesPt.isEmpty
+            || !liveScaleXY.isEmpty
             || liveSnapPreview != nil
             || activeSnapPreview != nil
         draggingWindowId = nil
         resizingWindowId = nil
+        activeBreakawayChildId = nil
         dragStartPositions.removeAll()
         dragMovedClusterIds.removeAll()
         dragWasDockedChild = false
         dragDidBreakaway = false
         livePositions.removeAll()
         liveScales.removeAll()
+        liveSizesPt.removeAll()
+        liveScaleXY.removeAll()
         liveSnapPreview = nil
         activeSnapPreview = nil
         gestureBeforeSnapshot = nil
@@ -1478,13 +1472,18 @@ final class WMStore: ObservableObject {
               let rootStart = dragStartPositions[id],
               let rootWin = window(id: id) else { return }
 
+        // Convert raw 3D Cartesian workspace hand delta into exact cylindrical `(dArcX, dY, dRadialOffset)`
+        // around the viewer so dragging cards at ±60°–120° tracks smoothly along the curved orbital ring!
+        let orbitalDelta = WMLayoutEngine.orbitalDragDelta(startCylPos: rootStart, worldDelta: deltaWorkspace)
+
         if dragWasDockedChild && !dragDidBreakaway {
-            if simd_length(SIMD2<Float>(deltaWorkspace.x, deltaWorkspace.y)) >= WMLayoutEngine.undockBreakawayMeters {
+            if simd_length(SIMD2<Float>(orbitalDelta.x, orbitalDelta.y)) >= WMLayoutEngine.undockBreakawayMeters {
                 dragDidBreakaway = true
+                activeBreakawayChildId = id
             } else {
                 // Allow gentle slide adjustment along the docked seam before breakaway!
                 if let dock = rootWin.dock, let idx = index(of: id) {
-                    let axisDelta = dock.edge.isHorizontalNeighbor ? deltaWorkspace.y : deltaWorkspace.x
+                    let axisDelta = dock.edge.isHorizontalNeighbor ? orbitalDelta.y : orbitalDelta.x
                     var adjusted = windows
                     adjusted[idx].dock?.slideOffset = dock.slideOffset + axisDelta
                     WMLayoutEngine.resolveDockedLayout(&adjusted, globalScale: globalUIScale, clampMode: activeMode)
@@ -1499,22 +1498,22 @@ final class WMStore: ObservableObject {
         }
 
         // Clamp the entire moving cluster rigidly within `activeMode` bounds (falling back to root clamp if cluster exceeds span).
-        let rootHalf = rootWin.halfSizeMeters(globalScale: globalUIScale, scaleOverride: liveScales[id])
-        let rootFallbackDelta = WMLayoutEngine.clampPosition(rootStart + deltaWorkspace, halfSize: rootHalf, mode: activeMode) - rootStart
+        let rootHalf = rootWin.halfSizeMeters(globalScale: globalUIScale, scaleOverride: liveScales[id], sizeOverridePt: liveSizesPt[id])
+        let rootFallbackDelta = WMLayoutEngine.clampPosition(rootStart + orbitalDelta, halfSize: rootHalf, mode: activeMode) - rootStart
 
         var lo = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
         var hi = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
         for cid in dragMovedClusterIds {
             guard let cw = window(id: cid), let startPos = dragStartPositions[cid] else { continue }
-            let half = cw.halfSizeMeters(globalScale: globalUIScale, scaleOverride: liveScales[cid])
+            let half = cw.halfSizeMeters(globalScale: globalUIScale, scaleOverride: liveScales[cid], sizeOverridePt: liveSizesPt[cid])
             let b = WMLayoutEngine.positionBounds(halfSize: half, mode: activeMode)
             lo = simd_max(lo, b.min - startPos)
             hi = simd_min(hi, b.max - startPos)
         }
 
-        let appliedX: Float = (lo.x <= hi.x) ? min(max(deltaWorkspace.x, lo.x), hi.x) : rootFallbackDelta.x
-        let appliedY: Float = (lo.y <= hi.y) ? min(max(deltaWorkspace.y, lo.y), hi.y) : rootFallbackDelta.y
-        let appliedZ: Float = (lo.z <= hi.z) ? min(max(deltaWorkspace.z, lo.z), hi.z) : rootFallbackDelta.z
+        let appliedX: Float = (lo.x <= hi.x) ? min(max(orbitalDelta.x, lo.x), hi.x) : rootFallbackDelta.x
+        let appliedY: Float = (lo.y <= hi.y) ? min(max(orbitalDelta.y, lo.y), hi.y) : rootFallbackDelta.y
+        let appliedZ: Float = (lo.z <= hi.z) ? min(max(orbitalDelta.z, lo.z), hi.z) : rootFallbackDelta.z
         let appliedDelta = SIMD3<Float>(appliedX, appliedY, appliedZ)
         let proposedRoot = rootStart + appliedDelta
 
@@ -1532,7 +1531,8 @@ final class WMStore: ObservableObject {
             movingClusterIds: snapMovingIds,
             globalScale: globalUIScale,
             livePositions: livePositions,
-            liveScales: liveScales
+            liveScales: liveScales,
+            liveSizesPt: liveSizesPt
         )
         liveSnapPreview = snap
         if activeSnapPreview?.targetId != snap?.targetId || activeSnapPreview?.edge != snap?.edge {
@@ -1545,6 +1545,7 @@ final class WMStore: ObservableObject {
         var didPersist = false
         defer {
             draggingWindowId = nil
+            activeBreakawayChildId = nil
             dragStartPositions.removeAll()
             dragMovedClusterIds.removeAll()
             dragWasDockedChild = false
@@ -1625,7 +1626,7 @@ final class WMStore: ObservableObject {
         didPersist = true
     }
 
-    // MARK: - 3D Corner Resizing & Global UI Scale
+    // MARK: - Independent Width × Height 3D Corner Resizing (90 Hz GPU Stretch -> Single Commit on Release)
 
     func beginResize(id: String, corner: WMResizeCorner = .bottomRight) {
         guard let win = window(id: id), win.presentation == .floating, !win.isPositionLocked else { return }
@@ -1635,31 +1636,93 @@ final class WMStore: ObservableObject {
         resizingWindowId = id
         resizeCorner = corner
         resizeStartScale = CGFloat(win.userScale)
+        resizeStartBaseSizePt = win.baseSize
         resizeStartPos = win.position
         resizeStartHalfSize = win.halfSizeMeters(globalScale: globalUIScale)
         liveScales[id] = resizeStartScale
+        liveSizesPt[id] = resizeStartBaseSizePt
+        liveScaleXY[id] = SIMD2<Float>(1.0, 1.0)
         livePositions[id] = resizeStartPos
     }
 
     func updateResize(id: String, deltaWorkspace: SIMD3<Float>) {
         guard resizingWindowId == id, let win = window(id: id) else { return }
-        let signedX = (resizeCorner == .bottomRight) ? deltaWorkspace.x : -deltaWorkspace.x
-        let signedY = -deltaWorkspace.y
-        let baseW = max(0.08, Float(win.displayBaseWidthPt * globalUIScale) / WMWindow.pointsPerMeter)
-        let baseH = max(0.08, Float(win.totalBaseHeightPt * globalUIScale) / WMWindow.pointsPerMeter)
-        let scaleDelta = CGFloat((signedX / baseW + signedY / baseH) * 0.5)
-        let clampedScale = min(max(resizeStartScale + scaleDelta, WMWindow.minScale), WMWindow.maxScale)
+        let localDelta = WMLayoutEngine.localPlaneResizeDelta(cardCylPos: resizeStartPos, worldDelta: deltaWorkspace)
+        let signedX = (resizeCorner == .bottomRight) ? localDelta.x : -localDelta.x
+        let signedY = -localDelta.y
 
-        liveScales[id] = clampedScale
-        // Anchor top-opposite corner so resizing feels natural and stable.
-        let newHalf = win.halfSizeMeters(globalScale: globalUIScale, scaleOverride: clampedScale)
-        let dx = (newHalf.x - resizeStartHalfSize.x) * (resizeCorner == .bottomRight ? 1.0 : -1.0)
-        let dy = -(newHalf.y - resizeStartHalfSize.y)
-        livePositions[id] = WMLayoutEngine.clampPosition(
-            resizeStartPos + SIMD3<Float>(dx, dy, 0),
-            halfSize: newHalf,
-            mode: activeMode
+        if win.kind == .tabletop {
+            // 3D Hologram Tabletop stage scales uniformly via `userScale`.
+            let baseW = max(0.08, Float(win.displayBaseWidthPt * globalUIScale) / WMWindow.pointsPerMeter)
+            let baseH = max(0.08, Float(win.totalBaseHeightPt * globalUIScale) / WMWindow.pointsPerMeter)
+            let scaleDelta = CGFloat((signedX / baseW + signedY / baseH) * 0.5)
+            let clampedScale = min(max(resizeStartScale + scaleDelta, WMWindow.minScale), WMWindow.maxScale)
+            liveScales[id] = clampedScale
+            liveScaleXY[id] = SIMD2<Float>(1.0, 1.0)
+            let newHalf = win.halfSizeMeters(globalScale: globalUIScale, scaleOverride: clampedScale)
+            let radial = min(max(WMLayoutEngine.orbitRadiusMeters - resizeStartPos.z, 0.72), 2.35)
+            let dx = (newHalf.x - resizeStartHalfSize.x) * (resizeCorner == .bottomRight ? 1.0 : -1.0) * (WMLayoutEngine.orbitRadiusMeters / radial)
+            let dy = -(newHalf.y - resizeStartHalfSize.y)
+            livePositions[id] = WMLayoutEngine.clampPosition(
+                resizeStartPos + SIMD3<Float>(dx, dy, 0),
+                halfSize: newHalf,
+                mode: activeMode
+            )
+            return
+        }
+
+        // Independent W × H resize for 3D spatial cards: stretch on GPU during 90 Hz drag, commit SwiftUI size once on release!
+        let effScale = max(0.25, Float(win.userScale) * Float(globalUIScale))
+        let ptPerMeter = WMWindow.pointsPerMeter / effScale
+        let nextW = min(
+            max(resizeStartBaseSizePt.width + CGFloat(signedX * ptPerMeter), WMWindow.minBaseWidthPt),
+            WMWindow.maxBaseWidthPt
         )
+        let nextH = min(
+            max(resizeStartBaseSizePt.height + CGFloat(signedY * ptPerMeter), WMWindow.minBaseHeightPt),
+            WMWindow.maxBaseHeightPt
+        )
+        let nextSize = CGSize(width: nextW, height: nextH)
+        liveSizesPt[id] = nextSize
+
+        let sx = Float(nextW / max(1, win.displayBaseWidthPt))
+        let sy = Float((nextH + WMWindow.titleBarHeightPt) / max(1, win.totalBaseHeightPt))
+        liveScaleXY[id] = SIMD2<Float>(sx, sy)
+        liveScales[id] = resizeStartScale
+
+        let newHalf = win.halfSizeMeters(globalScale: globalUIScale, sizeOverridePt: nextSize)
+        if win.dock == nil {
+            let radial = min(max(WMLayoutEngine.orbitRadiusMeters - resizeStartPos.z, 0.72), 2.35)
+            let dx = (newHalf.x - resizeStartHalfSize.x) * (resizeCorner == .bottomRight ? 1.0 : -1.0) * (WMLayoutEngine.orbitRadiusMeters / radial)
+            let dy = -(newHalf.y - resizeStartHalfSize.y)
+            livePositions[id] = WMLayoutEngine.clampPosition(
+                resizeStartPos + SIMD3<Float>(dx, dy, 0),
+                halfSize: newHalf,
+                mode: activeMode
+            )
+        }
+
+        // Live-reflow any snapped cluster members at 90 Hz so adjacent snapped cards glide smoothly out of the way!
+        let clusterRootId = dockMasterWindow(for: id)?.id ?? id
+        let clusterIds = dockedSubtreeIds(of: clusterRootId)
+        if clusterIds.count > 1 {
+            var preview = windows
+            if let rootIdx = preview.firstIndex(where: { $0.id == clusterRootId }),
+               let liveRootPos = livePositions[clusterRootId] {
+                preview[rootIdx].position = liveRootPos
+            }
+            WMLayoutEngine.resolveDockedLayout(
+                &preview,
+                globalScale: globalUIScale,
+                clampMode: activeMode,
+                liveSizesPt: liveSizesPt
+            )
+            for cid in clusterIds {
+                if let updated = preview.first(where: { $0.id == cid }) {
+                    livePositions[cid] = updated.position
+                }
+            }
+        }
     }
 
     func endResize(id: String) {
@@ -1668,6 +1731,8 @@ final class WMStore: ObservableObject {
         defer {
             resizingWindowId = nil
             liveScales.removeAll()
+            liveSizesPt.removeAll()
+            liveScaleXY.removeAll()
             livePositions.removeAll()
             gestureBeforeSnapshot = nil
             if !didPersist {
@@ -1675,25 +1740,60 @@ final class WMStore: ObservableObject {
             }
         }
         guard let idx = index(of: id) else { return }
-        let finalScale = liveScales[id] ?? CGFloat(windows[idx].userScale)
         let finalPos = livePositions[id] ?? windows[idx].position
 
-        if abs(Double(finalScale) - windows[idx].userScale) > 0.002 {
+        if windows[idx].kind == .tabletop {
+            let finalScale = liveScales[id] ?? CGFloat(windows[idx].userScale)
+            if abs(Double(finalScale) - windows[idx].userScale) > 0.002 {
+                if let before = gestureBeforeSnapshot {
+                    history.record(label: "Resize \(windows[idx].displayTitle)", before: before)
+                }
+                windows[idx].userScale = Double(finalScale)
+                if windows[idx].dock == nil {
+                    windows[idx].position = finalPos
+                }
+                let clusterRootId = dockMasterWindow(for: id)?.id ?? id
+                WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
+                WMLayoutEngine.resolveNonDockedOverlaps(
+                    movingClusterIds: WMLayoutEngine.collectMoveCluster(rootId: clusterRootId, in: windows),
+                    windows: &windows,
+                    globalScale: globalUIScale,
+                    mode: activeMode
+                )
+                syncHistoryFlags()
+                bumpAndPersist()
+                didPersist = true
+            }
+            return
+        }
+
+        let finalSize = liveSizesPt[id] ?? windows[idx].baseSize
+        let widthChanged = abs(Double(finalSize.width) - windows[idx].baseWidthPt) > 0.5
+        let heightChanged = abs(Double(finalSize.height) - windows[idx].baseHeightPt) > 0.5
+
+        if widthChanged || heightChanged {
             if let before = gestureBeforeSnapshot {
                 history.record(label: "Resize \(windows[idx].displayTitle)", before: before)
             }
-            let ratio = Double(finalScale) / max(windows[idx].userScale, 0.05)
-            windows[idx].userScale = Double(finalScale)
+            let heightRatio = Double(finalSize.height) / max(windows[idx].baseHeightPt, 60.0)
+            windows[idx].baseWidthPt = Double(finalSize.width)
+            windows[idx].baseHeightPt = Double(finalSize.height)
             if windows[idx].dock == nil {
                 windows[idx].position = finalPos
             }
             let clusterRootId = dockMasterWindow(for: id)?.id ?? id
-            // Smart Seam Resize (#2): optionally scale docked siblings in unison to preserve flush walls!
-            if syncDockedResize {
+            // Optional opt-in synchronized cluster height scaling when `syncDockedResize` is explicitly enabled.
+            if syncDockedResize && heightChanged {
                 let cluster = WMLayoutEngine.collectMoveCluster(rootId: clusterRootId, in: windows)
-                for i in windows.indices where i != idx && cluster.contains(windows[i].id) && !windows[i].isPositionLocked {
-                    let nextS = min(max(windows[i].userScale * ratio, Double(WMWindow.minScale)), Double(WMWindow.maxScale))
-                    windows[i].userScale = nextS
+                for i in windows.indices where i != idx
+                    && cluster.contains(windows[i].id)
+                    && !windows[i].isPositionLocked
+                    && windows[i].kind != .tabletop {
+                    let nextH = min(
+                        max(windows[i].baseHeightPt * heightRatio, Double(WMWindow.minBaseHeightPt)),
+                        Double(WMWindow.maxBaseHeightPt)
+                    )
+                    windows[i].baseHeightPt = nextH
                 }
             }
             WMLayoutEngine.resolveDockedLayout(&windows, globalScale: globalUIScale, clampMode: activeMode)
@@ -1932,9 +2032,6 @@ final class WMStore: ObservableObject {
                             migratedSnap.windows[i].baseHeightPt = Double(WMWindowKind.tabletop.defaultSizePt.height)
                             if migratedSnap.windows[i].dock == nil {
                                 migratedSnap.windows[i].position = WMWindowKind.tabletop.defaultSpawnPosition(for: .tabletop)
-                            }
-                            if case .worldPinned = migratedSnap.windows[i].presentation {
-                                migratedSnap.windows[i].presentation = .floating
                             }
                         } else if migratedSnap.windows[i].dock == nil {
                             let p = migratedSnap.windows[i].position
