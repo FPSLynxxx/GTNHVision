@@ -26,6 +26,8 @@ struct ControlPanelView: View {
                     flyNavigationSection
                 }
                 Divider().overlay(Color.white.opacity(0.14))
+                distantHorizonsSection
+                Divider().overlay(Color.white.opacity(0.14))
                 lightingSection
                 Divider().overlay(Color.white.opacity(0.14))
                 xraySection
@@ -480,7 +482,6 @@ struct ControlPanelView: View {
     }
 
     private var renderRadiusSection: some View {
-        let isFullScale = sceneManager.isImmersiveOpen && !sceneManager.isMixedTabletopMode
         let canSetAnchorHere = bridge.isConnected && sceneManager.hasLockedWorldOrigin
         let hasAnchorForCurrentDim = sceneManager.baseAnchorCoord != nil && sceneManager.baseAnchorDim == sceneManager.currentDimension
         return VStack(alignment: .leading, spacing: 10) {
@@ -584,106 +585,117 @@ struct ControlPanelView: View {
                 }
             }
             .padding(.top, 2)
-            if isFullScale {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Distant Horizons Range")
-                            .font(.caption.bold())
-                            .foregroundStyle(Color.white)
-                        Spacer()
-                        ControlDhStatsLabel()
-                    }
+        }
+    }
 
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                        ForEach(DhDistancePreset.allCases) { preset in
-                            let active = sceneManager.dhDistancePreset == preset
+    /// Always-accessible Distant Horizons LOD settings (visible in both Tabletop and 1:1 Space so users can pre-configure or tune anytime).
+    private var distantHorizonsSection: some View {
+        let isFullScale = sceneManager.isImmersiveOpen && !sceneManager.isMixedTabletopMode
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Distant Horizons Range")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.white)
+                if !isFullScale {
+                    Text("1:1 Only")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.cyan)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.cyan.opacity(0.16), in: Capsule())
+                }
+                Spacer()
+                ControlDhStatsLabel()
+            }
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                ForEach(DhDistancePreset.allCases) { preset in
+                    let active = sceneManager.dhDistancePreset == preset
+                    Button {
+                        sceneManager.dhDistancePreset = preset
+                        bridge.sendActiveCameraFocus()
+                    } label: {
+                        Text(preset.shortLabel)
+                            .font(.caption.bold())
+                            .foregroundStyle(active ? (preset == .off ? Color.white : Color.black) : Color.white)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(active ? (preset == .off ? Color.red.opacity(0.65) : Color.cyan) : Color.gray.opacity(0.32))
+                    .hoverEffect(.highlight)
+                }
+            }
+
+            if sceneManager.dhDistancePreset != .off {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("LOD Detail Quality")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.secondary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                        ForEach(DhQualityPreset.allCases) { q in
+                            let active = sceneManager.dhQualityPreset == q
+                            let activeTint: Color = q.isThermalWarningTier ? Color.orange : Color.mint
                             Button {
-                                sceneManager.dhDistancePreset = preset
+                                sceneManager.dhQualityPreset = q
                                 bridge.sendActiveCameraFocus()
                             } label: {
-                                Text(preset.shortLabel)
-                                    .font(.caption.bold())
-                                    .foregroundStyle(active ? (preset == .off ? Color.white : Color.black) : Color.white)
+                                Text(q.shortLabel)
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(active ? Color.black : Color.white)
                                     .lineLimit(1)
-                                    .fixedSize()
-                                    .frame(maxWidth: .infinity, minHeight: 38)
+                                    .minimumScaleFactor(0.85)
+                                    .frame(maxWidth: .infinity, minHeight: 36)
                             }
                             .buttonStyle(.borderedProminent)
                             .buttonBorderShape(.capsule)
-                            .tint(active ? (preset == .off ? Color.red.opacity(0.65) : Color.cyan) : Color.gray.opacity(0.32))
+                            .tint(active ? activeTint : Color.gray.opacity(0.32))
                             .hoverEffect(.highlight)
                         }
                     }
 
-                    if sceneManager.dhDistancePreset != .off {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("LOD Detail Quality")
-                                .font(.caption2.bold())
-                                .foregroundStyle(Color.secondary)
-                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                                ForEach(DhQualityPreset.allCases) { q in
-                                    let active = sceneManager.dhQualityPreset == q
-                                    let activeTint: Color = q.isThermalWarningTier ? Color.orange : Color.mint
-                                    Button {
-                                        sceneManager.dhQualityPreset = q
-                                        bridge.sendActiveCameraFocus()
-                                    } label: {
-                                        Text(q.shortLabel)
-                                            .font(.caption2.bold())
-                                            .foregroundStyle(active ? Color.black : Color.white)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.85)
-                                            .frame(maxWidth: .infinity, minHeight: 36)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .buttonBorderShape(.capsule)
-                                    .tint(active ? activeTint : Color.gray.opacity(0.32))
-                                    .hoverEffect(.highlight)
-                                }
-                            }
-
-                            if sceneManager.dhQualityPreset.isThermalWarningTier {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "flame.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(Color.orange)
-                                    Text("Uncapped 8×8 T6 pushes 6M+ tris at 9.2 km and may cause Apple Vision Pro thermal throttling (36–60 fps). Recommended: Max (16×16).")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.orange)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
-                                )
-                            }
+                    if sceneManager.dhQualityPreset.isThermalWarningTier {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "flame.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.orange)
+                            Text("Uncapped 8×8 T6 pushes 6M+ tris at 9.2 km and may cause Apple Vision Pro thermal throttling (36–60 fps). Recommended: Max (16×16).")
+                                .font(.caption2)
+                                .foregroundStyle(Color.orange)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-
-                        HStack(spacing: 8) {
-                            Text("DH Horizon Fog")
-                                .font(.caption2.bold())
-                                .foregroundStyle(Color.secondary)
-                            Spacer()
-                            Button {
-                                sceneManager.dhFogEnabled.toggle()
-                            } label: {
-                                Text(sceneManager.dhFogEnabled ? "Fog: On" : "Fog: Off")
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(sceneManager.dhFogEnabled ? Color.black : Color.white)
-                                    .padding(.horizontal, 14)
-                                    .frame(minHeight: 34)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .buttonBorderShape(.capsule)
-                            .tint(sceneManager.dhFogEnabled ? Color.cyan : Color.gray.opacity(0.32))
-                            .hoverEffect(.highlight)
-                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        )
                     }
                 }
-                .padding(.top, 4)
+
+                HStack(spacing: 8) {
+                    Text("DH Horizon Fog")
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    Button {
+                        sceneManager.dhFogEnabled.toggle()
+                    } label: {
+                        Text(sceneManager.dhFogEnabled ? "Fog: On" : "Fog: Off")
+                            .font(.caption2.bold())
+                            .foregroundStyle(sceneManager.dhFogEnabled ? Color.black : Color.white)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(sceneManager.dhFogEnabled ? Color.cyan : Color.gray.opacity(0.32))
+                    .hoverEffect(.highlight)
+                }
             }
         }
     }

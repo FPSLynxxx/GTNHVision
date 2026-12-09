@@ -1078,12 +1078,12 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(layout).toContain("chromeOutsetXMeters");
     expect(layout).toContain("chromeOutsetBottomMeters");
     expect(layout).toContain("separationGapXMeters");
-    // 6. Reliable visionOS delete/close UX (zero broken stacked `.confirmationDialog`!) & anti-occlusion raycast
+    // 6. Reliable visionOS delete/close UX (zero broken stacked `.confirmationDialog`!) & post-pass UI sort group
     expect(chrome).not.toContain(".confirmationDialog(");
     expect(hub).not.toContain(".confirmationDialog(");
     expect(hub).toContain("confirmDeletePresetId");
     expect(hub).toContain("ScrollView(.vertical)");
-    expect(rig).toContain("targetOcclusionFactor");
+    expect(rig).not.toContain("targetOcclusionFactor");
     expect(rig).toContain("ModelSortGroup(depthPass: .postPass)");
     // 7. Suggestions #2–#7 wired in Swift SpatialWM
     expect(combined).toContain("func matchDockedNeighborHeight(");
@@ -1160,11 +1160,14 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(smSwift).toContain("Spatial3DWorldTargetComponent()");
     expect(chrome).toContain(".allowsHitTesting(false)");
     expect(chrome).toContain(".layoutPriority(2)");
-    // 11. 1:1 Space escape pill (`Open Control Hub` / `Exit to Tabletop`) & title-bar anti-occlusion + reopen race fix
+    // 11. 1:1 Space escape pill (`Open Control Hub` / `Exit to Tabletop`) reopen race fix, fixed UI pose (no dynamic world-avoidance pulling) & always-visible DH settings
     expect(smSwift).toContain("func prepareControlHubReopen()");
     expect(immersiveSwift).toContain("sceneManager.prepareControlHubReopen()");
-    expect(rig).toContain("escapePillTargetOcclusion");
-    expect(rig).toContain("nominalWorld + upWorld * topOffset + rightWorld * probeOffset");
-    expect(rig).not.toContain("escapeAtt.components.set(ModelSortGroupComponent(");
+    expect(rig).not.toContain("escapePillTargetOcclusion");
+    expect(rig).toContain("att.components.set(ModelSortGroupComponent(group: uiChromeSortGroup");
+    expect(rig).toContain("escapeAtt.components.set(ModelSortGroupComponent(group: uiChromeSortGroup");
+    const cpSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ControlPanelView.swift"), "utf8");
+    expect(cpSwift).toContain("private var distantHorizonsSection: some View");
+    expect(cpSwift).toContain("distantHorizonsSection");
   });
 });

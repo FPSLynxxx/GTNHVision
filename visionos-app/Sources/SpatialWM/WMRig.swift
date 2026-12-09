@@ -52,9 +52,6 @@ final class WMRig {
     private var lastMasterStates: [String: Bool] = [:]
     private var orbitHandle: ModelEntity? = nil
     private var escapePillEntity: Entity? = nil
-    private var escapePillBasePos: SIMD3<Float> = SIMD3<Float>(0, -0.48, 0.06)
-    private var escapePillTargetOcclusion: Float = 1.0
-    private var escapePillCurrentOcclusion: Float = 1.0
 
     var isOrbitingWorkspace: Bool = false {
         didSet {
@@ -64,7 +61,7 @@ final class WMRig {
         }
     }
 
-    // Auto-sleeping spring targets (nominal un-pulled positions/scales)
+    // Auto-sleeping spring targets (windows stay strictly where placed — never dynamically pulled/scaled around world blocks!)
     private var targetPositions: [String: SIMD3<Float>] = [:]
     private var targetOrientations: [String: simd_quatf] = [:]
     private var targetScales: [String: SIMD3<Float>] = [:]
@@ -73,19 +70,7 @@ final class WMRig {
     private var initializedNodes: Set<String> = []
     private var hasActiveAnimations: Bool = false
 
-    // Real-time anti-occlusion depth-clearance state (1:1 Space: pulls windows smoothly in front of walls/machines
-    // while preserving exact apparent angular size — ZERO Early-Z penalty on the 3D Minecraft world!)
-    private var occlusionCheckAccum: Float = 0.08
-    private var lastOcclusionHeadPos: SIMD3<Float> = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
-    private var lastOcclusionWorldOffset: SIMD3<Float> = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
-    private var lastOcclusionWorldYaw: Float = Float.greatestFiniteMagnitude
-    private var lastOcclusionWorldScale: Float = Float.greatestFiniteMagnitude
-    private var lastOcclusionLayoutVersion: Int = -1
-    private var needsOcclusionSettleRecheck: Bool = false
-    private var targetOcclusionFactor: [String: Float] = [:]
-    private var currentOcclusionFactor: [String: Float] = [:]
-
-    // Post-pass sort group ONLY for 3D UI chrome handles/tethers/snap previews (never touches world Early-Z)
+    // Post-pass sort group for 3D UI attachments, chrome handles, escape pill & snap previews (never touches world Early-Z)
     private let uiChromeSortGroup = ModelSortGroup(depthPass: .postPass)
 
     private var workspaceTargetPos: SIMD3<Float>? = nil
@@ -299,23 +284,16 @@ final class WMRig {
     ) {
         syncOrbitHandle(at: orbitHandlePosition, hasVisibleWindows: !store.visibleWindows.isEmpty)
 
-        // Mount optional 1:1 Space Safety Escape Hatch pill below workspace when present.
-        // Never attach `.postPass` ModelSortGroup to a ViewAttachmentEntity: visual depth must match
-        // real hit-test depth; instead we pull it forward via anti-occlusion raycast in `stepAnimations`!
+        // Mount optional 1:1 Space Safety Escape Hatch pill below workspace when present (fixed pose, renders on top via uiChromeSortGroup).
         if let escapeAtt = attachments.entity(for: Self.escapePillAttachmentId) {
             if escapeAtt.parent !== workspaceRoot {
                 workspaceRoot.addChild(escapeAtt)
             }
-            let basePos = orbitHandlePosition + SIMD3<Float>(0, -0.075, 0.04)
-            escapePillBasePos = basePos
-            if escapePillEntity !== escapeAtt {
-                escapePillEntity = escapeAtt
-                escapePillCurrentOcclusion = 1.0
-                escapePillTargetOcclusion = 1.0
-                escapeAtt.position = basePos
-                escapeAtt.scale = SIMD3<Float>(repeating: 1.12)
-            }
+            escapePillEntity = escapeAtt
+            escapeAtt.position = orbitHandlePosition + SIMD3<Float>(0, -0.075, 0.04)
+            escapeAtt.scale = SIMD3<Float>(repeating: 1.12)
             escapeAtt.orientation = simd_quatf(angle: -0.14, axis: SIMD3<Float>(1, 0, 0))
+            escapeAtt.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 240))
             escapeAtt.isEnabled = isImmersive
         }
 
@@ -328,9 +306,6 @@ final class WMRig {
                 windowAttachments[$0.id] == nil && attachments.entity(for: $0.id) != nil
             }
             if !missingAttachment { return }
-        }
-        if handleStateChanged && store.draggingWindowId == nil && store.resizingWindowId == nil {
-            lastOcclusionLayoutVersion = -1
         }
         lastSyncedVersion = store.layoutVersion
 
@@ -405,6 +380,8 @@ final class WMRig {
                     att.position = .zero
                     att.scale = SIMD3<Float>(s * scaleXY.x, s * scaleXY.y, 1.0)
                 }
+                let sortOrder = Int32(100 + min(denseZRank(for: win.id, in: store), 90))
+                att.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: sortOrder))
                 att.isEnabled = true
                 windowAttachments[win.id] = att
             }
@@ -474,8 +451,6 @@ final class WMRig {
                 node.scale = desiredScale
                 baseNodePositions[win.id] = desiredPos
                 baseNodeScales[win.id] = desiredScale
-                currentOcclusionFactor[win.id] = 1.0
-                targetOcclusionFactor[win.id] = 1.0
                 initializedNodes.insert(win.id)
             } else {
                 let curBasePos = baseNodePositions[win.id] ?? node.position
@@ -520,8 +495,6 @@ final class WMRig {
             targetOrientations[win.id] = pose.orientation
             baseNodePositions[win.id] = finalPos
             baseNodeScales[win.id] = baseScale
-            currentOcclusionFactor[win.id] = 1.0
-            targetOcclusionFactor[win.id] = 1.0
 
             if store.liveScales[win.id] != nil || store.liveScaleXY[win.id] != nil {
                 let effScale = store.effectiveScale(for: win)
@@ -558,7 +531,6 @@ final class WMRig {
         let alpha: Float = reduceMotion ? 1.0 : (1.0 - exp(-14.0 * clampedDt))
 
         if hasActiveAnimations {
-            needsOcclusionSettleRecheck = true
             var stillMoving = false
 
             if let wsPos = workspaceTargetPos, let wsRot = workspaceTargetRot {
@@ -627,190 +599,10 @@ final class WMRig {
                 }
                 baseNodePositions[win.id] = curBasePos
                 baseNodeScales[win.id] = curBaseScale
-                if !isImmersive || headWorldPos == nil {
-                    node.position = curBasePos
-                    node.scale = curBaseScale
-                }
+                node.position = curBasePos
+                node.scale = curBaseScale
             }
             hasActiveAnimations = stillMoving
-        }
-
-        if isImmersive, !store.areAllHidden, let headPos = headWorldPos {
-            // Anti-Occlusion Always-On-Top Depth Clearance (~20 Hz raycast, 90 Hz damped pull):
-            // Detects any Minecraft wall/block/machine between your eyes and a spatial window and glides the window
-            // forward along the eye ray with matching perspective scale so it is NEVER occluded and NEVER changes apparent size!
-            occlusionCheckAccum += clampedDt
-            let curWorldYaw = sceneManager?.immersiveYawRadians ?? 0
-            let curWorldScale = sceneManager?.mixedSpaceScale ?? 1.0
-            let headMoved = simd_distance(headPos, lastOcclusionHeadPos) > 0.015
-            let worldMoved = simd_distance(worldOffset, lastOcclusionWorldOffset) > 0.05
-            let worldRotated = abs(curWorldYaw - lastOcclusionWorldYaw) > 0.015
-            let worldScaled = abs(curWorldScale - lastOcclusionWorldScale) > 0.005
-            let layoutChanged = store.layoutVersion != lastOcclusionLayoutVersion
-            if occlusionCheckAccum >= 0.08,
-               (headMoved || worldMoved || worldRotated || worldScaled || layoutChanged || needsOcclusionSettleRecheck),
-               let scene = workspaceRoot.scene {
-                occlusionCheckAccum = 0
-                lastOcclusionHeadPos = headPos
-                lastOcclusionWorldOffset = worldOffset
-                lastOcclusionWorldYaw = curWorldYaw
-                lastOcclusionWorldScale = curWorldScale
-                lastOcclusionLayoutVersion = store.layoutVersion
-                if !hasActiveAnimations {
-                    needsOcclusionSettleRecheck = false
-                }
-                for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
-                    if store.draggingWindowId == win.id
-                        || store.resizingWindowId == win.id
-                        || store.livePositions[win.id] != nil
-                        || store.liveScales[win.id] != nil
-                        || store.liveScaleXY[win.id] != nil {
-                        targetOcclusionFactor[win.id] = 1.0
-                        continue
-                    }
-                    guard let node = windowNodes[win.id], let parent = node.parent else { continue }
-                    let basePos = baseNodePositions[win.id] ?? targetPositions[win.id] ?? node.position
-                    let nominalWorld = parent.convert(position: basePos, to: nil)
-                    let toWin = nominalWorld - headPos
-                    let fullDist = simd_length(toWin)
-                    guard fullDist > 0.36 else {
-                        targetOcclusionFactor[win.id] = 1.0
-                        continue
-                    }
-
-                    // Probe center + left/right flanks + top-left/top-right title bar (`...`, `-`, `X`)
-                    // so terrain/machines poking into the top-right close cluster immediately pull the card forward!
-                    let rawRight = node.convert(direction: SIMD3<Float>(1, 0, 0), to: nil)
-                    let rightWorld = simd_length(rawRight) > 0.001 ? simd_normalize(rawRight) : SIMD3<Float>(1, 0, 0)
-                    let rawUp = node.convert(direction: SIMD3<Float>(0, 1, 0), to: nil)
-                    let upWorld = simd_length(rawUp) > 0.001 ? simd_normalize(rawUp) : SIMD3<Float>(0, 1, 0)
-                    let effScale = store.effectiveScale(for: win)
-                    let effW = Float(win.displayBaseWidthPt * effScale) / WMWindow.pointsPerMeter
-                    let effH = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter
-                    let probeOffset = min(0.20, effW * 0.38)
-                    let topOffset = max(0.04, effH * 0.42)
-                    let targets: [SIMD3<Float>] = [
-                        nominalWorld,
-                        nominalWorld + rightWorld * probeOffset,
-                        nominalWorld - rightWorld * probeOffset,
-                        nominalWorld + upWorld * topOffset + rightWorld * probeOffset,
-                        nominalWorld + upWorld * topOffset - rightWorld * probeOffset
-                    ]
-
-                    var minBlockingDist = fullDist
-                    for pt in targets {
-                        if let hit = scene.raycast(
-                            from: headPos,
-                            to: pt,
-                            query: .nearest,
-                            mask: SceneManager.worldCollisionGroup,
-                            relativeTo: nil
-                        ).first {
-                            if hit.distance > 0.04 && hit.distance < minBlockingDist {
-                                minBlockingDist = hit.distance
-                            }
-                        }
-                    }
-
-                    if minBlockingDist < fullDist - 0.04 {
-                        let safeDist = max(0.34, minBlockingDist - 0.08)
-                        targetOcclusionFactor[win.id] = min(max(safeDist / fullDist, 0.20), 1.0)
-                    } else {
-                        targetOcclusionFactor[win.id] = 1.0
-                    }
-                }
-
-                // Also anti-occlude the 1:1 Safety Escape Pill (`Open Control Hub` / `Exit to Tabletop`)
-                // so nearby Minecraft blocks never steal eye-gaze pinches in front of the pill!
-                if let pill = escapePillEntity, pill.isEnabled, let parent = pill.parent {
-                    let nominalWorld = parent.convert(position: escapePillBasePos, to: nil)
-                    let fullDist = simd_length(nominalWorld - headPos)
-                    if fullDist > 0.36 {
-                        let rawRight = pill.convert(direction: SIMD3<Float>(1, 0, 0), to: nil)
-                        let rightWorld = simd_length(rawRight) > 0.001 ? simd_normalize(rawRight) : SIMD3<Float>(1, 0, 0)
-                        let pillTargets: [SIMD3<Float>] = [
-                            nominalWorld,
-                            nominalWorld + rightWorld * 0.14,
-                            nominalWorld - rightWorld * 0.14
-                        ]
-                        var minBlocking = fullDist
-                        for pt in pillTargets {
-                            if let hit = scene.raycast(
-                                from: headPos,
-                                to: pt,
-                                query: .nearest,
-                                mask: SceneManager.worldCollisionGroup,
-                                relativeTo: nil
-                            ).first {
-                                if hit.distance > 0.04 && hit.distance < minBlocking {
-                                    minBlocking = hit.distance
-                                }
-                            }
-                        }
-                        if minBlocking < fullDist - 0.04 {
-                            let safeDist = max(0.34, minBlocking - 0.08)
-                            escapePillTargetOcclusion = min(max(safeDist / fullDist, 0.20), 1.0)
-                        } else {
-                            escapePillTargetOcclusion = 1.0
-                        }
-                    } else {
-                        escapePillTargetOcclusion = 1.0
-                    }
-                }
-            }
-
-            let occAlpha: Float = reduceMotion ? 1.0 : (1.0 - exp(-16.0 * clampedDt))
-            for win in store.windows where win.isVisibleInSpace && win.kind != .tabletop {
-                if store.draggingWindowId == win.id
-                    || store.resizingWindowId == win.id
-                    || store.livePositions[win.id] != nil
-                    || store.liveScales[win.id] != nil {
-                    continue
-                }
-                guard let node = windowNodes[win.id], let parent = node.parent else { continue }
-                let tgtF = targetOcclusionFactor[win.id] ?? 1.0
-                let prevF = currentOcclusionFactor[win.id] ?? 1.0
-                let basePos = baseNodePositions[win.id] ?? targetPositions[win.id] ?? node.position
-                let baseScale = baseNodeScales[win.id] ?? targetScales[win.id] ?? SIMD3<Float>(repeating: 1.0)
-                if prevF >= 0.999 && tgtF >= 0.999
-                    && simd_distance(node.position, basePos) < 0.0004
-                    && simd_distance(node.scale, baseScale) < 0.0004 {
-                    continue
-                }
-                let curF = abs(tgtF - prevF) < 0.002 ? tgtF : (prevF + (tgtF - prevF) * occAlpha)
-                currentOcclusionFactor[win.id] = curF
-
-                if curF < 0.999 {
-                    let nominalWorld = parent.convert(position: basePos, to: nil)
-                    let pulledWorld = headPos + (nominalWorld - headPos) * curF
-                    node.position = parent.convert(position: pulledWorld, from: nil)
-                    node.scale = baseScale * curF
-                } else {
-                    node.position = basePos
-                    node.scale = baseScale
-                }
-            }
-
-            if let pill = escapePillEntity, pill.isEnabled, let parent = pill.parent {
-                let tgtF = escapePillTargetOcclusion
-                let prevF = escapePillCurrentOcclusion
-                let basePillScale = SIMD3<Float>(repeating: 1.12)
-                if !(prevF >= 0.999 && tgtF >= 0.999
-                     && simd_distance(pill.position, escapePillBasePos) < 0.0004
-                     && simd_distance(pill.scale, basePillScale) < 0.0004) {
-                    let curF = abs(tgtF - prevF) < 0.002 ? tgtF : (prevF + (tgtF - prevF) * occAlpha)
-                    escapePillCurrentOcclusion = curF
-                    if curF < 0.999 {
-                        let nominalWorld = parent.convert(position: escapePillBasePos, to: nil)
-                        let pulledWorld = headPos + (nominalWorld - headPos) * curF
-                        pill.position = parent.convert(position: pulledWorld, from: nil)
-                        pill.scale = basePillScale * curF
-                    } else {
-                        pill.position = escapePillBasePos
-                        pill.scale = basePillScale
-                    }
-                }
-            }
         }
     }
 
@@ -821,15 +613,11 @@ final class WMRig {
         targetScales.removeAll()
         baseNodePositions.removeAll()
         baseNodeScales.removeAll()
-        targetOcclusionFactor.removeAll()
-        currentOcclusionFactor.removeAll()
         lastMasterStates.removeAll()
         initializedNodes.removeAll()
         orbitHandle?.removeFromParent()
         orbitHandle = nil
         escapePillEntity = nil
-        escapePillCurrentOcclusion = 1.0
-        escapePillTargetOcclusion = 1.0
         tabletopOffsetCompensator.removeFromParent()
         tabletopStageHost.removeFromParent()
         snapSeamEntity.isEnabled = false
@@ -844,13 +632,6 @@ final class WMRig {
         lastDraggingId = nil
         lastResizingId = nil
         isOrbitingWorkspace = false
-        occlusionCheckAccum = 0.08
-        lastOcclusionHeadPos = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
-        lastOcclusionWorldOffset = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
-        lastOcclusionWorldYaw = Float.greatestFiniteMagnitude
-        lastOcclusionWorldScale = Float.greatestFiniteMagnitude
-        lastOcclusionLayoutVersion = -1
-        needsOcclusionSettleRecheck = false
         lastSyncedVersion = -1
         hasActiveAnimations = false
     }
@@ -1054,8 +835,6 @@ final class WMRig {
         targetScales.removeValue(forKey: id)
         baseNodePositions.removeValue(forKey: id)
         baseNodeScales.removeValue(forKey: id)
-        targetOcclusionFactor.removeValue(forKey: id)
-        currentOcclusionFactor.removeValue(forKey: id)
         initializedNodes.remove(id)
     }
 }
