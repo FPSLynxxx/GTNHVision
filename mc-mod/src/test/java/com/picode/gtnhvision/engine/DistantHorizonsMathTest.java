@@ -12,22 +12,23 @@ public class DistantHorizonsMathTest {
 
     @Test
     public void testResolveGridResAcrossAllFourQualityTiersAndSixLodTiers() {
-        // Quality 0 (Fast): 64 for T1-2, 32 for T3-6
+        // Quality 0 (Fast): 64 for T1, 32 for T2-6
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(1, 0));
-        assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(2, 0));
+        assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(2, 0));
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(3, 0));
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(6, 0));
 
-        // Quality 1 (Ultra): 64 T1, 128 T2-3, 64 T4-6
+        // Quality 1 (Ultra / Balanced Default): native 64x64 DH sections across T1-6 (zero T2 forest explosion!)
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(1, 1));
-        assertEquals(128, DistantHorizonsLodEngine.resolveGridResForTest(2, 1));
-        assertEquals(128, DistantHorizonsLodEngine.resolveGridResForTest(3, 1));
+        assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(2, 1));
+        assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(3, 1));
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(4, 1));
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(6, 1));
 
-        // Quality 2 (Max Capped): 64 T1, 128 T2-6
+        // Quality 2 (Max Capped): 64 T1-2, 128 T3-6
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(1, 2));
-        assertEquals(128, DistantHorizonsLodEngine.resolveGridResForTest(2, 2));
+        assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(2, 2));
+        assertEquals(128, DistantHorizonsLodEngine.resolveGridResForTest(3, 2));
         assertEquals(128, DistantHorizonsLodEngine.resolveGridResForTest(6, 2));
 
         // Quality 3 (Extreme <=8x8): 64 T1, 128 T2-5, 256 T6

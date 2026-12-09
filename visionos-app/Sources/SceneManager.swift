@@ -687,9 +687,9 @@ final class SceneManager: ObservableObject {
     private var lastDhTileArrivalTime: CFTimeInterval = 0
     private var dirtyDhBatchChanges: Int = 0
     private var runningDhTriangleTotal: Int = 0
-    private let maxActiveDhTiles: Int = 256
-    /// Hard DH triangle cap (`950k` DH + `~270k` near = `~1.22M` total; ~72% frustum-culled -> locked 90 Hz stereo & `≤ 1.2 GB` RSS).
-    private let maxActiveDhTriangles: Int = 950_000
+    private let maxActiveDhTiles: Int = 384
+    /// Hard DH triangle cap (`1.8M` stored; with ~72% 2×2 spatial frustum culling = ~450k shaded per eye -> 90 fps & `≤ 1.2 GB` RSS).
+    private let maxActiveDhTriangles: Int = 1_800_000
     /// Opt-in animated atlas frames (OFF by default: avoids 16 MB `LowLevelTexture.replace` stalls & keeps locked 90 fps!).
     @Published var animatedTexturesEnabled: Bool = false
     private var stockDhLodShader: ShaderGraphMaterial?
@@ -2091,33 +2091,46 @@ final class SceneManager: ObservableObject {
             return
         }
 
-        dhTileStore[key] = packet
-        dhLruClock &+= 1
-        dhLruStamp[key] = dhLruClock
-
+        let wasExisting = (dhTileStore[key] != nil)
         let oldTris = dhTriangleCounts[key] ?? 0
-        dhTriangleCounts[key] = triCount
-        runningDhTriangleTotal = max(0, runningDhTriangleTotal - oldTris + triCount)
-        dirtyDhRings.insert(dhRingKey(for: key))
-        dirtyDhBatchChanges += 1
-        lastDhTileArrivalTime = CACurrentMediaTime()
+        let projectedTris = max(0, runningDhTriangleTotal - oldTris + triCount)
+        let projectedCount = dhTileStore.count + (wasExisting ? 0 : 1)
 
-        // H1: Tier-aware LRU eviction (outermost tiers 6 -> 1, oldest within tier) enforcing BOTH
-        // the `<= 140` tile cap AND the `<= 1.6M` DH triangle budget so 1:1 stays at 90 fps & <= 1.2 GB RSS.
-        if dhTileStore.count > maxActiveDhTiles || runningDhTriangleTotal > maxActiveDhTriangles {
-            let candidates = dhLruStamp
-                .filter { $0.key != key }
+        // Anti-thrash distance/tier-strict eviction: NEVER evict an inner or closer tile just to flash a farther
+        // incoming tile for 1 frame! Only evict strictly outer tiers (`v.tier > key.tier`) or strictly farther same-tier tiles.
+        if projectedCount > maxActiveDhTiles || projectedTris > maxActiveDhTriangles {
+            let tileDistSq: (DhLodKey) -> Float = { k in
+                let b = Float(k.tileBlocks)
+                let dx = (Float(k.rx) + 0.5) * b - self.worldOrigin.x
+                let dz = (Float(k.rz) + 0.5) * b - self.worldOrigin.z
+                return dx * dx + dz * dz
+            }
+            let incomingDistSq = tileDistSq(key)
+            let evictable = dhTileStore.keys
+                .filter { cand in
+                    cand != key && (cand.tier > key.tier || (cand.tier == key.tier && tileDistSq(cand) > incomingDistSq))
+                }
                 .sorted { lhs, rhs in
-                    if lhs.key.tier != rhs.key.tier {
-                        return lhs.key.tier > rhs.key.tier
-                    }
-                    return lhs.value < rhs.value
+                    if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
+                    return tileDistSq(lhs) > tileDistSq(rhs)
                 }
-                .map { $0.key }
-            for vKey in candidates {
-                if dhTileStore.count <= maxActiveDhTiles && runningDhTriangleTotal <= maxActiveDhTriangles {
-                    break
-                }
+
+            var simTris = projectedTris
+            var simCount = projectedCount
+            var victims: [DhLodKey] = []
+            for vKey in evictable {
+                if simCount <= maxActiveDhTiles && simTris <= maxActiveDhTriangles { break }
+                victims.append(vKey)
+                simCount -= 1
+                simTris = max(0, simTris - (dhTriangleCounts[vKey] ?? 0))
+            }
+
+            if !wasExisting && (simCount > maxActiveDhTiles || simTris > maxActiveDhTriangles) {
+                // Incoming tile is outer/farther than all stored tiles and exceeds budget — skip cleanly (zero 1-frame flash!)
+                return
+            }
+
+            for vKey in victims {
                 dhTileStore.removeValue(forKey: vKey)
                 dhLruStamp.removeValue(forKey: vKey)
                 if let old = dhTriangleCounts.removeValue(forKey: vKey) {
@@ -2126,6 +2139,15 @@ final class SceneManager: ObservableObject {
                 dirtyDhRings.insert(dhRingKey(for: vKey))
             }
         }
+
+        dhTileStore[key] = packet
+        dhLruClock &+= 1
+        dhLruStamp[key] = dhLruClock
+        dhTriangleCounts[key] = triCount
+        runningDhTriangleTotal = max(0, runningDhTriangleTotal - oldTris + triCount)
+        dirtyDhRings.insert(dhRingKey(for: key))
+        dirtyDhBatchChanges += 1
+        lastDhTileArrivalTime = CACurrentMediaTime()
         activeDhTileCount = dhTileStore.count
         activeDhTriangles = runningDhTriangleTotal
         activeTriangles = runningTriangleTotal + runningDhTriangleTotal

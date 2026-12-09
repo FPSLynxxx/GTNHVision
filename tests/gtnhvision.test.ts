@@ -1136,7 +1136,8 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(hub).toContain("claimControlHubInstance(");
 
     const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
-    expect(smSwift).toContain("maxActiveDhTriangles: Int = 950_000");
+    expect(smSwift).toContain("maxActiveDhTriangles: Int = 1_800_000");
+    expect(smSwift).toContain("maxActiveDhTiles: Int = 384");
     expect(smSwift).toContain("private static func floorDiv(");
     expect(smSwift).toContain("if tier >= 3, let far = stockDhLodFarShader");
     expect(smSwift).toContain("func claimControlHubInstance(");

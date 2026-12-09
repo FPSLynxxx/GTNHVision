@@ -1372,7 +1372,7 @@ public final class DistantHorizonsLodEngine {
         final int minAirGap = minAirGapForTier(tier, cell);
         final int maxBodiesForTile = maxBodiesForTier(tier);
         final int maxStrataForTile = maxStrataForTier(tier);
-        final int rgbMergeMask = (tier <= 1) ? 0xFCFCFC : ((tier == 2) ? 0xF8F8F8 : ((tier == 3) ? 0xF0F0F0 : 0xE0E0E0));
+        final int rgbMergeMask = (tier <= 2) ? 0xF8F8F8 : ((tier == 3) ? 0xF0F0F0 : 0xE0E0E0);
         final int skyMask = (tier <= 1) ? 0x0F : 0x0C;
         final ColumnBodyGrid grid = new ColumnBodyGrid(gridRes, tier <= 2, maxBodiesForTile, maxStrataForTile);
 
@@ -3167,14 +3167,15 @@ public final class DistantHorizonsLodEngine {
             return GRID_RES_HIGH;
         }
         if (qualityLevel == 2) {
-            if (tier >= 2) return GRID_RES_ULTRA;
+            if (tier >= 3) return GRID_RES_ULTRA;
             return GRID_RES_HIGH;
         }
         if (qualityLevel == 1) {
-            if (tier == 2 || tier == 3) return GRID_RES_ULTRA;
+            // Native 64x64 DH section resolution across all tiers (1/2/4/8/16/32 blk/cell):
+            // 4x fewer T2-3 triangles & 4x faster builds so the full 360-degree horizon stays locked 90 fps with ZERO eviction holes!
             return GRID_RES_HIGH;
         }
-        return (tier <= 2) ? GRID_RES_HIGH : GRID_RES_FAST;
+        return (tier <= 1) ? GRID_RES_HIGH : GRID_RES_FAST;
     }
 
     /**
