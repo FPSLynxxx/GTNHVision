@@ -950,11 +950,7 @@ public final class DistantHorizonsLodEngine {
                     final int rx = (int) peek[1];
                     final int rz = (int) peek[2];
                     final long cutSig = peek[4];
-                    final int requestedGridRes = (int) peek[6];
-                    final int innerTris = (tier >= 3 && qualityLevel <= 2) ? sumCachedInnerTierTris(dim, tier) : 0;
-                    final int tileGridRes = (nextPass == 0 && requestedGridRes <= GRID_RES_FAST)
-                            ? requestedGridRes
-                            : Math.min(requestedGridRes, resolveAdaptiveGridRes(tier, qualityLevel, innerTris));
+                    final int tileGridRes = (int) peek[6];
                     final long key = packTileKey(dim, tier, rx, rz);
                     final int innerMinX = (tier == 2) ? t1MinX : (tier == 3 ? t2MinX : (tier == 4 ? t3MinX : (tier == 5 ? t4MinX : (tier == 6 ? t5MinX : Integer.MAX_VALUE))));
                     final int innerMaxX = (tier == 2) ? t1MaxX : (tier == 3 ? t2MaxX : (tier == 4 ? t3MaxX : (tier == 5 ? t4MaxX : (tier == 6 ? t5MaxX : Integer.MIN_VALUE))));
@@ -1105,8 +1101,7 @@ public final class DistantHorizonsLodEngine {
             LanWebSocketServer wsServer) {
         int maxDistSq = radius * radius + 2;
         int tileBlocks = 64 << (tier - 1);
-        int innerTris = (tier >= 3 && qualityLevel <= 2) ? sumCachedInnerTierTris(dim, tier) : 0;
-        int targetRes = resolveAdaptiveGridRes(tier, qualityLevel, innerTris);
+        int targetRes = resolveGridRes(tier, qualityLevel);
         for (int drx = -radius; drx <= radius; drx++) {
             for (int drz = -radius; drz <= radius; drz++) {
                 int d2 = drx * drx + drz * drz;
@@ -3192,10 +3187,11 @@ public final class DistantHorizonsLodEngine {
     }
 
     /**
-     * Smooth distance-progressive per-tier grid resolution so ALL ~8 km (Tiers 1..6) ALWAYS fit with zero dropped chunks:
-     * - `0` Fast:           T1-3 = 32x32 (2/4/8 blk), T4-6 = 16x16 (32/64/128 blk)
-     * - `1` Ultra (90fps):  T1 = 64x64 (1 blk), T2-4 = 32x32 (4/8/16 blk), T5-6 = 16x16 (64/128 blk)
-     * - `2` Max:            T1-3 = 64x64 (1/2/4 blk), T4-5 = 32x32 (16/32 blk), T6 = 16x16 (128 blk)
+     * Per-tier grid resolution across all 4 DH LOD quality modes (ZERO distance-based throttling — Vision Pro's
+     * 3D head-pose FoV frustum culler handles GPU budget by culling everything behind/outside the user's FoV!):
+     * - `0` Fast:           T1-6 = 32x32 (2/4/8/16/32/64 blk)
+     * - `1` Ultra (90fps):  T1 = 64x64 (1 blk), T2-6 = 32x32 (4/8/16/32/64 blk)
+     * - `2` Max:            T1-6 = 64x64 (1/2/4/8/16/32 blk — full native DH resolution across all ~8 km!)
      * - `3` Extreme <=8x8:  Uncapped warning tier! T1 = 64, T2-5 = 128, T6 = 256 (<= 8x8 blocks even at 9.2 km!)
      */
     private static int resolveGridRes(int tier, int qualityLevel) {
@@ -3205,51 +3201,12 @@ public final class DistantHorizonsLodEngine {
             return GRID_RES_HIGH;
         }
         if (qualityLevel == 2) {
-            if (tier <= 3) return GRID_RES_HIGH;
-            if (tier <= 5) return GRID_RES_FAST;
-            return GRID_RES_COARSE;
+            return GRID_RES_HIGH;
         }
         if (qualityLevel == 1) {
-            if (tier <= 1) return GRID_RES_HIGH;
-            if (tier <= 4) return GRID_RES_FAST;
-            return GRID_RES_COARSE;
+            return (tier <= 1) ? GRID_RES_HIGH : GRID_RES_FAST;
         }
-        return (tier <= 3) ? GRID_RES_FAST : GRID_RES_COARSE;
-    }
-
-    /**
-     * Smooth adaptive LOD step-down when dense biomes push inner-ring triangles above a preset's soft 90fps budget:
-     * instead of dropping chunks at a hard cap, outer rings (`tier >= 3`) step down one resolution notch (`64->32->16`)
-     * so 100% of the ~8 km horizon ALWAYS renders seamlessly.
-     */
-    private static int resolveAdaptiveGridRes(int tier, int qualityLevel, int accumulatedInnerTris) {
-        int base = resolveGridRes(tier, qualityLevel);
-        if (qualityLevel >= 3 || tier < 3) {
-            return base;
-        }
-        final int softBudget = (qualityLevel == 0) ? 750_000 : ((qualityLevel == 1) ? 1_350_000 : 2_400_000);
-        if (accumulatedInnerTris <= softBudget) {
-            return base;
-        }
-        if (base >= GRID_RES_HIGH) {
-            return (accumulatedInnerTris > softBudget * 2 && tier >= 4) ? GRID_RES_COARSE : GRID_RES_FAST;
-        }
-        if (base >= GRID_RES_FAST && tier >= 4) {
-            return GRID_RES_COARSE;
-        }
-        return base;
-    }
-
-    private int sumCachedInnerTierTris(int dim, int exclusiveUpperTier) {
-        int sum = 0;
-        for (Map.Entry<Long, int[]> e : emittedTileCoords.entrySet()) {
-            int[] c = e.getValue();
-            if (c[0] == dim && c[1] < exclusiveUpperTier) {
-                Integer t = emittedTileTris.get(e.getKey());
-                if (t != null) sum += t.intValue();
-            }
-        }
-        return sum;
+        return GRID_RES_FAST;
     }
 
     /** World-space squared horizontal distance from a DH tile's center to `(px, pz)` for true radial nearest-first replay. */
@@ -4002,10 +3959,6 @@ public final class DistantHorizonsLodEngine {
     // Package-private pure math test seams (keeps production private signatures intact)
     static int resolveGridResForTest(int tier, int qualityLevel) {
         return resolveGridRes(tier, qualityLevel);
-    }
-
-    static int resolveAdaptiveGridResForTest(int tier, int qualityLevel, int accumulatedInnerTris) {
-        return resolveAdaptiveGridRes(tier, qualityLevel, accumulatedInnerTris);
     }
 
     static int maxTierForRangeLevelForTest(int rangeLevel) {

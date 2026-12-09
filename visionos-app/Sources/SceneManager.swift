@@ -673,12 +673,74 @@ final class SceneManager: ObservableObject {
     private let layerEuPowerRoot = Entity()
     private let layerGtPipeRoot = Entity()
     private let layerAe2Root = Entity()
+    /// Exact 5-plane 3D head-pose FoV frustum (in `worldRoot` local space) used to cull near subchunks and
+    /// `2×2` DH spatial buckets that lie strictly behind or outside the user's stereo view (`~136°×124°` wide cone
+    /// with 16m back & 12m lateral safety pads so fast head turns NEVER show peripheral pop-in!).
+    struct FovFrustum {
+        let n0: SIMD3<Float>; let d0: Float // Behind/near plane
+        let n1: SIMD3<Float>; let d1: Float // Right plane
+        let n2: SIMD3<Float>; let d2: Float // Left plane
+        let n3: SIMD3<Float>; let d3: Float // Top plane
+        let n4: SIMD3<Float>; let d4: Float // Bottom plane
+
+        static func make(
+            camLocal: SIMD3<Float>,
+            fwdLocal: SIMD3<Float>,
+            rightLocal: SIMD3<Float>,
+            upLocal: SIMD3<Float>,
+            halfHorizDegrees: Float = 68.0,
+            halfVertDegrees: Float = 62.0,
+            nearBackMargin: Float = 16.0,
+            sidePad: Float = 12.0
+        ) -> FovFrustum {
+            let tanH = tan(halfHorizDegrees * (.pi / 180.0))
+            let tanV = tan(halfVertDegrees * (.pi / 180.0))
+            let n0 = fwdLocal
+            let d0 = simd_dot(n0, camLocal) - nearBackMargin
+
+            let rawR = tanH * fwdLocal - rightLocal
+            let n1 = simd_length(rawR) > 0.001 ? simd_normalize(rawR) : fwdLocal
+            let d1 = simd_dot(n1, camLocal) - sidePad
+
+            let rawL = tanH * fwdLocal + rightLocal
+            let n2 = simd_length(rawL) > 0.001 ? simd_normalize(rawL) : fwdLocal
+            let d2 = simd_dot(n2, camLocal) - sidePad
+
+            let rawT = tanV * fwdLocal - upLocal
+            let n3 = simd_length(rawT) > 0.001 ? simd_normalize(rawT) : fwdLocal
+            let d3 = simd_dot(n3, camLocal) - sidePad
+
+            let rawB = tanV * fwdLocal + upLocal
+            let n4 = simd_length(rawB) > 0.001 ? simd_normalize(rawB) : fwdLocal
+            let d4 = simd_dot(n4, camLocal) - sidePad
+
+            return FovFrustum(n0: n0, d0: d0, n1: n1, d1: d1, n2: n2, d2: d2, n3: n3, d3: d3, n4: n4, d4: d4)
+        }
+
+        @inline(__always)
+        func intersects(minP: SIMD3<Float>, maxP: SIMD3<Float>) -> Bool {
+            if n0.x * (n0.x >= 0 ? maxP.x : minP.x) + n0.y * (n0.y >= 0 ? maxP.y : minP.y) + n0.z * (n0.z >= 0 ? maxP.z : minP.z) < d0 { return false }
+            if n1.x * (n1.x >= 0 ? maxP.x : minP.x) + n1.y * (n1.y >= 0 ? maxP.y : minP.y) + n1.z * (n1.z >= 0 ? maxP.z : minP.z) < d1 { return false }
+            if n2.x * (n2.x >= 0 ? maxP.x : minP.x) + n2.y * (n2.y >= 0 ? maxP.y : minP.y) + n2.z * (n2.z >= 0 ? maxP.z : minP.z) < d2 { return false }
+            if n3.x * (n3.x >= 0 ? maxP.x : minP.x) + n3.y * (n3.y >= 0 ? maxP.y : minP.y) + n3.z * (n3.z >= 0 ? maxP.z : minP.z) < d3 { return false }
+            if n4.x * (n4.x >= 0 ? maxP.x : minP.x) + n4.y * (n4.y >= 0 ? maxP.y : minP.y) + n4.z * (n4.z >= 0 ? maxP.z : minP.z) < d4 { return false }
+            return true
+        }
+    }
+
     /// Phase 3 Distant Horizons concentric LOD root (enabled ONLY in 1:1 `ImmersiveSpace`, disabled in Tabletop!).
-    /// Tier 1 buckets into `2×2`-tile spatial cells and Tiers 2-6 into `4×4` cells (~29 draw calls total, keeping
-    /// total scene meshes safely under RealityKit's ~400 draw-call cliff while preserving hardware frustum culling).
+    /// All Tiers 1-6 bucket into fine `2×2`-tile spatial cells so 3D Head-Pose FoV culling cleanly disables ~60-65%
+    /// of buckets outside/behind the user (~25-35 active DH draw calls) with ZERO distance-based limiting!
     private let dhLodRoot = Entity()
     private var dhRingEntities: [DhRingKey: ModelEntity] = [:]
     private var dhRingBuiltOrigin: [DhRingKey: SIMD3<Float>] = [:]
+    private var dhRingLocalBounds: [DhRingKey: BoundingBox] = [:]
+    private var dhRingTriCounts: [DhRingKey: Int] = [:]
+    private var isFovCullingActive: Bool = false
+    private var fovCullingNeedsRefresh: Bool = false
+    private var lastFovCamLocal: SIMD3<Float> = .zero
+    private var lastFovFwdLocal: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
+    private var lastFovFrustum: FovFrustum? = nil
     private var dhTileStore: [DhLodKey: DhLodTilePacket] = [:]
     private var dhTriangleCounts: [DhLodKey: Int] = [:]
     private var dhLruClock: UInt64 = 0
@@ -688,9 +750,9 @@ final class SceneManager: ObservableObject {
     private var dirtyDhBatchChanges: Int = 0
     private var runningDhTriangleTotal: Int = 0
     private let maxActiveDhTiles: Int = 1024
-    /// Safety jetsam guard (`8M` DH tris ≈ ~430 MB GPU buffers) — never silently drops chunks on Ultra/Max/8×8;
-    /// users control actual density directly via Range + LOD Quality presets in Settings!
-    private let maxActiveDhTriangles: Int = 8_000_000
+    /// Pure visionOS jetsam safety guard (`16M` stored DH tris) — never limits 8 km Max or 8×8;
+    /// real-time 3D Head-Pose FoV frustum culling keeps active GPU draw calls & triangles in front of your eyes!
+    private let maxActiveDhTriangles: Int = 16_000_000
     /// Opt-in animated atlas frames (OFF by default: avoids 16 MB `LowLevelTexture.replace` stalls & keeps locked 90 fps!).
     @Published var animatedTexturesEnabled: Bool = false
     private var stockDhLodShader: ShaderGraphMaterial?
@@ -1447,12 +1509,16 @@ final class SceneManager: ObservableObject {
         }
         if removed {
             recomputeCachedWorldBounds()
-            activeEntitiesCount = entities.count + dhRingEntities.count
-            activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+            fovCullingNeedsRefresh = true
+            if !isFovCullingActive {
+                activeEntitiesCount = entities.count + dhRingEntities.count
+                activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+            }
         }
     }
 
     func attachToDiorama() {
+        disableFovCulling()
         let reparented = (worldRoot.parent !== dioramaContainer)
         if reparented {
             dioramaContainer.addChild(worldRoot)
@@ -1484,6 +1550,7 @@ final class SceneManager: ObservableObject {
             applyYCutaway()
             rebindMaterialsOnLoadedEntities()
         }
+        fovCullingNeedsRefresh = true
         refreshInteractiveColliders(inImmersive: true)
     }
 
@@ -2028,7 +2095,7 @@ final class SceneManager: ObservableObject {
     /// Radial distance score for a DH spatial bucket relative to `focus`, softly biased toward the user's current gaze.
     private static func dhRingPriorityScore(_ rk: DhRingKey, focus: SIMD3<Float>, lookXZ: SIMD2<Float>) -> Float {
         let tileBlocks = Float(64 << max(0, Int(rk.tier) - 1))
-        let span: Float = (rk.tier <= 1) ? 2.0 : 4.0
+        let span: Float = 2.0
         let cellSpan = tileBlocks * span
         let cx = (Float(rk.qx) + 0.5) * cellSpan
         let cz = (Float(rk.qz) + 0.5) * cellSpan
@@ -2043,15 +2110,133 @@ final class SceneManager: ObservableObject {
     }
 
     private func dhRingKey(for key: DhLodKey) -> DhRingKey {
-        // World-space spatial cell bucketing tuned to stay <= 35 DH draw calls even at full 8 km (T1-T6):
-        // - Tier 1: `2×2`-tile cells (~9 buckets, tightest frustum culling on densest near ring)
-        // - Tiers 2-6: `4×4`-tile cells (~4 buckets/tier -> ~29 DH draw calls total vs 96 before, keeping total meshes < 370!)
-        let span: Int32 = (key.tier <= 1) ? 2 : 4
+        // Uniform `2×2`-tile spatial buckets across ALL tiers T1-T6: paired with 3D Head-Pose FoV frustum culling,
+        // ~60-65% of buckets behind/outside your FoV stay disabled (`isEnabled = false`), keeping only ~25-35 active DH draw calls!
+        let span: Int32 = 2
         return DhRingKey(
             tier: key.tier,
             qx: Self.floorDiv(key.rx, span),
             qz: Self.floorDiv(key.rz, span)
         )
+    }
+
+    /// Real-time 3D Head-Pose FoV frustum culler (1:1 `ImmersiveSpace` only): disables near subchunks and `2×2` DH
+    /// spatial buckets strictly behind or outside the user's view (`136°×124°` cone + generous margins), cutting
+    /// active RealityKit draw calls & submitted GPU triangles by ~60-65% with ZERO distance culling or pop-in!
+    func updateFovCulling(
+        headPos: SIMD3<Float>,
+        headForward3D: SIMD3<Float>,
+        headRight3D: SIMD3<Float>,
+        headUp3D: SIMD3<Float>
+    ) {
+        let wantFov = isImmersiveOpen && !isMixedTabletopMode && mixedSpaceScale >= Self.mixedTabletopScaleThreshold
+        if !wantFov {
+            if isFovCullingActive {
+                disableFovCulling()
+            }
+            return
+        }
+
+        let invRot = simd_quatf(angle: -immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0))
+        let invScale = 1.0 / max(mixedSpaceScale, 0.001)
+        let camLocal = invRot.act((headPos - immersiveFlyOffset) * invScale)
+        let rawFwd = invRot.act(headForward3D)
+        let rawRight = invRot.act(headRight3D)
+        let rawUp = invRot.act(headUp3D)
+        guard simd_length(rawFwd) > 0.001,
+              simd_length(rawRight) > 0.001,
+              simd_length(rawUp) > 0.001 else {
+            return
+        }
+        let fwdLocal = simd_normalize(rawFwd)
+        let rightLocal = simd_normalize(rawRight)
+        let upLocal = simd_normalize(rawUp)
+
+        if isFovCullingActive
+            && !fovCullingNeedsRefresh
+            && simd_dot(fwdLocal, lastFovFwdLocal) >= 0.9996
+            && simd_distance_squared(camLocal, lastFovCamLocal) <= 0.25 {
+            return
+        }
+
+        let frustum = FovFrustum.make(
+            camLocal: camLocal,
+            fwdLocal: fwdLocal,
+            rightLocal: rightLocal,
+            upLocal: upLocal
+        )
+        isFovCullingActive = true
+        fovCullingNeedsRefresh = false
+        lastFovCamLocal = camLocal
+        lastFovFwdLocal = fwdLocal
+        lastFovFrustum = frustum
+
+        let minY = effectiveMinSubchunkY
+        let maxY = maxSubchunkY
+        var visibleMeshes = 0
+        var visibleTris = 0
+
+        for (key, entity) in entities {
+            let yOk = Int(key.cy) >= minY && Int(key.cy) <= maxY
+            let visible: Bool
+            if !yOk {
+                visible = false
+            } else if let lb = chunkLocalBounds[key] {
+                let p = entity.position
+                visible = frustum.intersects(minP: p + lb.min, maxP: p + lb.max)
+            } else {
+                let p = entity.position
+                visible = frustum.intersects(minP: p, maxP: p + SIMD3<Float>(16, 16, 16))
+            }
+            if entity.isEnabled != visible {
+                entity.isEnabled = visible
+            }
+            if visible {
+                visibleMeshes += 1
+                visibleTris += (triangleCounts[key] ?? 0)
+            }
+        }
+
+        for (ringKey, entity) in dhRingEntities {
+            let visible: Bool
+            if let lb = dhRingLocalBounds[ringKey] {
+                let p = entity.position
+                visible = frustum.intersects(minP: p + lb.min, maxP: p + lb.max)
+            } else {
+                visible = true
+            }
+            if entity.isEnabled != visible {
+                entity.isEnabled = visible
+            }
+            if visible {
+                visibleMeshes += 1
+                visibleTris += (dhRingTriCounts[ringKey] ?? 0)
+            }
+        }
+
+        activeEntitiesCount = visibleMeshes
+        activeTriangles = visibleTris
+    }
+
+    func disableFovCulling() {
+        isFovCullingActive = false
+        fovCullingNeedsRefresh = false
+        lastFovFrustum = nil
+        let minY = effectiveMinSubchunkY
+        let maxY = maxSubchunkY
+        for (key, entity) in entities {
+            let yOk = Int(key.cy) >= minY && Int(key.cy) <= maxY
+            if entity.isEnabled != yOk {
+                entity.isEnabled = yOk
+            }
+        }
+        for (_, entity) in dhRingEntities {
+            if !entity.isEnabled {
+                entity.isEnabled = true
+            }
+        }
+        activeEntitiesCount = entities.count + dhRingEntities.count
+        activeTriangles = runningTriangleTotal + runningDhTriangleTotal
     }
 
     private func dhMaterial(forTier tier: UInt8) -> RealityKit.Material {
@@ -2091,7 +2276,10 @@ final class SceneManager: ObservableObject {
         dhRingEntities.removeAll()
         dhRingPool?.removeAll()
         dhRingBuiltOrigin.removeAll()
+        dhRingLocalBounds.removeAll()
+        dhRingTriCounts.removeAll()
         dhTileStore.removeAll()
+        fovCullingNeedsRefresh = true
         dhTriangleCounts.removeAll()
         dhLruStamp.removeAll()
         runningDhTriangleTotal = 0
@@ -2654,7 +2842,7 @@ final class SceneManager: ObservableObject {
 
             // Pack 24-byte DH quadrant ring buffers & UInt16/UInt32 indices IN PARALLEL off the main thread, then fast-memcpy!
             let snapOrigin = self.worldOrigin
-            var prebuiltDhRings: [DhRingKey: (isEmpty: Bool, mesh: MeshResource?)] = [:]
+            var prebuiltDhRings: [DhRingKey: (isEmpty: Bool, mesh: MeshResource?, bounds: BoundingBox?, triCount: Int)] = [:]
             if !ringsToRebuild.isEmpty && dhGen == self.dhGeneration && self.shouldEnableDhLod {
                 let ringPackets: [(DhRingKey, [DhLodTilePacket])] = ringsToRebuild.map { rk in
                     let pkts = self.dhTileStore.values.filter {
@@ -2681,13 +2869,13 @@ final class SceneManager: ObservableObject {
                     for (rk, isEmpty, packed) in packedRings {
                         guard dhGen == self.dhGeneration && self.shouldEnableDhLod else { break }
                         if isEmpty {
-                            prebuiltDhRings[rk] = (true, nil)
+                            prebuiltDhRings[rk] = (true, nil, nil, 0)
                         } else if let packed {
                             let mesh = await self.uploadMergedDhRingMesh(ringKey: rk, packed: packed)
                             guard dhGen == self.dhGeneration && self.shouldEnableDhLod else { break }
-                            prebuiltDhRings[rk] = (false, mesh)
+                            prebuiltDhRings[rk] = (false, mesh, packed.bounds, packed.indexCount / 3)
                         } else {
-                            prebuiltDhRings[rk] = (false, nil)
+                            prebuiltDhRings[rk] = (false, nil, nil, 0)
                         }
                     }
                 }
@@ -2704,23 +2892,36 @@ final class SceneManager: ObservableObject {
                 for (ringKey, result) in prebuiltDhRings {
                     let dhMat = self.dhMaterial(forTier: ringKey.tier)
                     if let mesh = result.mesh {
+                        let ringPos = snapOrigin - self.worldOrigin
+                        let targetRingEnt: ModelEntity
                         if let existing = self.dhRingEntities[ringKey] {
                             existing.model?.mesh = mesh
                             existing.model?.materials = [dhMat]
-                            existing.position = snapOrigin - self.worldOrigin
+                            existing.position = ringPos
+                            targetRingEnt = existing
                         } else {
                             let entity = ModelEntity(mesh: mesh, materials: [dhMat])
                             entity.name = "DhRing_T\(ringKey.tier)_Q\(ringKey.qx)_\(ringKey.qz)"
-                            entity.position = snapOrigin - self.worldOrigin
+                            entity.position = ringPos
                             self.dhLodRoot.addChild(entity)
                             self.dhRingEntities[ringKey] = entity
+                            targetRingEnt = entity
                         }
                         self.dhRingBuiltOrigin[ringKey] = snapOrigin
+                        if let b = result.bounds {
+                            self.dhRingLocalBounds[ringKey] = b
+                            if self.isFovCullingActive, let frustum = self.lastFovFrustum {
+                                targetRingEnt.isEnabled = frustum.intersects(minP: ringPos + b.min, maxP: ringPos + b.max)
+                            }
+                        }
+                        self.dhRingTriCounts[ringKey] = result.triCount
                     } else if result.isEmpty {
                         // H5: Only remove an existing ring entity when it has ZERO tiles left (preserve previous mesh on transient failure!)
                         if let oldEnt = self.dhRingEntities.removeValue(forKey: ringKey) {
                             oldEnt.removeFromParent()
                             self.dhRingBuiltOrigin.removeValue(forKey: ringKey)
+                            self.dhRingLocalBounds.removeValue(forKey: ringKey)
+                            self.dhRingTriCounts.removeValue(forKey: ringKey)
                         }
                         self.dhRingPool?.remove(ringKey: ringKey)
                     }
@@ -2730,8 +2931,11 @@ final class SceneManager: ObservableObject {
             if changed {
                 self.activeDhTileCount = self.dhTileStore.count
                 self.activeDhTriangles = self.runningDhTriangleTotal
-                self.activeEntitiesCount = self.entities.count + self.dhRingEntities.count
-                self.activeTriangles = self.runningTriangleTotal + self.runningDhTriangleTotal
+                self.fovCullingNeedsRefresh = true
+                if !self.isFovCullingActive {
+                    self.activeEntitiesCount = self.entities.count + self.dhRingEntities.count
+                    self.activeTriangles = self.runningTriangleTotal + self.runningDhTriangleTotal
+                }
             }
         }
     }
@@ -3002,7 +3206,14 @@ final class SceneManager: ObservableObject {
             let entity = ModelEntity(mesh: mesh, materials: mats)
             entity.position = subPos
             let minY = effectiveMinSubchunkY
-            entity.isEnabled = Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY
+            let yOk = Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY
+            if yOk, isFovCullingActive, let frustum = lastFovFrustum {
+                let minP = subPos + (localBounds?.min ?? .zero)
+                let maxP = subPos + (localBounds?.max ?? SIMD3<Float>(16, 16, 16))
+                entity.isEnabled = frustum.intersects(minP: minP, maxP: maxP)
+            } else {
+                entity.isEnabled = yOk
+            }
             entity.components.set(InputTargetComponent())
             entity.components.set(Spatial3DDragTargetComponent())
             entity.components.set(Spatial3DWorldTargetComponent())
@@ -3458,8 +3669,19 @@ final class SceneManager: ObservableObject {
         let minY = effectiveMinSubchunkY
         lastAppliedMinSubchunkY = minY
         for (key, entity) in entities {
-            entity.isEnabled = Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY
+            let yOk = Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY
+            if yOk, isFovCullingActive, let frustum = lastFovFrustum {
+                let p = entity.position
+                if let lb = chunkLocalBounds[key] {
+                    entity.isEnabled = frustum.intersects(minP: p + lb.min, maxP: p + lb.max)
+                } else {
+                    entity.isEnabled = frustum.intersects(minP: p, maxP: p + SIMD3<Float>(16, 16, 16))
+                }
+            } else {
+                entity.isEnabled = yOk
+            }
         }
+        fovCullingNeedsRefresh = true
         recomputeCachedWorldBounds()
     }
 }

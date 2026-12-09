@@ -85,4 +85,26 @@ final class PerfProfilerTests: XCTestCase {
         XCTAssertTrue(jsonStr.contains("\"rssMB\""))
         XCTAssertEqual(try JSONDecoder().decode(ClientPerfSnapshot.self, from: jsonData), snap)
     }
+
+    func testFovFrustumCullingInsideBehindAndSides() {
+        let frustum = SceneManager.FovFrustum.make(
+            camLocal: SIMD3<Float>(0, 0, 0),
+            fwdLocal: SIMD3<Float>(0, 0, -1),
+            rightLocal: SIMD3<Float>(1, 0, 0),
+            upLocal: SIMD3<Float>(0, 1, 0)
+        )
+        // Straight ahead (including 8 km far horizon!) MUST stay visible — zero distance culling!
+        XCTAssertTrue(frustum.intersects(minP: SIMD3<Float>(-32, -16, -200), maxP: SIMD3<Float>(32, 64, -100)))
+        XCTAssertTrue(frustum.intersects(minP: SIMD3<Float>(-500, 0, -8500), maxP: SIMD3<Float>(500, 256, -7500)))
+        // Within 16m behind-head safety bubble MUST stay visible (zero shoulder/feet blink on fast turns)
+        XCTAssertTrue(frustum.intersects(minP: SIMD3<Float>(-8, -8, 0), maxP: SIMD3<Float>(8, 8, 12)))
+        // Strictly behind camera (> 16m behind) MUST be culled
+        XCTAssertFalse(frustum.intersects(minP: SIMD3<Float>(-64, 0, 40), maxP: SIMD3<Float>(64, 128, 168)))
+        // Far to the right / left outside 136-degree FoV MUST be culled
+        XCTAssertFalse(frustum.intersects(minP: SIMD3<Float>(400, 0, -32), maxP: SIMD3<Float>(528, 128, 32)))
+        XCTAssertFalse(frustum.intersects(minP: SIMD3<Float>(-528, 0, -32), maxP: SIMD3<Float>(-400, 128, 32)))
+        // Far overhead / underfoot outside 124-degree vertical FoV MUST be culled
+        XCTAssertFalse(frustum.intersects(minP: SIMD3<Float>(-32, 300, -32), maxP: SIMD3<Float>(32, 400, 32)))
+        XCTAssertFalse(frustum.intersects(minP: SIMD3<Float>(-32, -400, -32), maxP: SIMD3<Float>(32, -300, 32)))
+    }
 }

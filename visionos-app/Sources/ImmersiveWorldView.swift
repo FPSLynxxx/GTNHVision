@@ -235,6 +235,13 @@ struct ImmersiveWorldView: View {
                             windowRig.updateLazyFollowStatusBar(headPos: hPos, headForwardXZ: fwd, headYaw: hYaw)
                         }
                     }
+                    // 3D Head-Pose FoV Frustum Culling: disables near subchunks & 2×2 DH buckets strictly behind/outside FoV!
+                    sceneManager.updateFovCulling(
+                        headPos: hPos,
+                        headForward3D: SIMD3<Float>(-m.columns.2.x, -m.columns.2.y, -m.columns.2.z),
+                        headRight3D: SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z),
+                        headUp3D: SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z)
+                    )
                     // Keep weather emitter & 1500m sky dome centered smoothly on the user's head
                     if rs.weatherEmitterRoot.isEnabled {
                         rs.weatherEmitterRoot.position = SIMD3<Float>(hPos.x, hPos.y + 5.8, hPos.z)

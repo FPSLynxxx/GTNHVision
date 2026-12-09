@@ -12,28 +12,28 @@ public class DistantHorizonsMathTest {
 
     @Test
     public void testResolveGridResAcrossAllFourQualityTiersAndSixLodTiers() {
-        // Quality 0 (Fast): smooth 32 T1-3 -> 16 T4-6 so all ~8km always fits ultra-light
+        // Quality 0 (Fast): 32 across T1-6
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(1, 0));
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(2, 0));
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(3, 0));
-        assertEquals(16, DistantHorizonsLodEngine.resolveGridResForTest(4, 0));
-        assertEquals(16, DistantHorizonsLodEngine.resolveGridResForTest(6, 0));
+        assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(4, 0));
+        assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(6, 0));
 
-        // Quality 1 (Ultra / Balanced 90fps Default): smooth 64 T1 -> 32 T2-4 -> 16 T5-6
+        // Quality 1 (Ultra): 64 on T1 (1x1 blk), 32 on T2-6
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(1, 1));
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(2, 1));
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(3, 1));
         assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(4, 1));
-        assertEquals(16, DistantHorizonsLodEngine.resolveGridResForTest(5, 1));
-        assertEquals(16, DistantHorizonsLodEngine.resolveGridResForTest(6, 1));
+        assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(5, 1));
+        assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(6, 1));
 
-        // Quality 2 (Max): smooth 64 T1-3 -> 32 T4-5 -> 16 T6
+        // Quality 2 (Max): full native 64x64 across ALL tiers T1-6 (zero distance degradation; FoV culling handles budget!)
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(1, 2));
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(2, 2));
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(3, 2));
-        assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(4, 2));
-        assertEquals(32, DistantHorizonsLodEngine.resolveGridResForTest(5, 2));
-        assertEquals(16, DistantHorizonsLodEngine.resolveGridResForTest(6, 2));
+        assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(4, 2));
+        assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(5, 2));
+        assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(6, 2));
 
         // Quality 3 (Extreme <=8x8): 64 T1, 128 T2-5, 256 T6
         assertEquals(64, DistantHorizonsLodEngine.resolveGridResForTest(1, 3));
@@ -42,18 +42,7 @@ public class DistantHorizonsMathTest {
     }
 
     @Test
-    public void testAdaptiveOuterTierStepDownAndRadialTileDistance() {
-        // Under soft budget, adaptive res matches base curve
-        assertEquals(32, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(4, 1, 900_000));
-        assertEquals(64, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(3, 2, 1_800_000));
-        // Over soft budget, outer tiers step down smoothly (never below 16; inner T1-T2 never weakened; Extreme never throttled)
-        assertEquals(64, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(1, 1, 5_000_000));
-        assertEquals(32, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(2, 1, 5_000_000));
-        assertEquals(16, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(4, 1, 1_600_000));
-        assertEquals(32, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(3, 2, 2_800_000));
-        assertEquals(16, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(4, 2, 2_800_000));
-        assertEquals(256, DistantHorizonsLodEngine.resolveAdaptiveGridResForTest(6, 3, 6_000_000));
-
+    public void testRadialTileDistanceSorting() {
         // Radial distance helper ranks tiles closest to player/base center ahead of corner tiles
         long nearD2 = DistantHorizonsLodEngine.tileWorldDistSqToCenter(new int[] {0, 1, 0, 0}, 20, 20);
         long farCornerD2 = DistantHorizonsLodEngine.tileWorldDistSqToCenter(new int[] {0, 1, -2, -2}, 20, 20);
