@@ -52,7 +52,7 @@ GTNHVision/
 3. **`visionos-app/` (Native SwiftUI + RealityKit, visionOS 2.0)**
    - **Volumetric Tabletop Diorama Mode:** Miniature base floating over the user's physical desk (`1 block ≈ 1–3 cm`) with two-hand rotate/zoom/pan, Y-level cutaway slicer, and X-Ray infrastructure filters.
    - **1:1 `ImmersiveSpace` Fly-Through Mode:** Life-size exploration inside the base with full **Distant Horizons concentric LOD rings** extending to the horizon.
-   - **Detached Liquid Glass Ornaments:** Floating HUD for Y-slicer, X-Ray filter pills (EU Power, Pipes, AE2), live TPS/LSC telemetry, and tap-to-inspect GregTech machine cards.
+   - **Detached Liquid Glass & 3D Orbital Cards (`SpatialWM/` v2):** Floating ControlHub & orbital cards for Y-slicer, X-Ray filter pills (EU Power, Pipes, AE2), live server TPS/MSPT telemetry, Custom Spatial GUIs (`pollBlocks`), and tap-to-inspect GregTech WAILA cards.
 
 ---
 
@@ -65,21 +65,20 @@ Rendering both full-detail modded GTNH chunks **and** Distant Horizons far-field
 | Resource | Hard Target | Rationale |
 | :--- | :--- | :--- |
 | **Frame Time** | `≤ 11.1 ms` (90 fps locked) | Stereo reprojection/judder causes immediate eye fatigue |
-| **Visible Triangles (Total)** | `≤ 2.0M` (`~1.0M` near + `~1.0M` DH far) | Keeps M2 stereo vertex + fragment shading safely under budget |
-| **Active Draw Calls** | `≤ 400` total | RealityKit CPU submit overhead dominates above ~500 entities |
+| **Visible Triangles (FoV-Active)** | `~1.0M–2.5M` visible (`16M` OOM guard) | 3D Head-Pose FoV Frustum Culling (`136°×124°`) disables ~60–65% of geometry behind/outside view |
+| **Active Draw Calls (`isEnabled`)** | `≤ 400` active (`~70–120` w/ `2×1×2` + FoV cull) | `2×1×2` Opaque Super-Chunks + 3D FoV Culling cut draw calls ~60–75% |
 | **App Memory Footprint** | `≤ 1.2 GB` RSS | visionOS aggressively jetsams apps exceeding ~2.0–2.5 GB |
-| **Subchunk Delta Latency** | `≤ 50 ms` server-edit → swap | Only re-mesh the single dirty `16×16×16` subchunk |
+| **Subchunk Delta Latency** | `≤ 50 ms` server-edit → swap | Only re-mesh the single dirty `16×16×16` subchunk (multi-lane WS priority) |
 
-### Dual-Tier Rendering & Concentric LOD Rings
+### Dual-Tier Rendering, Concentric LOD Rings & 3D FoV Culling
 
-Never render Distant Horizons LODs using per-chunk entities or textured materials. Split the scene into strict concentric rings around the camera/focus point:
+Split the scene into concentric rings (`Tier 0` + `DH Tiers 1–6` out to `~8–9.2 km`) bucketed into `2×2`-tile spatial cells (`DhRingCompute` `LowLevelMesh` + M2 Metal compute quad indices) and culled every frame against the user's 3D head-pose FoV frustum:
 
-| Tier | Radius (Chunks) | Source | Mesh Granularity | Shading / Material |
+| Tier | Span / Tile Size | Source | Mesh Granularity | Shading / Material |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 0: Near-Field** | `0 – 10` chunks | Live `WorldServer` chunks + TileEntities | `16×16×16` greedy-meshed subchunks | Shared crisp Texture Atlas (`Opaque`, `Cutout`, `Translucent`) |
-| **Tier 1: DH LOD 1** | `10 – 24` chunks | DH `detailLevel = 1` (`2×2` columns) | `64×64` block merged regional mesh | Shared untextured Vertex-Color material |
-| **Tier 2: DH LOD 2** | `24 – 48` chunks | DH `detailLevel = 2` (`4×4` columns) | `128×128` block merged regional mesh | Shared untextured Vertex-Color material |
-| **Tier 3: DH LOD 3–4** | `48 – 128+` chunks | DH `detailLevel = 3..4` (`8×8`–`16×16`) | `256×256` block merged regional mesh | Shared untextured Vertex-Color material + horizon fog fade |
+| **Tier 0: Near-Field** | `1–5` ch radius (`16³`) | Live chunks + TileEntities (`Y = 0..255`) | `2×1×2` Opaque Super-Chunks + `16³` detail (`Vertex36`) | `StockMinecraftMaterials` (`Opaque`, `Cutout`, `Translucent`, `Emissive`, `Ghost`) |
+| **Tiers 1–2: DH Near/Mid** | `64×64` / `128×128` blk | DH `FullData` / `ColumnRenderSource` | `2×2`-tile `LowLevelMesh` spatial cells | `StockDhLod` (`256×256` ratio block atlas + Beer-Lambert water + fog) |
+| **Tiers 3–6: DH Far (to ~8km)** | `256²` .. `2048²` blk | DH `FullData` / `ColumnRenderSource` | `2×2`-tile `LowLevelMesh` spatial cells | `StockDhLodFar` (untextured vertex-lit + exp2/valley horizon fog) |
 
 ### Mandatory Distant Horizons Engineering Rules
 
@@ -115,17 +114,17 @@ Never render Distant Horizons LODs using per-chunk entities or textured material
 
 ## 5. Binary Wire Protocol (`LAN WebSocket`)
 
-All messages use a compact little-endian binary header: `[u8 msgType][u32 payloadLen][payload...]` (optionally `zstd`/`lz4`-compressed for mesh frames):
+All messages use a compact little-endian binary header: `[u8 msgType][u32 payloadLen][payload...]` (with `msgType | 0x80` **Raw LZ4 Block compression** negotiated via `0x07` `mode & 0x04` and verified across all 4 languages via [golden-v2-frames.json](file:///D:/PiCode/AVP/GTNHVision/protocol/golden-v2-frames.json)):
 
 | `msgType` | Direction | Purpose |
 | :--- | :---: | :--- |
-| `0x01 HELLO_ATLAS` | Server → AVP | Modpack hash, atlas dimensions, UV lookup table, server dimension list |
-| `0x02 NEAR_SUBCHUNK_MESH` | Server → AVP | Indexed vertices (`pos`, `normal`, `uv`, `layerMask`) for a `16×16×16` subchunk |
-| `0x03 DH_LOD_TILE_MESH` | Server → AVP | Indexed vertices (`pos`, `normal`, `rgba8`) for a coarse DH LOD region (`tier`, `rx`, `rz`) |
-| `0x04 MESH_UNLOAD` | Server → AVP | Evict a subchunk or DH LOD tile from RealityKit scene & RAM |
-| `0x05 ENTITY_BATCH` | Server → AVP | 10–20 Hz player positions, yaw/pitch, and active machine beacon states |
-| `0x06 TELEMETRY_TICK` | Server → AVP | 1 Hz server TPS, MSPT, loaded chunk count, LSC EU stored/rate |
-| `0x07 CAMERA_FOCUS` | AVP → Server | Current viewer focus `(dim, x, y, z)`, viewing mode (`diorama` vs `immersive`), desired radii |
+| `0x01 HELLO_ATLAS` | Server → AVP | Protocol version (`2`), active atlas dimensions, world name, initial PNG |
+| `0x02 NEAR_SUBCHUNK_MESH` | Server → AVP | Indexed `Vertex36` (`pos`, `normal`, `uv`, `rgba8` AO) for a `16×16×16` subchunk layer |
+| `0x03 DH_LOD_TILE_MESH` | Server → AVP | `12B` compact quads (`0x80000000 \| quadCount`, Tiers `1..6`) or `0xFF` DH block atlas PNG |
+| `0x04 MESH_UNLOAD` | Server → AVP | Evict a subchunk (`kind=0`) or DH LOD tile (`kind=1`) from RealityKit scene & RAM |
+| `0x05 ENTITY_BATCH` | Server → AVP | ~10 Hz player position, yaw, and optional 33-byte targeted crosshair block |
+| `0x06 TELEMETRY_TICK` | Server → AVP | 1 Hz server TPS, MSPT, active dimension/environment, and mesh counts (zero auto-LSC!) |
+| `0x07 CAMERA_FOCUS` | AVP → Server | Current viewer focus `(dim, x, y, z)`, mode/Base-Anchor bits, near radius, packed DH range+quality |
 | `0x08 INSPECT_REQUEST` | AVP → Server | Raycasted block `(dim, x, y, z)` inspect, cancel, validate, or `pollBlocks` (up to 64) |
 | `0x09 INSPECT_RESPONSE` | Server → AVP | JSON payload with block/GT machine/WAILA PNG, polled block metrics, or `runSelfTest` trigger |
 | `0x0A CLIENT_PERF` | AVP → Server | 1 Hz FPS/frame-time/RSS telemetry or Tier C `SelfTestReport` JSON |
@@ -147,7 +146,7 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
    - Pipe raw ASCII bytes (no UTF-8 BOM) when calling `git credential fill`.
 
 ### visionOS SwiftUI & RealityKit Hygiene
-- **Shared Materials Only:** Reuse at most 4 material instances across the entire scene (`opaqueAtlas`, `cutoutAtlas`, `translucentAtlas`, `dhVertexColor`). Never allocate a new material per chunk.
+- **Shared MaterialX Shaders Only:** Reuse the shared `ShaderGraphMaterial` instances from `StockMinecraftMaterials.usda` across all chunks and DH buckets — never allocate a new material per chunk.
 - **Prevent Redundant SwiftUI Updates:** Guard `@Published` telemetry properties with `!=` checks so 1 Hz updates don't trigger unnecessary `RealityView` `update:` passes.
 - **HIG Eye-Tracking Targets:** All Liquid Glass ornament buttons must be at least `48×48pt` (`>= 60pt` center-to-center spacing) with `.hoverEffect(.highlight)` or `.hoverEffect(.lift)`.
 - **Swift 5.9 / visionOS 2.0 Pitfalls:** Use explicit `Color` types in `.foregroundStyle` ternaries, switch exhaustively on `Bool?`, guard `simd_length(v) > 0.001` before `simd_normalize(v)`, and use `CGImageAlphaInfo.premultipliedLast` for any `CGContext` texture generation.
@@ -175,20 +174,20 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
 - [x] Real server TPS / MSPT telemetry (`0x06 TELEMETRY_TICK`) — power/tank/machine monitors are **always manually assigned** via Custom Spatial GUIs (zero automatic LSC scanning).
 - [x] Clean multi-dimension switching (automatic old-dimension mesh eviction, origin re-lock, and dimension sky palette across Overworld / Nether / End / Space / Personal Dim).
 - [x] Apple visionOS HIG Custom Spatial GUI Builder scaffold (`DashboardBuilder/`) with explicit opt-in multi-block metric polling (`pollBlocks`) for graphs, fill bars, metrics, status pills, and custom labels.
-- [ ] **Done when:** All Phase 2 diagnostics, real TPS/LSC telemetry, multi-dimension switching, and desktop preview parity are verified live without needing live entities/mobs/dropped items.
+- [ ] **Done when:** All Phase 2 diagnostics, real TPS/MSPT telemetry, manual Custom GUI block monitors, multi-dimension switching, and desktop preview parity are verified live without needing live entities/mobs/dropped items.
 
 ### Phase 3 — Distant Horizons (DH) Multi-Ring LOD Engine & 1:1 `ImmersiveSpace`
 - [x] Integrate safe in-process Distant Horizons API (`DhApi$Delayed` reflection + soft cache, zero-GL, off-tick background worker) into `mc-mod/` (`DistantHorizonsLodEngine.java`).
-- [x] Implement coarse regional DH LOD multi-body, stratified 3D voxel-column mesher (`Tier 1–6`: up to 3 stacked disjoint bodies per column, grass/dirt/stone cliff & leaf/wood trunk strata, `-Y` underside ceilings, exact 1D interval-subtracted sides, bounded 24-block open-air cave filter, multi-body cross-tile borders, and **Near-Chunk Occupancy Bitmask** Tier 1–2 seam culling).
+- [x] Implement coarse regional DH LOD multi-body, stratified 3D voxel-column mesher (`Tier 1–6` out to `~8–9.2 km`: distance-scaled bodies/strata, `-Y` underside ceilings, exact 1D interval-subtracted sides, rim-seeded BFS cave welding, inner-seam floor quantization, and preemptible **Near-Chunk Occupancy Bitmask** Tier 1–2 seam culling).
 - [x] Add 1:1 `ImmersiveSpace` fly-through mode defaulting to Skybox (`.progressive`) with Passthrough toggle, topmost Companion compositing, and gaze-relative locomotion.
-- [x] Add progressive concentric DH LOD streaming (`0x03` / `0x04`), `StockDhLod` MaterialX radial horizon fog, and bounded LRU eviction (`≤ 140` tiles, `≤ 1.2 GB` RSS, **90 fps locked**).
+- [x] Add radial nearest-first + gaze-biased DH LOD streaming (`0x03` / `0x04`), **3D Head-Pose FoV Frustum Culling** (`FovFrustum` across near subchunks & `2×2` DH cells), `DhRingCompute` pooled `LowLevelMesh` + Metal compute quad indices, and `StockDhLod` / `StockDhLodFar` horizon fog.
 - [ ] **Done when:** Standing inside the base at 1:1 scale is verified live on Vision Pro rendering crisp near-field GTNH machines seamlessly transitioning into 64–128+ chunks of Distant Horizons terrain at 90 fps with zero Z-fighting.
 
 ### Phase 4 — Pure Server-Side Mode (End-Goal Directive)
-- [ ] Retire temporary `CLIENT` capture bridge so GTNH Vision runs **100% headless on the server + Apple Vision Pro** (zero Minecraft client required).
-- [ ] Implement zero-tick-block `WorldServer` snapshots + off-tick async mesher + offline `.jar` texture atlas baker + native SwiftUI Liquid Glass WAILA cards on Vision Pro.
+- [x] Implement zero-tick-block `WorldServer` snapshots (`ServerCaptureEngine.java`) + Rust `bridge/` Protocol v2 `18×18×18` neighbor-apron `Vertex36` smooth-AO mesher + disk-cached `.jar` atlas baker + read-only `.mca`/DH `0x03` compact-quad compiler + native SwiftUI Liquid Glass vector WAILA cards (`headlessNative: true`) on Vision Pro.
+- [ ] Retire temporary `CLIENT` capture bridge once live server-host parity testing on Apple Vision Pro is signed off.
 
 ### SpatialWM v2 & Mix-and-Match Custom GUI Maker Roadmap
 - [x] **Full Production Cutover to `SpatialWM/` v2 (3D Orbital Cards):** Deleted legacy `Sources/WindowManager/` (5 files), `Sources/CompanionWindowView.swift` (`-4,935` lines), and 3D tether rods, wiring `WMStore`, `WMRig`, `WMSpawnedWindowView`, and native XROS `WindowGroup(id: "ControlHub")` (`WMControlHubView` + leading/bottom `.ornament`s + `Sync UI's` + `WMGuiMakerView` + cylindrical orbital tangent drag, magnetic edge snapping with Master assigned strictly when `>= 1` card is snapped, 90 fps GPU-stretched independent `W×H` corner resizing committed once on release, Undo/Redo, Presets, Lock-Group Quick Config, Position Lock, Soft-Delete Toast, FoV Overflow Repack, 1:1 Safety Escape Pill) across `GTNHVisionApp`, `DioramaView`, `ImmersiveWorldView`, `ControlPanelView`, `CustomDashboardViews`, `OnDeviceSelfTest`, and unit tests (`SpatialWMTests.swift`), keeping a `LegacySceneRedirectView` shim on `"CompanionWindow"` for crash-free in-place upgrades. Interactive preview: [spatial-wm-v2-preview.html](file:///D:/Picode/AVP/GTNHVision/scripts/spatial-wm-v2-preview.html).
 - [x] **Custom GUI Wave 1 & Wave 2:** Java `StorageDrawers` (`IDrawerGroup`/`IDrawer` multi-slot), `MTEDigitalChestBase` Super/Quantum Chests, `MTEBasicBatteryBuffer.getStoredEnergy()` inner-battery EU summation, raw `euStoredNum`/`euCapacityNum`, `64`-block batch polling; Swift `BoundBlockRef`, `multiBlockAggregate`, `productionChain`, `wailaSnapshot`, `DashboardThresholdRule` (+ 3D beacons), `recentInspectedBlocks` tray, and client-side Delta/Runway ETA.
-- [ ] **Wave 3 (Planned — Deep GTNH Mod Adapters & Blueprints):** Add client-side adapters for **AE2 ME Storage Monitors & Level Emitters** (`appliedenergistics2` / `ae2fc`), **CropsNH** (`cropsnh-2.0.140` growth/stats/hydration), **IC2 Nuclear Control Info Panels** (`IC2NuclearControl-2.7.17`), **Thaumcraft Warded Jars** (Essentia), **Botania Mana Pools**, plus 1-tap **Starter Blueprints** (*Petrochem Line*, *Main Power Grid*, *EBF Wall*, *AE2 Overview*) and gentle 1/sec WAILA-NBT fallback warming for remote-server blocks that do not auto-sync TE data to clients.
+- [x] **Custom GUI Wave 3 (Deep GTNH Mod Adapters & 1-Tap Starter Blueprints):** Implemented `ModMetricAdapters.java` reflection adapters for **AE2 ME Storage Monitors & Level Emitters**, **CropsNH** (`G/Ga/Re` stats & hydration), **IC2 Nuclear Control Info Panels**, **Thaumcraft Warded/Void Jars**, and **Botania Mana Pools**, plus 4 1-tap **Starter Blueprints** (*Main Power Grid*, *EBF & Multiblock Wall*, *Petrochem Tank Line*, *AE2, CropsNH & Essentia*) in `WMGuiMakerView` & `CustomDashboardStore`.

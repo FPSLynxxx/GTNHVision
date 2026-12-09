@@ -474,4 +474,66 @@ final class SceneManagerLogicTests: XCTestCase {
         sm.isTabletopOpen = true
         XCTAssertFalse(sm.isTabletopOpenRequested)
     }
+
+    // MARK: - 7. 2x1x2 Opaque Super-Chunk Floor-Division & WorldRoot Coordinate Parity
+
+    func testOpaqueClusterKey2x1x2FloorDivisionNegativeCoordinatesAndWorldRootParity() {
+        // Explicit boundary checks around 0 and negative chunk coordinates
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(-4), -2)
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(-3), -2)
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(-2), -1)
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(-1), -1)
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(0), 0)
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(1), 0)
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(2), 1)
+        XCTAssertEqual(OpaqueClusterKey.floorDiv2(3), 1)
+
+        // Sweep a 16x4x16 subchunk volume (-8..7 in X/Z, 0..3 in Y):
+        // - Every 2x1x2 cluster must group strictly 4 horizontal subchunks at the SAME Y-slab `cy`
+        //   (preserving O(1) single-level `maxSubchunkY` cutaway with zero re-meshing).
+        // - `clusterOrigin + localSubchunkOffset + vertexLocalPos` MUST equal `subchunkOrigin + vertexLocalPos`
+        //   so VR Tap-to-Inspect raycasts return bit-for-bit identical Minecraft block coordinates!
+        let worldOrigin = SIMD3<Float>(-240.0, 64.0, 132.0)
+        let sampleVert = SIMD3<Float>(7.25, 11.5, 14.75)
+        var membersByCluster: [OpaqueClusterKey: [SubchunkKey]] = [:]
+
+        for cy: Int32 in 0..<4 {
+            for cx: Int32 in -8..<8 {
+                for cz: Int32 in -8..<8 {
+                    let subKey = SubchunkKey(dim: 0, cx: cx, cy: cy, cz: cz, layer: .opaque)
+                    let clusterKey = OpaqueClusterKey(subchunkKey: subKey)
+                    XCTAssertEqual(clusterKey.cy, cy, "2x1x2 clustering must never merge across Y cutaway slabs")
+                    membersByCluster[clusterKey, default: []].append(subKey)
+
+                    let offset = clusterKey.localSubchunkOffset(cx: cx, cz: cz)
+                    XCTAssertTrue(offset.x == 0.0 || offset.x == 16.0)
+                    XCTAssertEqual(offset.y, 0.0)
+                    XCTAssertTrue(offset.z == 0.0 || offset.z == 16.0)
+
+                    let clusterPosInWorldRoot = SIMD3<Float>(
+                        Float(clusterKey.gx * 32) - worldOrigin.x,
+                        Float(clusterKey.cy * 16) - worldOrigin.y,
+                        Float(clusterKey.gz * 32) - worldOrigin.z
+                    )
+                    let expectedSubPosInWorldRoot = SIMD3<Float>(
+                        Float(cx * 16) - worldOrigin.x,
+                        Float(cy * 16) - worldOrigin.y,
+                        Float(cz * 16) - worldOrigin.z
+                    )
+                    let mergedVertInWorldRoot = clusterPosInWorldRoot + offset + sampleVert
+                    let directVertInWorldRoot = expectedSubPosInWorldRoot + sampleVert
+
+                    XCTAssertEqual(mergedVertInWorldRoot.x, directVertInWorldRoot.x, accuracy: 0.0001)
+                    XCTAssertEqual(mergedVertInWorldRoot.y, directVertInWorldRoot.y, accuracy: 0.0001)
+                    XCTAssertEqual(mergedVertInWorldRoot.z, directVertInWorldRoot.z, accuracy: 0.0001)
+                }
+            }
+        }
+
+        // 16 * 16 * 4 = 1024 subchunks -> merged into exactly 256 (4x fewer!) 2x1x2 clusters of 4 members each
+        XCTAssertEqual(membersByCluster.count, 256)
+        for (_, members) in membersByCluster {
+            XCTAssertEqual(members.count, 4)
+        }
+    }
 }

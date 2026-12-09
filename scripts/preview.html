@@ -700,7 +700,7 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 container.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 1000);
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 15000);
 camera.position.set(0, 0.65, 1.35);
 
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -719,6 +719,10 @@ scene.add(baseplate);
 
 const worldRoot = new THREE.Group();
 scene.add(worldRoot);
+
+const dhRoot = new THREE.Group();
+dhRoot.visible = false;
+worldRoot.add(dhRoot);
 
 // GregTech Maintenance & Fault Beacons (0x0B ALERT_BEACONS)
 const alertBeaconsGroup = new THREE.Group();
@@ -759,9 +763,10 @@ const fillLight = new THREE.DirectionalLight(0xdbe8ff, 0.95);
 fillLight.position.set(-16, 12, -14);
 scene.add(fillLight);
 
-// 360-degree Procedural Sky Dome
+// 360-degree Procedural Sky Dome (centered on camera each frame; 10.5 km radius clears 8 km Tier 6 DH horizon)
 const skyMat = new THREE.MeshBasicMaterial({ side: THREE.BackSide, depthWrite: false });
-const skyDome = new THREE.Mesh(new THREE.SphereGeometry(450, 32, 16), skyMat);
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(10500, 32, 16), skyMat);
+skyDome.frustumCulled = false;
 skyDome.visible = false;
 scene.add(skyDome);
 
@@ -830,6 +835,7 @@ const mats = {
   translucent: new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.72, depthWrite: false, vertexColors: true, side: THREE.FrontSide }),
   xrayDimmed: new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.12, depthWrite: false, vertexColors: true }),
   infraHighlight: new THREE.MeshBasicMaterial({ color: 0xffffff, alphaTest: 0.5, vertexColors: true, side: THREE.DoubleSide }),
+  dhLod: new THREE.MeshBasicMaterial({ vertexColors: true }),
 };
 
 // Live Player Beacon (0x05 ENTITY_BATCH)
@@ -869,8 +875,14 @@ const state = {
   atlasTexture: null,
   atlasCanvas: null,
   atlasCtx: null,
+  atlasDecoding: false,
+  pendingAtlasPatches: [],
   meshes: new Map(),
+  dhMeshes: new Map(),
+  dhRange: 3,
+  dhQuality: 1,
   totalTris: 0,
+  dhTris: 0,
   tps: 20.0,
   mspt: 12.0,
   dim: null,
@@ -953,6 +965,7 @@ function applyYSlice() {
 }
 
 function applyViewMode(resetCamera = true) {
+  dhRoot.visible = state.isImmersive && state.xray === 'All';
   if (state.isImmersive) {
     worldRoot.scale.setScalar(1.0);
     worldRoot.position.set(0, -1.6, 0);
@@ -996,6 +1009,15 @@ function repositionAllMeshes() {
       item.cx * 16 - state.origin.x,
       item.cy * 16 - state.origin.y,
       item.cz * 16 - state.origin.z
+    );
+  }
+  for (const item of state.dhMeshes.values()) {
+    const blocks = 64 << Math.max(0, item.tier - 1);
+    const tierBias = -0.04 - 0.02 * Math.max(0, item.tier - 1);
+    item.mesh.position.set(
+      item.rx * blocks - state.origin.x,
+      -state.origin.y + tierBias,
+      item.rz * blocks - state.origin.z
     );
   }
   rebuildAlertBeacons();
@@ -1869,7 +1891,7 @@ function buildControlsBody() {
         <span class="status-dot ${state.connected ? 'connected' : ''}"></span>
         <span style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(state.dimName || state.worldName)}</span>
       </div>
-      <span style="font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums;">${state.fps.toFixed(0)} fps · ${state.tps.toFixed(1)} TPS · ${state.mspt.toFixed(0)}ms</span>
+      <span id="ctrl-live-metrics" style="font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums;">${state.fps.toFixed(0)} fps · ${state.tps.toFixed(1)} TPS · ${state.mspt.toFixed(0)}ms</span>
     </div>
 
     <div class="section-label">GTNH Bridge</div>
@@ -1991,9 +2013,26 @@ function buildInspectorBody() {
     return wrap;
   }
   const safeImg = safeBase64Png(r.wailaImage);
+  let headlessHtml = '';
+  if (!safeImg && r.headlessNative === true && !r.wailaError) {
+    const linesHtml = Array.isArray(r.lines) ? r.lines.slice(0, 4).map(l => `<div style="font-size:11.5px;color:rgba(255,255,255,0.82);">${escapeHtml(l)}</div>`).join('') : '';
+    const itemsHtml = Array.isArray(r.items) && r.items.length
+      ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">${r.items.slice(0, 4).map(it => `<span style="font-size:10.5px;padding:2px 6px;border-radius:999px;background:rgba(255,255,255,0.1);">${escapeHtml(it)}</span>`).join('')}</div>`
+      : '';
+    headlessHtml = `
+      <div style="text-align:left;width:100%;padding:8px 10px;display:flex;flex-direction:column;gap:5px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong style="font-size:14px;color:#fff;">${escapeHtml(r.name || 'Block')}</strong>
+          ${r.mod ? `<span style="font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(0,224,255,0.18);color:#5ef2ff;">${escapeHtml(r.mod)}</span>` : ''}
+        </div>
+        ${(r.status || r.euText || r.progressText) ? `<div style="font-size:12px;color:#ffd60a;font-family:ui-monospace,monospace;">${escapeHtml([r.status, r.euText, r.progressText].filter(Boolean).join(' · '))}</div>` : ''}
+        ${linesHtml}
+        ${itemsHtml}
+      </div>`;
+  }
   wrap.innerHTML = `
     <div class="inspector-stage" data-stage="1">
-      ${safeImg ? '' : `<div class="inspector-status">${escapeHtml(r.wailaError ? `WAILA capture failed: ${r.wailaError}` : 'Waiting for 1:1 WAILA tooltip…')}</div>`}
+      ${safeImg ? '' : (headlessHtml || `<div class="inspector-status">${escapeHtml(r.wailaError ? `WAILA capture failed: ${r.wailaError}` : 'Waiting for 1:1 WAILA tooltip…')}</div>`)}
     </div>
     <div class="row" style="justify-content:space-between;">
       <span style="font-size:11.5px;color:var(--text-secondary);font-family:ui-monospace,monospace;">${safeInt(r.x)}, ${safeInt(r.y)}, ${safeInt(r.z)}</span>
@@ -2118,7 +2157,7 @@ function validateAllPinnedCopies() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   for (const item of state.pinnedCopies.values()) {
     const r = item.result;
-    sendInspectMessage({ validateId: item.id, x: r.x, y: r.y, z: r.z, expectedName: r.name || '' });
+    sendInspectMessage({ validateId: item.id, dim: item.dim ?? state.dim ?? 0, x: r.x, y: r.y, z: r.z, expectedName: r.name || '' });
   }
 }
 
@@ -2126,7 +2165,7 @@ function validateSinglePinnedCopy(id) {
   const item = state.pinnedCopies.get(id);
   if (!item || !ws || ws.readyState !== WebSocket.OPEN) return;
   const r = item.result;
-  sendInspectMessage({ validateId: item.id, x: r.x, y: r.y, z: r.z, expectedName: r.name || '' });
+  sendInspectMessage({ validateId: item.id, dim: item.dim ?? state.dim ?? 0, x: r.x, y: r.y, z: r.z, expectedName: r.name || '' });
 }
 
 function applyGlobalScaleToPinnedCards() {
@@ -2350,9 +2389,26 @@ function sendInspectMessage(message) {
   ws.send(frame.buffer);
 }
 
+function sendCameraFocus() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const buf = new ArrayBuffer(24);
+  const dv = new DataView(buf);
+  const focusPos = state.lastPlayerPos || state.origin;
+  dv.setUint8(0, 0x07);
+  dv.setUint32(1, 19, true);
+  dv.setInt32(5, state.dim ?? 0, true);
+  dv.setFloat32(9, focusPos.x, true);
+  dv.setFloat32(13, focusPos.y, true);
+  dv.setFloat32(17, focusPos.z, true);
+  dv.setUint8(21, (state.isImmersive ? 0x01 : 0x00) | 0x04); // 0x04 = supportsLz4 raw block wire compression
+  dv.setUint8(22, 3);
+  dv.setUint8(23, state.isImmersive ? (((state.dhQuality & 0x03) << 4) | (state.dhRange & 0x0F)) : 0);
+  ws.send(buf);
+}
+
 function sendInspectRequest(fx, fy, fz) {
   state.inspectStreamActive = true;
-  sendInspectMessage({ dim: 0, fx, fy, fz });
+  sendInspectMessage({ dim: state.dim ?? 0, fx, fy, fz });
   wm.open('inspector');
 }
 
@@ -2370,6 +2426,7 @@ function dismissInspector(closeWindow = true) {
 function toggleImmersiveMode() {
   state.isImmersive = !state.isImmersive;
   applyViewMode(true);
+  sendCameraFocus();
 }
 
 const raycaster = new THREE.Raycaster();
@@ -2497,8 +2554,47 @@ function clearSceneMeshes() {
     item.mesh.geometry.dispose();
   }
   state.meshes.clear();
+  for (const item of state.dhMeshes.values()) {
+    dhRoot.remove(item.mesh);
+    item.mesh.geometry.dispose();
+  }
+  state.dhMeshes.clear();
   state.totalTris = 0;
+  state.dhTris = 0;
   state.originLocked = false;
+}
+
+function applyAtlasPatchBuffer(buf, payloadLen) {
+  if (!state.atlasCtx || !state.atlasTexture || payloadLen < 2) return;
+  const view = new DataView(buf);
+  let off = 5;
+  const patchCount = view.getUint16(off, true); off += 2;
+  const jobs = [];
+  for (let i = 0; i < patchCount; i++) {
+    if (off + 12 > 5 + payloadLen) break;
+    const dx = view.getUint16(off, true); off += 2;
+    const dy = view.getUint16(off, true); off += 2;
+    const w = view.getUint16(off, true); off += 2;
+    const h = view.getUint16(off, true); off += 2;
+    const pngLen = view.getUint32(off, true); off += 4;
+    if (pngLen <= 0 || off + pngLen > 5 + payloadLen) break;
+    const tileBlob = new Blob([new Uint8Array(buf, off, pngLen)], { type: 'image/png' });
+    off += pngLen;
+    jobs.push(createImageBitmap(tileBlob).then(bmp => ({ dx, dy, w, h, bmp })).catch(() => null));
+  }
+  Promise.all(jobs).then((items) => {
+    let updated = false;
+    for (const it of items) {
+      if (!it || !state.atlasCtx) continue;
+      state.atlasCtx.clearRect(it.dx, it.dy, it.w, it.h);
+      state.atlasCtx.drawImage(it.bmp, it.dx, it.dy, it.w, it.h);
+      it.bmp.close();
+      updated = true;
+    }
+    if (updated && state.atlasTexture) {
+      state.atlasTexture.needsUpdate = true;
+    }
+  });
 }
 
 function connectWS() {
@@ -2510,6 +2606,7 @@ function connectWS() {
     clearSceneMeshes();
     state.connected = true;
     wm.renderAll();
+    sendCameraFocus();
     validateAllPinnedCopies();
   };
   ws.onclose = () => { state.connected = false; wm.renderAll(); };
@@ -2525,12 +2622,71 @@ function disconnectWS() {
   wm.renderAll();
 }
 
+function decompressLz4RawBlock(src, srcOff, srcLen, outLen) {
+  if (outLen < 0 || outLen > 64 * 1024 * 1024) return null;
+  const out = new Uint8Array(outLen);
+  if (outLen === 0) return srcLen === 0 ? out : null;
+  let ip = srcOff;
+  const iEnd = srcOff + srcLen;
+  let op = 0;
+  while (ip < iEnd) {
+    const token = src[ip++];
+    let litLen = token >>> 4;
+    if (litLen === 15) {
+      let b;
+      do {
+        if (ip >= iEnd) return null;
+        b = src[ip++];
+        litLen += b;
+      } while (b === 255);
+    }
+    if (ip + litLen > iEnd || op + litLen > outLen) return null;
+    out.set(src.subarray(ip, ip + litLen), op);
+    ip += litLen;
+    op += litLen;
+    if (ip >= iEnd) break;
+    if (ip + 2 > iEnd) return null;
+    const offset = src[ip] | (src[ip + 1] << 8);
+    ip += 2;
+    if (offset === 0 || offset > op) return null;
+    let matchLen = (token & 0x0f) + 4;
+    if ((token & 0x0f) === 15) {
+      let b;
+      do {
+        if (ip >= iEnd) return null;
+        b = src[ip++];
+        matchLen += b;
+      } while (b === 255);
+    }
+    if (op + matchLen > outLen) return null;
+    let matchPos = op - offset;
+    for (let i = 0; i < matchLen; i++) {
+      out[op++] = out[matchPos++];
+    }
+  }
+  return op === outLen ? out : null;
+}
+
 function handleBinaryFrame(buf) {
   if (buf.byteLength < 5) return;
-  const view = new DataView(buf);
-  const msgType = view.getUint8(0);
-  const payloadLen = view.getUint32(1, true);
+  let view = new DataView(buf);
+  let msgType = view.getUint8(0);
+  let payloadLen = view.getUint32(1, true);
   if (buf.byteLength < 5 + payloadLen) return;
+  if ((msgType & 0x80) !== 0) {
+    if (payloadLen < 4) return;
+    const rawLen = view.getUint32(5, true);
+    const decompressed = decompressLz4RawBlock(new Uint8Array(buf), 9, payloadLen - 4, rawLen);
+    if (!decompressed) return;
+    const unpacked = new Uint8Array(5 + rawLen);
+    unpacked[0] = msgType & 0x7f;
+    new DataView(unpacked.buffer).setUint32(1, rawLen, true);
+    unpacked.set(decompressed, 5);
+    buf = unpacked.buffer;
+    view = new DataView(buf);
+    msgType = unpacked[0];
+    payloadLen = rawLen;
+  }
 
   if (msgType === 0x01) {
     if (payloadLen < 24) return;
@@ -2553,6 +2709,8 @@ function handleBinaryFrame(buf) {
     document.getElementById('atlas-info').textContent = `Active Atlas ${width}×${height} (${(pngLen / 1024).toFixed(0)} KB PNG)`;
     document.getElementById('atlas-preview-img').src = objUrl;
 
+    state.atlasDecoding = true;
+    state.pendingAtlasPatches = [];
     const img = new Image();
     img.onload = () => {
       const cvs = document.createElement('canvas');
@@ -2563,6 +2721,7 @@ function handleBinaryFrame(buf) {
       ctx.drawImage(img, 0, 0);
       state.atlasCanvas = cvs;
       state.atlasCtx = ctx;
+      state.atlasDecoding = false;
 
       const tex = new THREE.CanvasTexture(cvs);
       tex.magFilter = THREE.NearestFilter;
@@ -2571,12 +2730,17 @@ function handleBinaryFrame(buf) {
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.needsUpdate = true;
       state.atlasTexture = tex;
-      for (const m of Object.values(mats)) {
+      for (const [mk, m] of Object.entries(mats)) {
+        if (mk === 'dhLod') continue;
         m.map = tex;
         m.needsUpdate = true;
       }
-      URL.revokeObjectURL(objUrl);
+      const queued = state.pendingAtlasPatches.splice(0);
+      for (const q of queued) {
+        applyAtlasPatchBuffer(q.buf, q.payloadLen);
+      }
     };
+    img.onerror = () => { state.atlasDecoding = false; };
     img.src = objUrl;
     wm.renderAll();
 
@@ -2585,6 +2749,7 @@ function handleBinaryFrame(buf) {
     if (payloadLen < 25) return;
     let off = 5;
     const dim = view.getInt32(off, true); off += 4;
+    if (state.dim !== null && dim !== state.dim) return;
     const cx = view.getInt32(off, true); off += 4;
     const cy = view.getInt32(off, true); off += 4;
     const cz = view.getInt32(off, true); off += 4;
@@ -2594,6 +2759,22 @@ function handleBinaryFrame(buf) {
     if (vertexCount > 262144 || indexCount > 786432 || (indexCount % 3) !== 0) return;
 
     const key = `${dim}:${cx}:${cy}:${cz}:${layer}`;
+    if (vertexCount === 0 || indexCount === 0) {
+      const existing = state.meshes.get(key);
+      if (existing) {
+        state.totalTris -= existing.tris;
+        worldRoot.remove(existing.mesh);
+        existing.mesh.geometry.dispose();
+        state.meshes.delete(key);
+      }
+      return;
+    }
+
+    const expectedV2 = 25 + vertexCount * 36 + indexCount * 4;
+    const expectedV1 = 25 + vertexCount * 32 + indexCount * 4;
+    if (payloadLen !== expectedV2 && payloadLen !== expectedV1) return;
+    const isV2 = (payloadLen === expectedV2);
+    const stride = isV2 ? 36 : 32;
     const existing = state.meshes.get(key);
     if (existing) {
       state.totalTris -= existing.tris;
@@ -2601,11 +2782,6 @@ function handleBinaryFrame(buf) {
       existing.mesh.geometry.dispose();
       state.meshes.delete(key);
     }
-    if (vertexCount === 0 || indexCount === 0) return;
-
-    const isV2 = payloadLen >= 25 + vertexCount * 36 + indexCount * 4;
-    const stride = isV2 ? 36 : 32;
-    if (payloadLen < 25 + vertexCount * stride + indexCount * 4) return;
     const positions = new Float32Array(vertexCount * 3);
     const normals = new Float32Array(vertexCount * 3);
     const uvs = new Float32Array(vertexCount * 2);
@@ -2656,19 +2832,135 @@ function handleBinaryFrame(buf) {
     state.totalTris += tris;
     state.meshes.set(key, { mesh, cx, cy, cz, layer, tris });
 
+  } else if (msgType === 0x03) {
+    // DH_LOD_TILE_MESH (`0x03`: either `tier === 0xFF` 256x256 DH block atlas PNG, or compact quad `0x80000000 | quadCount` / legacy Vertex28)
+    if (payloadLen < 21) return;
+    let off = 5;
+    const dim = view.getInt32(off, true); off += 4;
+    const tier = view.getUint8(off); off += 1;
+    if (tier === 0xFF) return; // Ratio atlas handled natively on Vision Pro; desktop renders crisp vertex-lit DH quads
+    if (state.dim !== null && dim !== state.dim) return;
+    const rx = view.getInt32(off, true); off += 4;
+    const rz = view.getInt32(off, true); off += 4;
+    const vertexCount = view.getUint32(off, true); off += 4;
+    const indexCountRaw = view.getUint32(off, true); off += 4;
+    const key = `${dim}:${tier}:${rx}:${rz}`;
+    const existingDh = state.dhMeshes.get(key);
+    if (existingDh) {
+      state.dhTris -= existingDh.tris;
+      dhRoot.remove(existingDh.mesh);
+      existingDh.mesh.geometry.dispose();
+      state.dhMeshes.delete(key);
+    }
+    const isCompact = (indexCountRaw & 0x80000000) !== 0;
+    const quadCount = isCompact ? (indexCountRaw & 0x7fffffff) : 0;
+    const indexCount = isCompact ? (quadCount * 6) : indexCountRaw;
+    if (vertexCount === 0 || indexCount === 0) return;
+
+    let positions, normals, colors, indices;
+    if (isCompact) {
+      if (vertexCount !== quadCount * 4 || payloadLen < 21 + vertexCount * 12) return;
+      positions = new Float32Array(vertexCount * 3);
+      normals = new Float32Array(vertexCount * 3);
+      colors = new Float32Array(vertexCount * 3);
+      indices = new Uint32Array(indexCount);
+      const normLut = [[0,1,0],[0,-1,0],[0,0,-1],[0,0,1],[-1,0,0],[1,0,0],[0,1,0],[0,1,0]];
+      const shadeLut = [1.0, 0.5, 0.8, 0.8, 0.6, 0.6, 1.0, 1.0];
+      for (let i = 0; i < vertexCount; i++) {
+        const ix = view.getInt16(off, true);
+        const iy = view.getInt16(off + 2, true);
+        const iz = view.getInt16(off + 4, true);
+        const r = view.getUint8(off + 6) / 255.0;
+        const g = view.getUint8(off + 7) / 255.0;
+        const b = view.getUint8(off + 8) / 255.0;
+        const packedLight = view.getUint8(off + 10);
+        const flags = view.getUint8(off + 11);
+        off += 12;
+        const nIdx = flags & 0x07;
+        const n = normLut[nIdx];
+        const isWater = (flags & 0x80) !== 0;
+        const sky = ((packedLight >> 4) & 0x0F) / 15.0;
+        const blk = (packedLight & 0x0F) / 15.0;
+        const light = Math.max(0.18, Math.max(sky, blk * 0.92)) * shadeLut[nIdx];
+        positions[i * 3]     = ix;
+        positions[i * 3 + 1] = iy - (isWater ? 0.07 : 0.0);
+        positions[i * 3 + 2] = iz;
+        normals[i * 3]       = n[0];
+        normals[i * 3 + 1]   = n[1];
+        normals[i * 3 + 2]   = n[2];
+        colors[i * 3]        = Math.min(1.0, r * light);
+        colors[i * 3 + 1]    = Math.min(1.0, g * light);
+        colors[i * 3 + 2]    = Math.min(1.0, b * light);
+      }
+      for (let q = 0; q < quadCount; q++) {
+        const b = q * 4, o = q * 6;
+        indices[o] = b; indices[o + 1] = b + 1; indices[o + 2] = b + 2;
+        indices[o + 3] = b; indices[o + 4] = b + 2; indices[o + 5] = b + 3;
+      }
+    } else {
+      if (payloadLen < 21 + vertexCount * 28 + indexCount * 4) return;
+      positions = new Float32Array(vertexCount * 3);
+      normals = new Float32Array(vertexCount * 3);
+      colors = new Float32Array(vertexCount * 3);
+      indices = new Uint32Array(indexCount);
+      for (let i = 0; i < vertexCount; i++) {
+        positions[i * 3]     = view.getFloat32(off, true);
+        positions[i * 3 + 1] = view.getFloat32(off + 4, true);
+        positions[i * 3 + 2] = view.getFloat32(off + 8, true);
+        normals[i * 3]       = view.getFloat32(off + 12, true);
+        normals[i * 3 + 1]   = view.getFloat32(off + 16, true);
+        normals[i * 3 + 2]   = view.getFloat32(off + 20, true);
+        colors[i * 3]        = view.getUint8(off + 24) / 255.0;
+        colors[i * 3 + 1]    = view.getUint8(off + 25) / 255.0;
+        colors[i * 3 + 2]    = view.getUint8(off + 26) / 255.0;
+        off += 28;
+      }
+      for (let i = 0; i < indexCount; i++) {
+        const idx = view.getUint32(off, true);
+        if (idx >= vertexCount) return;
+        indices[i] = idx;
+        off += 4;
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    const mesh = new THREE.Mesh(geo, mats.dhLod);
+    const blocks = 64 << Math.max(0, tier - 1);
+    const tierBias = -0.04 - 0.02 * Math.max(0, tier - 1);
+    mesh.position.set(rx * blocks - state.origin.x, -state.origin.y + tierBias, rz * blocks - state.origin.z);
+    dhRoot.add(mesh);
+    const tris = Math.floor(indexCount / 3);
+    state.dhTris += tris;
+    state.dhMeshes.set(key, { mesh, tier, rx, rz, tris });
+
   } else if (msgType === 0x04) {
-    if (payloadLen >= 17 && view.getUint8(5) === 0) {
+    if (payloadLen >= 17) {
+      const kind = view.getUint8(5);
       const dim = view.getInt32(6, true);
-      const cx = view.getInt32(10, true);
-      const cy = view.getInt32(14, true);
-      const cz = view.getInt32(18, true);
-      const prefix = `${dim}:${cx}:${cy}:${cz}:`;
-      for (const [k, item] of Array.from(state.meshes.entries())) {
-        if (k.startsWith(prefix)) {
-          state.totalTris -= item.tris;
-          worldRoot.remove(item.mesh);
+      const x = view.getInt32(10, true);
+      const yOrTier = view.getInt32(14, true);
+      const z = view.getInt32(18, true);
+      if (kind === 0) {
+        const prefix = `${dim}:${x}:${yOrTier}:${z}:`;
+        for (const [k, item] of Array.from(state.meshes.entries())) {
+          if (k.startsWith(prefix)) {
+            state.totalTris -= item.tris;
+            worldRoot.remove(item.mesh);
+            item.mesh.geometry.dispose();
+            state.meshes.delete(k);
+          }
+        }
+      } else if (kind === 1) {
+        const dhKey = `${dim}:${yOrTier}:${x}:${z}`;
+        const item = state.dhMeshes.get(dhKey);
+        if (item) {
+          state.dhTris -= item.tris;
+          dhRoot.remove(item.mesh);
           item.mesh.geometry.dispose();
-          state.meshes.delete(k);
+          state.dhMeshes.delete(dhKey);
         }
       }
     }
@@ -2698,8 +2990,11 @@ function handleBinaryFrame(buf) {
         clearSceneMeshes();
         state.alerts = [];
         state.inspected = null;
+        state.dim = tick.dim;
+        sendCameraFocus();
+      } else if (tick.dim !== undefined) {
+        state.dim = tick.dim;
       }
-      if (tick.dim !== undefined) state.dim = tick.dim;
       if (!state.originLocked) {
         state.origin.set(tick.originX || 0, tick.originY || 65, tick.originZ || 0);
         state.originLocked = true;
@@ -2755,35 +3050,12 @@ function handleBinaryFrame(buf) {
     } catch {}
 
   } else if (msgType === 0x0C) {
-    if (!state.atlasCtx || !state.atlasTexture || payloadLen < 2) return;
-    let off = 5;
-    const patchCount = view.getUint16(off, true); off += 2;
-    const jobs = [];
-    for (let i = 0; i < patchCount; i++) {
-      if (off + 12 > 5 + payloadLen) break;
-      const dx = view.getUint16(off, true); off += 2;
-      const dy = view.getUint16(off, true); off += 2;
-      const w = view.getUint16(off, true); off += 2;
-      const h = view.getUint16(off, true); off += 2;
-      const pngLen = view.getUint32(off, true); off += 4;
-      if (pngLen <= 0 || off + pngLen > 5 + payloadLen) break;
-      const tileBlob = new Blob([new Uint8Array(buf, off, pngLen)], { type: 'image/png' });
-      off += pngLen;
-      jobs.push(createImageBitmap(tileBlob).then(bmp => ({ dx, dy, w, h, bmp })).catch(() => null));
+    if (payloadLen < 2) return;
+    if (state.atlasDecoding || !state.atlasCtx || !state.atlasTexture) {
+      state.pendingAtlasPatches.push({ buf: buf.slice(0, 5 + payloadLen), payloadLen });
+      return;
     }
-    Promise.all(jobs).then((items) => {
-      let updated = false;
-      for (const it of items) {
-        if (!it) continue;
-        state.atlasCtx.clearRect(it.dx, it.dy, it.w, it.h);
-        state.atlasCtx.drawImage(it.bmp, it.dx, it.dy, it.w, it.h);
-        it.bmp.close();
-        updated = true;
-      }
-      if (updated && state.atlasTexture) {
-        state.atlasTexture.needsUpdate = true;
-      }
-    });
+    applyAtlasPatchBuffer(buf, payloadLen);
   }
 }
 
@@ -2830,6 +3102,7 @@ function animate(now) {
   }
 
   controls.update();
+  if (skyDome.visible) skyDome.position.copy(camera.position);
   renderer.render(scene, camera);
   updatePinnedCardsProjection();
 
@@ -2839,8 +3112,10 @@ function animate(now) {
     const avgMs = frames > 0 ? accumMs / frames : 0;
     state.fps = avgMs > 0 ? Math.min(240, 1000 / avgMs) : 0;
     document.getElementById('dock-fps').textContent = `${state.fps.toFixed(0)} fps`;
+    const lm = document.getElementById('ctrl-live-metrics');
+    if (lm) lm.textContent = `${state.fps.toFixed(0)} fps · ${state.tps.toFixed(1)} TPS · ${state.mspt.toFixed(0)}ms`;
     const fm = document.getElementById('ctrl-footer-meshes');
-    if (fm) fm.textContent = `${state.meshes.size} meshes · ${Math.floor(state.totalTris / 1000)}k tris`;
+    if (fm) fm.textContent = `${state.meshes.size + state.dhMeshes.size} meshes · ${Math.floor((state.totalTris + state.dhTris) / 1000)}k tris`;
     frames = 0;
     accumMs = 0;
     lastPerfEmit = now;

@@ -3,7 +3,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 Write-Host "`n=== 1/3 Bun Guardrails, Binary Wire Protocol, Live WebSocket & Headless Browser E2E ===" -ForegroundColor Cyan
 Push-Location $repoRoot
-bun test tests/gtnhvision.test.ts
+bun test tests/
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 Pop-Location
 

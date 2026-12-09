@@ -206,6 +206,8 @@ final class CustomDashboardStore: ObservableObject {
                     recentInspectedBlocks[rIdx].category = .fluid
                 } else if (m.euCapacityNum ?? 0) > 0 || m.euPercent != nil {
                     recentInspectedBlocks[rIdx].category = .power
+                } else if let modCat = Self.inferCategoryFromModKind(m.modKind) {
+                    recentInspectedBlocks[rIdx].category = modCat
                 }
             }
         }
@@ -325,16 +327,84 @@ final class CustomDashboardStore: ObservableObject {
         return Color.secondary
     }
 
+    private static func inferCategoryFromModKind(_ modKind: String?) -> RecentBlockCategory? {
+        guard let raw = modKind?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let low = raw.lowercased()
+        if low.contains("essentia") || low.contains("jar") || low.contains("thaum") { return .fluid }
+        if low.contains("mana") || low.contains("botania") || low.contains("nuclear") || low.contains("nc") { return .power }
+        if low.contains("ae2") || low.contains("monitor") || low.contains("emitter") { return .item }
+        if low.contains("crop") { return .machine }
+        return nil
+    }
+
+    private static func customModUnit(for m: AssignedBlockMetric) -> String {
+        let low = (m.modKind ?? "").lowercased()
+        if low.contains("mana") || low.contains("botania") { return "Mana" }
+        if low.contains("essentia") || low.contains("jar") || low.contains("thaum") { return "Essentia" }
+        if low.contains("crop") { return "%" }
+        if low.contains("nuclear") || low.contains("nc") || low.contains("heat") || low.contains("reactor") { return "HU" }
+        if low.contains("ae2") || low.contains("monitor") || low.contains("emitter") { return "items" }
+        return "units"
+    }
+
+    private static func customModPercent(_ m: AssignedBlockMetric) -> Double? {
+        if let st = m.customStoredNum, let cap = m.customCapacityNum, cap > 0 {
+            return min(max((st / cap) * 100.0, 0.0), 100.0)
+        }
+        if let rawP = m.progress, rawP >= 0 {
+            return min(max(Double(rawP), 0.0), 1.0) * 100.0
+        }
+        return nil
+    }
+
+    /// True when `customStoredNum` is present AND either `modKind` is explicitly set or standard EU/Fluid/Item fields don't supersede.
+    private static func shouldUseCustomModMetric(_ m: AssignedBlockMetric, field: BlockFieldExtractor) -> Bool {
+        guard m.customStoredNum != nil else { return false }
+        if let mk = m.modKind?.trimmingCharacters(in: .whitespacesAndNewlines), !mk.isEmpty {
+            return true
+        }
+        switch field {
+        case .energyCharge:
+            return m.euPercent == nil && !((m.euCapacityNum ?? 0) > 0 && m.euStoredNum != nil)
+        case .energyRate:
+            return (m.euRate?.isEmpty != false) && m.euRateNum == nil
+        case .fluidLevel:
+            return !((m.fluidCapacity ?? 0) > 0 && m.fluidStored != nil) && m.fluidPercent == nil
+        case .machineProgress:
+            return m.progress == nil || (m.progress ?? -1) < 0
+        case .storageCount:
+            return m.itemCount == nil && (m.drawerSlots?.isEmpty != false)
+        case .machineStatus:
+            return false
+        }
+    }
+
+    private static func mergeExtraLabel(_ baseSecondary: String, extra: String?, displayName: String, fallback: String) -> String {
+        guard let trimmed = extra?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return baseSecondary
+        }
+        if baseSecondary.isEmpty || baseSecondary == displayName || baseSecondary == fallback {
+            return trimmed
+        }
+        if baseSecondary.contains(trimmed) {
+            return baseSecondary
+        }
+        return "\(trimmed) · \(baseSecondary)"
+    }
+
     private static func inferCategory(from result: InspectResult, polled: AssignedBlockMetric?) -> RecentBlockCategory {
         if let p = polled {
             if (p.drawerSlots?.isEmpty == false) || (p.itemCount ?? -1) >= 0 { return .item }
             if (p.fluidCapacity ?? 0) > 0 { return .fluid }
             if (p.euCapacityNum ?? 0) > 0 || p.euPercent != nil { return .power }
+            if let modCat = inferCategoryFromModKind(p.modKind) { return modCat }
         }
-        let low = (result.name + " " + result.category).lowercased()
-        if low.contains("tank") || low.contains("drum") || low.contains("fluid") { return .fluid }
-        if low.contains("drawer") || low.contains("barrel") || low.contains("chest") { return .item }
-        if low.contains("battery") || low.contains("capacitor") || low.contains("lsc") || low.contains("energy") { return .power }
+        let low = (result.name + " " + result.category + " " + result.mod).lowercased()
+        if low.contains("tank") || low.contains("drum") || low.contains("fluid") || low.contains("jar") || low.contains("essentia") { return .fluid }
+        if low.contains("drawer") || low.contains("barrel") || low.contains("chest") || low.contains("monitor") || low.contains("emitter") { return .item }
+        if low.contains("battery") || low.contains("capacitor") || low.contains("lsc") || low.contains("energy") || low.contains("mana") { return .power }
         return .machine
     }
 
@@ -495,21 +565,72 @@ final class CustomDashboardStore: ObservableObject {
             }
 
             let statusFallbackSecondary: String = {
+                if let extra = m?.extraLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+                    return extra
+                }
                 if let st = m?.status, !st.isEmpty, st != "Idle", st != "Running" {
                     return st
                 }
                 return "\(displayName) (\(x), \(y), \(z))"
             }()
 
+            if let m, let customVal = m.customStoredNum, Self.shouldUseCustomModMetric(m, field: field) {
+                let unit = Self.customModUnit(for: m)
+                let cap = m.customCapacityNum ?? 0.0
+                let pct = Self.customModPercent(m)
+                let extra = m.extraLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let primary: String = {
+                    if field == .machineStatus {
+                        return m.status.isEmpty ? "Active" : m.status
+                    }
+                    if field == .machineProgress, let pText = m.progressText, !pText.isEmpty {
+                        return pText
+                    }
+                    if let pct, (field == .energyCharge || field == .fluidLevel || field == .machineProgress || unit == "%") {
+                        return String(format: (field == .machineProgress || unit == "%") ? "%.0f%%" : "%.1f%%", pct)
+                    }
+                    return unit == "%" ? String(format: "%.0f%%", customVal) : Self.formatCompactNumber(customVal)
+                }()
+                let secondary: String = {
+                    if let extra, !extra.isEmpty {
+                        if cap > 0 && !extra.contains("/") && unit != "%" {
+                            return "\(extra) · \(Self.formatCompactNumber(customVal))/\(Self.formatCompactNumber(cap)) \(unit)"
+                        }
+                        return extra
+                    }
+                    if cap > 0 {
+                        return "\(Self.formatCompactNumber(customVal)) / \(Self.formatCompactNumber(cap)) \(unit)"
+                    }
+                    return "\(displayName) · \(unit)"
+                }()
+                let defaultCol: Color = {
+                    if field == .machineStatus {
+                        return Self.statusColor(for: primary)
+                    }
+                    if let pct, (field == .energyCharge || field == .fluidLevel) {
+                        return pct < 15 ? Color.red : (pct < 35 ? Color.orange : widget.accent.color)
+                    }
+                    return widget.accent.color
+                }()
+                return applySingleBlockAnalytics(
+                    primary: primary,
+                    secondary: secondary,
+                    pct: pct,
+                    defaultColor: defaultCol,
+                    unit: field == .machineStatus ? "" : unit
+                )
+            }
+
             switch field {
             case .energyCharge:
                 if let pct = m?.euPercent {
-                    let sec: String = {
+                    let baseSec: String = {
                         if let st = m?.euStored, let cap = m?.euCapacity {
                             return "\(st) / \(cap)"
                         }
                         return displayName
                     }()
+                    let sec = Self.mergeExtraLabel(baseSec, extra: m?.extraLabel, displayName: displayName, fallback: statusFallbackSecondary)
                     let col: Color = pct < 15 ? Color.red : (pct < 40 ? Color.orange : widget.accent.color)
                     return applySingleBlockAnalytics(
                         primary: String(format: "%.1f%%", pct),
@@ -532,9 +653,10 @@ final class CustomDashboardStore: ObservableObject {
                 if let rate = (m?.euRate?.isEmpty == false ? m!.euRate! : nil)
                     ?? (snap?.euText.isEmpty == false ? snap!.euText : nil) {
                     let col: Color = rate.hasPrefix("-") ? Color.orange : widget.accent.color
+                    let sec = Self.mergeExtraLabel(displayName, extra: m?.extraLabel, displayName: displayName, fallback: statusFallbackSecondary)
                     return applySingleBlockAnalytics(
                         primary: rate,
-                        secondary: displayName,
+                        secondary: sec,
                         pct: nil,
                         defaultColor: col,
                         unit: ""
@@ -543,9 +665,10 @@ final class CustomDashboardStore: ObservableObject {
                 if let rateNum = m?.euRateNum {
                     let rateStr = String(format: "%@%@ EU/t", rateNum >= 0 ? "+" : "", Self.formatCompactNumber(rateNum))
                     let col: Color = rateNum < 0 ? Color.orange : widget.accent.color
+                    let sec = Self.mergeExtraLabel(displayName, extra: m?.extraLabel, displayName: displayName, fallback: statusFallbackSecondary)
                     return applySingleBlockAnalytics(
                         primary: rateStr,
-                        secondary: displayName,
+                        secondary: sec,
                         pct: nil,
                         defaultColor: col,
                         unit: ""
@@ -564,9 +687,11 @@ final class CustomDashboardStore: ObservableObject {
                     let pct = m?.fluidPercent ?? min(max((Double(st) / Double(cap)) * 100.0, 0.0), 100.0)
                     let fn = (m?.fluidName?.isEmpty == false) ? m!.fluidName! : "Empty"
                     let col: Color = pct < 12 ? Color.red : (pct < 35 ? Color.orange : widget.accent.color)
+                    let baseSec = "\(Self.formatCompactLiters(st)) / \(Self.formatCompactLiters(cap)) \(fn)"
+                    let sec = Self.mergeExtraLabel(baseSec, extra: m?.extraLabel, displayName: displayName, fallback: statusFallbackSecondary)
                     return applySingleBlockAnalytics(
                         primary: String(format: "%.1f%%", pct),
-                        secondary: "\(Self.formatCompactLiters(st)) / \(Self.formatCompactLiters(cap)) \(fn)",
+                        secondary: sec,
                         pct: pct,
                         defaultColor: col,
                         unit: "L"
@@ -588,9 +713,10 @@ final class CustomDashboardStore: ObservableObject {
                     let pText = (m?.progressText?.isEmpty == false ? m!.progressText! : nil)
                         ?? (snap?.progressText.isEmpty == false ? snap!.progressText : nil)
                         ?? String(format: "%.0f%%", prog * 100.0)
+                    let sec = Self.mergeExtraLabel(displayName, extra: m?.extraLabel, displayName: displayName, fallback: statusFallbackSecondary)
                     return applySingleBlockAnalytics(
                         primary: pText,
-                        secondary: displayName,
+                        secondary: sec,
                         pct: prog * 100.0,
                         defaultColor: widget.accent.color,
                         unit: ""
@@ -608,9 +734,10 @@ final class CustomDashboardStore: ObservableObject {
                 let st = (m?.status.isEmpty == false ? m!.status : nil)
                     ?? (snap?.status.isEmpty == false ? snap!.status : nil)
                     ?? "Standby"
+                let sec = Self.mergeExtraLabel(displayName, extra: m?.extraLabel, displayName: displayName, fallback: statusFallbackSecondary)
                 return applySingleBlockAnalytics(
                     primary: st,
-                    secondary: displayName,
+                    secondary: sec,
                     pct: nil,
                     defaultColor: Self.statusColor(for: st),
                     unit: ""
@@ -621,9 +748,11 @@ final class CustomDashboardStore: ObservableObject {
                     let cap = m?.itemCapacity ?? 0
                     let pctVal: Double? = cap > 0 ? min(max((Double(cnt) / Double(cap)) * 100.0, 0.0), 100.0) : nil
                     let itemLbl = (m?.itemName?.isEmpty == false) ? m!.itemName! : displayName
+                    let baseSec = cap > 0 ? "\(itemLbl) (max \(cap))" : itemLbl
+                    let sec = Self.mergeExtraLabel(baseSec, extra: m?.extraLabel, displayName: displayName, fallback: statusFallbackSecondary)
                     return applySingleBlockAnalytics(
                         primary: "\(cnt)",
-                        secondary: cap > 0 ? "\(itemLbl) (max \(cap))" : itemLbl,
+                        secondary: sec,
                         pct: pctVal,
                         defaultColor: widget.accent.color,
                         unit: "items"
@@ -728,6 +857,28 @@ final class CustomDashboardStore: ObservableObject {
                 if unavailableStatus == nil { unavailableStatus = m.status }
                 continue
             }
+            if let customVal = m.customStoredNum, Self.shouldUseCustomModMetric(m, field: field) {
+                let cCap = max(0.0, m.customCapacityNum ?? 0.0)
+                let cPct = Self.customModPercent(m)
+                storedTotal += customVal
+                capTotal += cCap
+                if sampleUnit.isEmpty {
+                    sampleUnit = Self.customModUnit(for: m)
+                }
+                if labelHint.isEmpty, let extra = m.extraLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+                    labelHint = extra
+                }
+                switch field {
+                case .storageCount, .energyRate:
+                    values.append(customVal)
+                    if let cPct { storagePcts.append(cPct) }
+                case .energyCharge, .fluidLevel, .machineProgress:
+                    if let cPct { values.append(cPct) }
+                case .machineStatus:
+                    if labelHint.isEmpty && !m.status.isEmpty { labelHint = m.status }
+                }
+                continue
+            }
             switch field {
             case .energyCharge:
                 if let st = m.euStoredNum, let cap = m.euCapacityNum, cap > 0 {
@@ -789,6 +940,9 @@ final class CustomDashboardStore: ObservableObject {
                 if let p = m.progress, p >= 0 {
                     values.append(min(max(Double(p), 0.0), 1.0) * 100.0)
                 }
+                if labelHint.isEmpty, let extra = m.extraLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+                    labelHint = extra
+                }
                 sampleUnit = "%"
             case .machineStatus:
                 if labelHint.isEmpty && !m.status.isEmpty { labelHint = m.status }
@@ -837,9 +991,10 @@ final class CustomDashboardStore: ObservableObject {
         switch field {
         case .energyCharge:
             primary = pct.map { String(format: "%.1f%%", $0) } ?? "—"
+            let unitLbl = sampleUnit.isEmpty ? "EU" : sampleUnit
             secondary = capTotal > 0
-                ? "\(Self.formatCompactNumber(storedTotal)) / \(Self.formatCompactNumber(capTotal)) EU (\(blocks.count))"
-                : (unavailableStatus ?? "\(blocks.count) power blocks")
+                ? "\(Self.formatCompactNumber(storedTotal)) / \(Self.formatCompactNumber(capTotal)) \(unitLbl) (\(blocks.count))"
+                : (unavailableStatus ?? (labelHint.isEmpty ? "\(blocks.count) power blocks" : labelHint))
         case .energyRate:
             if values.isEmpty {
                 primary = "—"
@@ -858,12 +1013,19 @@ final class CustomDashboardStore: ObservableObject {
             }
         case .fluidLevel:
             primary = pct.map { String(format: "%.1f%%", $0) } ?? "—"
-            let fn = labelHint.isEmpty ? "Fluid" : labelHint
-            let safeStored = storedTotal.isFinite ? Int64(min(max(storedTotal, 0), 9.0e18)) : 0
-            let safeCap = capTotal.isFinite ? Int64(min(max(capTotal, 0), 9.0e18)) : 0
-            secondary = capTotal > 0
-                ? "\(Self.formatCompactLiters(safeStored)) / \(Self.formatCompactLiters(safeCap)) \(fn)"
-                : (unavailableStatus ?? "\(blocks.count) tanks")
+            if !sampleUnit.isEmpty && sampleUnit != "L" {
+                let detail = labelHint.isEmpty ? sampleUnit : labelHint
+                secondary = capTotal > 0
+                    ? "\(Self.formatCompactNumber(storedTotal)) / \(Self.formatCompactNumber(capTotal)) \(detail)"
+                    : (unavailableStatus ?? detail)
+            } else {
+                let fn = labelHint.isEmpty ? "Fluid" : labelHint
+                let safeStored = storedTotal.isFinite ? Int64(min(max(storedTotal, 0), 9.0e18)) : 0
+                let safeCap = capTotal.isFinite ? Int64(min(max(capTotal, 0), 9.0e18)) : 0
+                secondary = capTotal > 0
+                    ? "\(Self.formatCompactLiters(safeStored)) / \(Self.formatCompactLiters(safeCap)) \(fn)"
+                    : (unavailableStatus ?? "\(blocks.count) tanks")
+            }
         case .storageCount:
             if values.isEmpty {
                 primary = "—"
@@ -883,7 +1045,7 @@ final class CustomDashboardStore: ObservableObject {
             }
         case .machineProgress:
             primary = pct.map { String(format: "%.0f%%", $0) } ?? "—"
-            secondary = unavailableStatus ?? "\(blocks.count) machines"
+            secondary = !labelHint.isEmpty ? labelHint : (unavailableStatus ?? "\(blocks.count) machines")
         case .machineStatus:
             primary = !labelHint.isEmpty ? labelHint : (unavailableStatus ?? "Standby")
             secondary = "\(blocks.count) blocks"
@@ -918,6 +1080,11 @@ final class CustomDashboardStore: ObservableObject {
         case .worldBlock(let x, let y, let z, _, let field, _):
             guard let m = polledBlockMetrics["\(x),\(y),\(z)"],
                   !Self.isUnavailableMetric(m) else { return nil }
+            if let customVal = m.customStoredNum, Self.shouldUseCustomModMetric(m, field: field) {
+                let cap = max(0.0, m.customCapacityNum ?? 0.0)
+                let pct = Self.customModPercent(m)
+                return (customVal, customVal, cap, pct)
+            }
             switch field {
             case .energyCharge:
                 if let st = m.euStoredNum, let cap = m.euCapacityNum, cap > 0 {
@@ -963,6 +1130,17 @@ final class CustomDashboardStore: ObservableObject {
             for b in blocks {
                 guard let m = polledBlockMetrics[b.coordKey],
                       !Self.isUnavailableMetric(m) else { continue }
+                if let customVal = m.customStoredNum, Self.shouldUseCustomModMetric(m, field: field) {
+                    let cCap = max(0.0, m.customCapacityNum ?? 0.0)
+                    st += customVal
+                    cap += cCap
+                    hasExactStoredCap = true
+                    rawValues.append(customVal)
+                    if let cPct = Self.customModPercent(m) {
+                        pcts.append(cPct)
+                    }
+                    continue
+                }
                 switch field {
                 case .energyCharge:
                     if let s = m.euStoredNum, let c = m.euCapacityNum, c > 0 {
@@ -1138,6 +1316,21 @@ final class CustomDashboardStore: ObservableObject {
         let spec = CustomDashboardSpec.powerGridTemplate()
         dashboards.append(spec)
         activeDashboardId = spec.id
+        save()
+        return spec
+    }
+
+    /// Creates & persists one of the 4 Wave 3 Starter Blueprints, auto-binding matching blocks from `recentInspectedBlocks`.
+    @discardableResult
+    func createStarterBlueprint(_ kind: DashboardBlueprintKind, defaultDim: Int32? = nil) -> CustomDashboardSpec {
+        let spec = CustomDashboardSpec.makeStarterBlueprint(
+            kind,
+            recentBlocks: recentInspectedBlocks,
+            defaultDim: defaultDim ?? lastObservedDimension
+        )
+        dashboards.append(spec)
+        activeDashboardId = spec.id
+        recomputeTriggeredBeacons()
         save()
         return spec
     }

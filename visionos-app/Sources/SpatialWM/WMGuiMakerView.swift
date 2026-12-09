@@ -168,6 +168,73 @@ struct WMGuiMakerView: View {
                 .hoverEffect(.highlight)
             }
 
+            // Wave 3 1-Tap Starter Blueprints Strip (Apple HIG >= 48pt targets, auto-binds recentInspectedBlocks & pops out!)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.cyan)
+                    Text("Starter Blueprints (1-Tap Spawn)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.secondary)
+                    Spacer(minLength: 4)
+                    if !dashboardStore.recentInspectedBlocks.isEmpty {
+                        Text("Auto-binds \(dashboardStore.recentInspectedBlocks.count) recent block\(dashboardStore.recentInspectedBlocks.count == 1 ? "" : "s")")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.cyan)
+                    }
+                }
+
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                    spacing: 10
+                ) {
+                    ForEach(DashboardBlueprintKind.allCases) { bp in
+                        let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        Button {
+                            renamingDashboardId = nil
+                            confirmDeleteDashboardId = nil
+                            resetComposer()
+                            let created = dashboardStore.createStarterBlueprint(bp, defaultDim: sceneManager.currentDimension)
+                            _ = wm.popOutDashboard(created)
+                            wm.showToast("Spawned \"\(created.title)\"", canUndo: false)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: bp.icon)
+                                    .font(.callout.weight(.bold))
+                                    .foregroundStyle(bp.accent.color)
+                                    .frame(width: 32, height: 32)
+                                    .background(bp.accent.color.opacity(0.18), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(bp.title)
+                                        .font(.callout.weight(.bold))
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1)
+                                    Text(bp.subtitle)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Color.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                            .background(bp.accent.color.opacity(0.09), in: cardShape)
+                            .overlay(
+                                cardShape.strokeBorder(bp.accent.color.opacity(0.32), lineWidth: 1.0)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contentShape(.hoverEffect, cardShape)
+                        .hoverEffect(.highlight)
+                        .help("Create and spawn \"\(bp.title)\" starter blueprint")
+                    }
+                }
+            }
+            .padding(12)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous))
+
             // Saved GUIs list (strictly vertical, zero sidescrolling)
             ForEach(dashboardStore.dashboards) { dash in
                 let isSelected = (dashboardStore.activeDashboard?.id == dash.id)

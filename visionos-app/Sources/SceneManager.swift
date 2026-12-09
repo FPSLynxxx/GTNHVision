@@ -57,6 +57,51 @@ struct DhRingKey: Hashable {
     let qz: Int32
 }
 
+/// Horizontal `2×1×2` (`32×16×32` block) super-chunk cluster key for `RenderLayer.opaque`:
+/// merges up to 4 neighboring `16×16×16` opaque subchunks at the same Y-slab `cy` into a single
+/// `LowLevelMesh` `ModelEntity` (~3.5–4× fewer draw calls) while preserving O(1) single-slab `maxSubchunkY` cutaway!
+struct OpaqueClusterKey: Hashable {
+    let dim: Int32
+    let gx: Int32
+    let cy: Int32
+    let gz: Int32
+
+    static func floorDiv2(_ a: Int32) -> Int32 {
+        let q = a / 2
+        let r = a % 2
+        return (r != 0 && a < 0) ? (q - 1) : q
+    }
+
+    init(dim: Int32, gx: Int32, cy: Int32, gz: Int32) {
+        self.dim = dim
+        self.gx = gx
+        self.cy = cy
+        self.gz = gz
+    }
+
+    init(subchunkKey key: SubchunkKey) {
+        self.dim = key.dim
+        self.gx = Self.floorDiv2(key.cx)
+        self.cy = key.cy
+        self.gz = Self.floorDiv2(key.cz)
+    }
+
+    /// Local block offset `(0 or 16, 0, 0 or 16)` of subchunk `(cx, cz)` inside this `32×16×32` cluster.
+    func localSubchunkOffset(cx: Int32, cz: Int32) -> SIMD3<Float> {
+        SIMD3<Float>(
+            Float((cx - gx * 2) * 16),
+            0.0,
+            Float((cz - gz * 2) * 16)
+        )
+    }
+}
+
+private struct StoredOpaqueSubchunk {
+    let vertices: [StockMinecraftVertex]
+    let indices: [UInt32]
+    let localBounds: BoundingBox
+}
+
 enum TabletopFootprintPreset: String, CaseIterable, Identifiable {
     case deskRadar = "Desk Radar"
     case closeInspect = "Close Inspect"
@@ -291,6 +336,9 @@ final class SceneManager: ObservableObject {
             if dhLodEnabled != enabled {
                 dhLodEnabled = enabled
             }
+            if !enabled && (!dhTileStore.isEmpty || !dhRingEntities.isEmpty) {
+                clearDhLodTiles()
+            }
             updateDhFogRange()
         }
     }
@@ -299,6 +347,10 @@ final class SceneManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(Int(dhQualityPreset.rawValue), forKey: "gtnh.dh.qualityPreset")
             UserDefaults.standard.set(dhQualityPreset != .fast, forKey: "gtnh.dh.highQuality")
+            // Release oversized previous-tier GPU buffers immediately on quality step-down (prevents 1.98 GB double-buffered RSS spikes!)
+            if dhQualityPreset.rawValue < oldValue.rawValue && (!dhTileStore.isEmpty || !dhRingEntities.isEmpty) {
+                clearDhLodTiles()
+            }
         }
     }
     var dhHighQuality: Bool {
@@ -638,7 +690,7 @@ final class SceneManager: ObservableObject {
             applyTimeOfDayLighting()
         }
     }
-    var pendingMeshCount: Int { pendingByKey.count + dirtyDhRings.count }
+    var pendingMeshCount: Int { pendingByKey.count + dirtyOpaqueClusters.count + dirtyDhRings.count }
 
     @Published var xrayFilter: XRayFilter = .off {
         didSet {
@@ -666,6 +718,19 @@ final class SceneManager: ObservableObject {
     }
 
     private var entities: [SubchunkKey: ModelEntity] = [:]
+    /// `2×1×2` (`32×16×32` block) merged opaque super-chunk storage & entities (`RenderLayer.opaque` stock shader path).
+    private var opaqueSubchunkStore: [SubchunkKey: StoredOpaqueSubchunk] = [:]
+    private var opaqueClusterMembers: [OpaqueClusterKey: Set<SubchunkKey>] = [:]
+    private var opaqueClusterEntities: [OpaqueClusterKey: ModelEntity] = [:]
+    private var opaqueClusterLocalBounds: [OpaqueClusterKey: BoundingBox] = [:]
+    private var opaqueClusterTriCounts: [OpaqueClusterKey: Int] = [:]
+    private var opaqueClusterRevision: [OpaqueClusterKey: UInt64] = [:]
+    private var dirtyOpaqueClusters: Set<OpaqueClusterKey> = []
+    private var pendingClusterCollisionKeys: Set<OpaqueClusterKey> = []
+    private var deferredClusterCollisionDeadline: [OpaqueClusterKey: TimeInterval] = [:]
+    private var clusterCollisionTasks: [OpaqueClusterKey: Task<Void, Never>] = [:]
+    private var clusterCollisionTaskIds: [OpaqueClusterKey: UInt64] = [:]
+    private var lastClusterCollisionBuildTime: [OpaqueClusterKey: TimeInterval] = [:]
     /// Dedicated layer parent nodes under `worldRoot` so toggling X-Ray updates 5 entities (< 0.01 ms CPU)
     /// instead of rebuilding hundreds of ModelComponent material bindings!
     private let layerOpaqueRoot = Entity()
@@ -1483,6 +1548,19 @@ final class SceneManager: ObservableObject {
         }
     }
 
+    private func removeOpaqueClusterEntity(for clusterKey: OpaqueClusterKey) {
+        clusterCollisionTasks.removeValue(forKey: clusterKey)?.cancel()
+        clusterCollisionTaskIds.removeValue(forKey: clusterKey)
+        pendingClusterCollisionKeys.remove(clusterKey)
+        deferredClusterCollisionDeadline.removeValue(forKey: clusterKey)
+        lastClusterCollisionBuildTime.removeValue(forKey: clusterKey)
+        opaqueClusterLocalBounds.removeValue(forKey: clusterKey)
+        opaqueClusterTriCounts.removeValue(forKey: clusterKey)
+        if let ent = opaqueClusterEntities.removeValue(forKey: clusterKey) {
+            ent.removeFromParent()
+        }
+    }
+
     func unloadSubchunk(dim: Int32, cx: Int32, cy: Int32, cz: Int32) {
         var removed = false
         for layer in RenderLayer.allCases {
@@ -1497,12 +1575,36 @@ final class SceneManager: ObservableObject {
             lastCollisionBuildTime.removeValue(forKey: key)
             pendingByKey.removeValue(forKey: key)
             lowLevelMeshKeys.remove(key)
-            chunkLocalBounds.removeValue(forKey: key)
+            if chunkLocalBounds.removeValue(forKey: key) != nil {
+                removed = true
+            }
+            let oldTris = triangleCounts.removeValue(forKey: key) ?? 0
+            if oldTris > 0 {
+                runningTriangleTotal = max(0, runningTriangleTotal - oldTris)
+                removed = true
+            }
             if let existing = entities.removeValue(forKey: key) {
                 existing.removeFromParent()
                 entityColorBuckets.removeValue(forKey: key)
-                if let oldTris = triangleCounts.removeValue(forKey: key) {
-                    runningTriangleTotal = max(0, runningTriangleTotal - oldTris)
+                removed = true
+            }
+            if layer == .opaque, opaqueSubchunkStore.removeValue(forKey: key) != nil {
+                let clusterKey = OpaqueClusterKey(subchunkKey: key)
+                opaqueClusterRevision[clusterKey, default: 0] &+= 1
+                if var members = opaqueClusterMembers[clusterKey] {
+                    members.remove(key)
+                    if members.isEmpty {
+                        opaqueClusterMembers.removeValue(forKey: clusterKey)
+                        dirtyOpaqueClusters.remove(clusterKey)
+                        removeOpaqueClusterEntity(for: clusterKey)
+                    } else {
+                        opaqueClusterMembers[clusterKey] = members
+                        opaqueClusterTriCounts[clusterKey] = max(0, (opaqueClusterTriCounts[clusterKey] ?? 0) - oldTris)
+                        dirtyOpaqueClusters.insert(clusterKey)
+                    }
+                } else {
+                    dirtyOpaqueClusters.remove(clusterKey)
+                    removeOpaqueClusterEntity(for: clusterKey)
                 }
                 removed = true
             }
@@ -1511,7 +1613,7 @@ final class SceneManager: ObservableObject {
             recomputeCachedWorldBounds()
             fovCullingNeedsRefresh = true
             if !isFovCullingActive {
-                activeEntitiesCount = entities.count + dhRingEntities.count
+                activeEntitiesCount = entities.count + opaqueClusterEntities.count + dhRingEntities.count
                 activeTriangles = runningTriangleTotal + runningDhTriangleTotal
             }
         }
@@ -1613,6 +1715,9 @@ final class SceneManager: ObservableObject {
             worldOrigin = origin
             for (key, entity) in entities {
                 entity.position = subchunkPosition(for: key)
+            }
+            for (clusterKey, entity) in opaqueClusterEntities {
+                entity.position = opaqueClusterPosition(for: clusterKey)
             }
             for (ringKey, entity) in dhRingEntities {
                 let builtOrigin = dhRingBuiltOrigin[ringKey] ?? worldOrigin
@@ -1838,7 +1943,7 @@ final class SceneManager: ObservableObject {
 
     private func scheduleMirroredAtlasBlit() {
         guard hasPendingMirroredAtlasBlit, !isAtlasBlitInFlight else { return }
-        let isLoadingMeshes = !pendingOrder.isEmpty || !dirtyDhRings.isEmpty
+        let isLoadingMeshes = !pendingOrder.isEmpty || !dirtyOpaqueClusters.isEmpty || !dirtyDhRings.isEmpty
         if !hasPendingNewAtlasSlot && (isLoadingMeshes || !animatedTexturesEnabled) {
             return
         }
@@ -2049,6 +2154,12 @@ final class SceneManager: ObservableObject {
         pendingCollisionKeys.removeAll()
         deferredCollisionDeadline.removeAll()
         lastCollisionBuildTime.removeAll()
+        for (_, task) in clusterCollisionTasks { task.cancel() }
+        clusterCollisionTasks.removeAll()
+        clusterCollisionTaskIds.removeAll()
+        pendingClusterCollisionKeys.removeAll()
+        deferredClusterCollisionDeadline.removeAll()
+        lastClusterCollisionBuildTime.removeAll()
         lastInteractiveRefChunk = nil
         pendingByKey.removeAll()
         pendingOrder.removeAll()
@@ -2056,6 +2167,16 @@ final class SceneManager: ObservableObject {
             entity.removeFromParent()
         }
         entities.removeAll()
+        for (_, entity) in opaqueClusterEntities {
+            entity.removeFromParent()
+        }
+        opaqueClusterEntities.removeAll()
+        opaqueSubchunkStore.removeAll()
+        opaqueClusterMembers.removeAll()
+        opaqueClusterLocalBounds.removeAll()
+        opaqueClusterTriCounts.removeAll()
+        opaqueClusterRevision.removeAll()
+        dirtyOpaqueClusters.removeAll()
         entityColorBuckets.removeAll()
         lowLevelMeshKeys.removeAll()
         chunkLocalBounds.removeAll()
@@ -2191,12 +2312,35 @@ final class SceneManager: ObservableObject {
             if entity.isEnabled != visible {
                 entity.isEnabled = visible
             }
-            if visible {
+            if visible && layerParent(for: key.layer).isEnabled {
                 visibleMeshes += 1
                 visibleTris += (triangleCounts[key] ?? 0)
             }
         }
 
+        let opaqueRootActive = layerOpaqueRoot.isEnabled
+        for (clusterKey, entity) in opaqueClusterEntities {
+            let yOk = Int(clusterKey.cy) >= minY && Int(clusterKey.cy) <= maxY
+            let visible: Bool
+            if !yOk {
+                visible = false
+            } else if let lb = opaqueClusterLocalBounds[clusterKey] {
+                let p = entity.position
+                visible = frustum.intersects(minP: p + lb.min, maxP: p + lb.max)
+            } else {
+                let p = entity.position
+                visible = frustum.intersects(minP: p, maxP: p + SIMD3<Float>(32, 16, 32))
+            }
+            if entity.isEnabled != visible {
+                entity.isEnabled = visible
+            }
+            if visible && opaqueRootActive {
+                visibleMeshes += 1
+                visibleTris += (opaqueClusterTriCounts[clusterKey] ?? 0)
+            }
+        }
+
+        let dhRootActive = dhLodRoot.isEnabled
         for (ringKey, entity) in dhRingEntities {
             let visible: Bool
             if let lb = dhRingLocalBounds[ringKey] {
@@ -2208,7 +2352,7 @@ final class SceneManager: ObservableObject {
             if entity.isEnabled != visible {
                 entity.isEnabled = visible
             }
-            if visible {
+            if visible && dhRootActive {
                 visibleMeshes += 1
                 visibleTris += (dhRingTriCounts[ringKey] ?? 0)
             }
@@ -2230,12 +2374,18 @@ final class SceneManager: ObservableObject {
                 entity.isEnabled = yOk
             }
         }
+        for (clusterKey, entity) in opaqueClusterEntities {
+            let yOk = Int(clusterKey.cy) >= minY && Int(clusterKey.cy) <= maxY
+            if entity.isEnabled != yOk {
+                entity.isEnabled = yOk
+            }
+        }
         for (_, entity) in dhRingEntities {
             if !entity.isEnabled {
                 entity.isEnabled = true
             }
         }
-        activeEntitiesCount = entities.count + dhRingEntities.count
+        activeEntitiesCount = entities.count + opaqueClusterEntities.count + dhRingEntities.count
         activeTriangles = runningTriangleTotal + runningDhTriangleTotal
     }
 
@@ -2285,7 +2435,7 @@ final class SceneManager: ObservableObject {
         runningDhTriangleTotal = 0
         activeDhTileCount = 0
         activeDhTriangles = 0
-        activeEntitiesCount = entities.count
+        activeEntitiesCount = entities.count + opaqueClusterEntities.count
         activeTriangles = runningTriangleTotal
     }
 
@@ -2306,7 +2456,10 @@ final class SceneManager: ObservableObject {
                 lastDhTileArrivalTime = CACurrentMediaTime()
                 activeDhTileCount = dhTileStore.count
                 activeDhTriangles = runningDhTriangleTotal
-                activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+                fovCullingNeedsRefresh = true
+                if !isFovCullingActive {
+                    activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+                }
             }
             return
         }
@@ -2370,7 +2523,10 @@ final class SceneManager: ObservableObject {
         lastDhTileArrivalTime = CACurrentMediaTime()
         activeDhTileCount = dhTileStore.count
         activeDhTriangles = runningDhTriangleTotal
-        activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+        fovCullingNeedsRefresh = true
+        if !isFovCullingActive {
+            activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+        }
     }
 
     func unloadDhLodTile(dim: Int32, tier: UInt8, rx: Int32, rz: Int32) {
@@ -2385,7 +2541,10 @@ final class SceneManager: ObservableObject {
             lastDhTileArrivalTime = CACurrentMediaTime()
             activeDhTileCount = dhTileStore.count
             activeDhTriangles = runningDhTriangleTotal
-            activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+            fovCullingNeedsRefresh = true
+            if !isFovCullingActive {
+                activeTriangles = runningTriangleTotal + runningDhTriangleTotal
+            }
         }
     }
 
@@ -2702,7 +2861,7 @@ final class SceneManager: ObservableObject {
     /// Reassigns updated value-type `ShaderGraphMaterial` / `PhysicallyBasedMaterial` structs onto all loaded chunk entities
     /// whenever the atlas installs or the quantized solar/weather `dayTint` bucket changes.
     private func rebindMaterialsOnLoadedEntities() {
-        guard !entities.isEmpty else { return }
+        guard !entities.isEmpty || !opaqueClusterEntities.isEmpty else { return }
         for (key, entity) in entities {
             if isOpaqueGhostActive && isOpaqueLayer(key.layer) {
                 if lowLevelMeshKeys.contains(key) {
@@ -2715,6 +2874,16 @@ final class SceneManager: ObservableObject {
                 entity.model?.materials = [sm]
             } else if let buckets = entityColorBuckets[key], !buckets.isEmpty {
                 entity.model?.materials = buckets.map { material(for: key.layer, rgb: $0) }
+            }
+        }
+        if !opaqueClusterEntities.isEmpty {
+            let clusterMat: RealityKit.Material? = isOpaqueGhostActive
+                ? resolvedStockGhostMaterial()
+                : stockMaterial(for: .opaque)
+            if let clusterMat {
+                for (_, entity) in opaqueClusterEntities {
+                    entity.model?.materials = [clusterMat]
+                }
             }
         }
     }
@@ -2738,7 +2907,7 @@ final class SceneManager: ObservableObject {
             && !dirtyDhRings.isEmpty
             && ((nowT - lastDhTileArrivalTime) >= 0.12 || dirtyDhBatchChanges >= 16)
 
-        if pendingOrder.isEmpty && !dhReady {
+        if pendingOrder.isEmpty && dirtyOpaqueClusters.isEmpty && !dhReady {
             // Once mesh queues are idle, flush deferred static collision BVHs (2/tick) & brand-new atlas slots!
             drainDeferredCollisions(limit: 2)
             if hasPendingMirroredAtlasBlit && !isAtlasBlitInFlight && (hasPendingNewAtlasSlot || animatedTexturesEnabled) {
@@ -2813,16 +2982,30 @@ final class SceneManager: ObservableObject {
             let gen = self.worldGeneration
             let dhGen = self.dhGeneration
             let canStock = self.isStockShaderReady
+            let useOpaqueClustering = canStock && self.stockMaterial(for: .opaque) != nil
+
+            let opaqueBatch: [NearSubchunkPacket]
+            let otherNearBatch: [NearSubchunkPacket]
+            if useOpaqueClustering {
+                opaqueBatch = nearBatch.filter { $0.key.layer == .opaque }
+                otherNearBatch = nearBatch.filter { $0.key.layer != .opaque }
+            } else {
+                opaqueBatch = []
+                otherNearBatch = nearBatch
+            }
 
             // Pack all queued near vertex buffers genuinely IN PARALLEL off the main thread, then fast-memcpy into LowLevelMesh!
             var prebuiltNear: [SubchunkKey: (mesh: MeshResource, bounds: BoundingBox)] = [:]
-            if canStock && !nearBatch.isEmpty {
-                let candidates = nearBatch.filter { !$0.indices.isEmpty && self.stockMaterial(for: $0.key.layer) != nil }
-                if !candidates.isEmpty {
+            var packedOpaqueByKey: [SubchunkKey: StoredOpaqueSubchunk] = [:]
+            if canStock && (!otherNearBatch.isEmpty || !opaqueBatch.isEmpty) {
+                let otherCandidates = otherNearBatch.filter { !$0.indices.isEmpty && self.stockMaterial(for: $0.key.layer) != nil }
+                let opaqueCandidates = opaqueBatch.filter { !$0.indices.isEmpty }
+                let allCandidates = otherCandidates + opaqueCandidates
+                if !allCandidates.isEmpty {
                     var packedNear: [(SubchunkKey, [StockMinecraftVertex], [UInt32], BoundingBox)] = []
-                    packedNear.reserveCapacity(candidates.count)
+                    packedNear.reserveCapacity(allCandidates.count)
                     await withTaskGroup(of: (SubchunkKey, [StockMinecraftVertex], [UInt32], BoundingBox)?.self) { group in
-                        for pkt in candidates {
+                        for pkt in allCandidates {
                             group.addTask {
                                 guard let packed = Self.packLowLevelStockBuffers(pkt) else { return nil }
                                 return (pkt.key, packed.vertices, pkt.indices, packed.bounds)
@@ -2833,8 +3016,146 @@ final class SceneManager: ObservableObject {
                         }
                     }
                     for (k, verts, indices, bounds) in packedNear {
-                        if let mesh = await self.uploadLowLevelStockMesh(vertices: verts, indices: indices, bounds: bounds) {
+                        if useOpaqueClustering && k.layer == .opaque {
+                            packedOpaqueByKey[k] = StoredOpaqueSubchunk(vertices: verts, indices: indices, localBounds: bounds)
+                        } else if let mesh = await self.uploadLowLevelStockMesh(vertices: verts, indices: indices, bounds: bounds) {
                             prebuiltNear[k] = (mesh, bounds)
+                        }
+                    }
+                }
+            }
+
+            guard gen == self.worldGeneration else { return }
+
+            // Ingest updated `.opaque` subchunks into `opaqueSubchunkStore` and collect dirty `2×1×2` super-chunk clusters.
+            var needsWorldBoundsRecompute = false
+            var changed = false
+            if useOpaqueClustering && !opaqueBatch.isEmpty {
+                let minY = self.effectiveMinSubchunkY
+                for pkt in opaqueBatch {
+                    let key = pkt.key
+                    if self.hasSeenDimension && key.dim != self.currentDimension { continue }
+                    if self.unloadedWhileAwaiting.contains(key) { continue }
+                    // Clean up any legacy per-subchunk entity if one ever existed for this key
+                    self.collisionTasks.removeValue(forKey: key)?.cancel()
+                    self.collisionTaskIds.removeValue(forKey: key)
+                    self.pendingCollisionKeys.remove(key)
+                    self.deferredCollisionDeadline.removeValue(forKey: key)
+                    self.lastCollisionBuildTime.removeValue(forKey: key)
+                    self.lowLevelMeshKeys.remove(key)
+                    if let legacyEnt = self.entities.removeValue(forKey: key) {
+                        legacyEnt.removeFromParent()
+                        self.entityColorBuckets.removeValue(forKey: key)
+                    }
+
+                    let clusterKey = OpaqueClusterKey(subchunkKey: key)
+                    if pkt.indices.isEmpty || packedOpaqueByKey[key] == nil {
+                        self.opaqueSubchunkStore.removeValue(forKey: key)
+                        if var members = self.opaqueClusterMembers[clusterKey] {
+                            members.remove(key)
+                            if members.isEmpty {
+                                self.opaqueClusterMembers.removeValue(forKey: clusterKey)
+                            } else {
+                                self.opaqueClusterMembers[clusterKey] = members
+                            }
+                        }
+                        if self.chunkLocalBounds.removeValue(forKey: key) != nil {
+                            needsWorldBoundsRecompute = true
+                        }
+                        if let oldTris = self.triangleCounts.removeValue(forKey: key) {
+                            self.runningTriangleTotal = max(0, self.runningTriangleTotal - oldTris)
+                        }
+                    } else if let stored = packedOpaqueByKey[key] {
+                        self.opaqueSubchunkStore[key] = stored
+                        self.opaqueClusterMembers[clusterKey, default: []].insert(key)
+                        self.chunkLocalBounds[key] = stored.localBounds
+                        if Int(key.cy) >= minY && Int(key.cy) <= self.maxSubchunkY {
+                            let subPos = self.subchunkPosition(for: key)
+                            let wb = BoundingBox(min: stored.localBounds.min + subPos, max: stored.localBounds.max + subPos)
+                            if let cur = self.cachedWorldChunkBounds {
+                                self.cachedWorldChunkBounds = BoundingBox(min: simd_min(cur.min, wb.min), max: simd_max(cur.max, wb.max))
+                            } else {
+                                self.cachedWorldChunkBounds = wb
+                            }
+                        }
+                        let newTris = stored.indices.count / 3
+                        let oldTris = self.triangleCounts[key] ?? 0
+                        self.triangleCounts[key] = newTris
+                        self.runningTriangleTotal = max(0, self.runningTriangleTotal - oldTris + newTris)
+                    }
+                    self.opaqueClusterRevision[clusterKey, default: 0] &+= 1
+                    self.dirtyOpaqueClusters.insert(clusterKey)
+                    changed = true
+                }
+            }
+            if needsWorldBoundsRecompute {
+                self.recomputeCachedWorldBounds()
+            }
+
+            // Pack & upload dirty `2×1×2` opaque super-chunk clusters IN PARALLEL off the main thread.
+            var prebuiltOpaqueClusters: [(OpaqueClusterKey, UInt64, MeshResource, BoundingBox, Int)] = []
+            if useOpaqueClustering && !self.dirtyOpaqueClusters.isEmpty {
+                let clustersToDrain: [OpaqueClusterKey]
+                if self.dirtyOpaqueClusters.count > 16 && self.hasLockedWorldOrigin {
+                    let fgx = focus.x / 32.0
+                    let fcy = focus.y / 16.0
+                    let fgz = focus.z / 32.0
+                    let sortedClusters = self.dirtyOpaqueClusters.sorted { lhs, rhs in
+                        let ldx = Float(lhs.gx) + 0.5 - fgx
+                        let ldy = Float(lhs.cy) + 0.5 - fcy
+                        let ldz = Float(lhs.gz) + 0.5 - fgz
+                        let rdx = Float(rhs.gx) + 0.5 - fgx
+                        let rdy = Float(rhs.cy) + 0.5 - fcy
+                        let rdz = Float(rhs.gz) + 0.5 - fgz
+                        return (ldx * ldx + ldy * ldy + ldz * ldz) < (rdx * rdx + rdy * rdy + rdz * rdz)
+                    }
+                    clustersToDrain = Array(sortedClusters.prefix(16))
+                } else {
+                    clustersToDrain = Array(self.dirtyOpaqueClusters)
+                }
+
+                var jobs: [(OpaqueClusterKey, UInt64, [(SubchunkKey, StoredOpaqueSubchunk)])] = []
+                jobs.reserveCapacity(clustersToDrain.count)
+                for ck in clustersToDrain {
+                    self.dirtyOpaqueClusters.remove(ck)
+                    let rev = self.opaqueClusterRevision[ck] ?? 0
+                    let sortedKeys = (self.opaqueClusterMembers[ck] ?? []).sorted {
+                        if $0.cx != $1.cx { return $0.cx < $1.cx }
+                        return $0.cz < $1.cz
+                    }
+                    let members: [(SubchunkKey, StoredOpaqueSubchunk)] = sortedKeys.compactMap { k in
+                        guard let s = self.opaqueSubchunkStore[k] else { return nil }
+                        return (k, s)
+                    }
+                    if members.isEmpty {
+                        self.removeOpaqueClusterEntity(for: ck)
+                        changed = true
+                    } else {
+                        jobs.append((ck, rev, members))
+                    }
+                }
+
+                if !jobs.isEmpty {
+                    var packedClusters: [(OpaqueClusterKey, UInt64, [StockMinecraftVertex], [UInt32], BoundingBox)] = []
+                    packedClusters.reserveCapacity(jobs.count)
+                    await withTaskGroup(of: (OpaqueClusterKey, UInt64, [StockMinecraftVertex], [UInt32], BoundingBox)?.self) { group in
+                        for (ck, rev, members) in jobs {
+                            group.addTask {
+                                guard let merged = Self.packMergedOpaqueClusterBuffers(clusterKey: ck, members: members) else {
+                                    return nil
+                                }
+                                return (ck, rev, merged.vertices, merged.indices, merged.bounds)
+                            }
+                        }
+                        for await item in group {
+                            if let item { packedClusters.append(item) }
+                        }
+                    }
+                    for (ck, rev, verts, indices, bounds) in packedClusters {
+                        guard gen == self.worldGeneration else { return }
+                        guard (self.opaqueClusterRevision[ck] ?? 0) == rev else { continue }
+                        if let mesh = await self.uploadLowLevelStockMesh(vertices: verts, indices: indices, bounds: bounds) {
+                            prebuiltOpaqueClusters.append((ck, rev, mesh, bounds, indices.count / 3))
                         }
                     }
                 }
@@ -2883,8 +3204,53 @@ final class SceneManager: ObservableObject {
 
             guard gen == self.worldGeneration else { return }
 
-            var changed = false
-            for pkt in nearBatch {
+            for (ck, rev, mesh, bounds, triCount) in prebuiltOpaqueClusters {
+                guard (self.opaqueClusterRevision[ck] ?? 0) == rev,
+                      (!self.hasSeenDimension || ck.dim == self.currentDimension),
+                      let stockOpaque = self.stockMaterial(for: .opaque) else {
+                    continue
+                }
+                let mats: [RealityKit.Material] = self.isOpaqueGhostActive
+                    ? [self.resolvedStockGhostMaterial()]
+                    : [stockOpaque]
+                let clusterPos = self.opaqueClusterPosition(for: ck)
+                let minY = self.effectiveMinSubchunkY
+                let yOk = Int(ck.cy) >= minY && Int(ck.cy) <= self.maxSubchunkY
+                let visible: Bool
+                if yOk, self.isFovCullingActive, let frustum = self.lastFovFrustum {
+                    visible = frustum.intersects(minP: clusterPos + bounds.min, maxP: clusterPos + bounds.max)
+                } else {
+                    visible = yOk
+                }
+
+                let targetEntity: ModelEntity
+                if let existing = self.opaqueClusterEntities[ck] {
+                    existing.model?.mesh = mesh
+                    existing.model?.materials = mats
+                    existing.position = clusterPos
+                    if existing.isEnabled != visible {
+                        existing.isEnabled = visible
+                    }
+                    targetEntity = existing
+                } else {
+                    let entity = ModelEntity(mesh: mesh, materials: mats)
+                    entity.name = "OpaqueCluster_\(ck.gx)_\(ck.cy)_\(ck.gz)"
+                    entity.position = clusterPos
+                    entity.isEnabled = visible
+                    entity.components.set(InputTargetComponent())
+                    entity.components.set(Spatial3DDragTargetComponent())
+                    entity.components.set(Spatial3DWorldTargetComponent())
+                    self.layerOpaqueRoot.addChild(entity)
+                    self.opaqueClusterEntities[ck] = entity
+                    targetEntity = entity
+                }
+                self.opaqueClusterLocalBounds[ck] = bounds
+                self.opaqueClusterTriCounts[ck] = triCount
+                self.scheduleClusterColliderUpdate(clusterKey: ck, targetEntity: targetEntity, mesh: mesh, gen: gen)
+                changed = true
+            }
+
+            for pkt in otherNearBatch {
                 await self.applySubchunkPacket(pkt, prebuiltStock: prebuiltNear[pkt.key])
                 changed = true
             }
@@ -2933,7 +3299,7 @@ final class SceneManager: ObservableObject {
                 self.activeDhTriangles = self.runningDhTriangleTotal
                 self.fovCullingNeedsRefresh = true
                 if !self.isFovCullingActive {
-                    self.activeEntitiesCount = self.entities.count + self.dhRingEntities.count
+                    self.activeEntitiesCount = self.entities.count + self.opaqueClusterEntities.count + self.dhRingEntities.count
                     self.activeTriangles = self.runningTriangleTotal + self.runningDhTriangleTotal
                 }
             }
@@ -2953,11 +3319,111 @@ final class SceneManager: ObservableObject {
         return SIMD2<Int32>(Int32(floor(refX / 16.0)), Int32(floor(refZ / 16.0)))
     }
 
+    private static func isClusterNearInteractive(
+        _ ck: OpaqueClusterKey,
+        refChunk: SIMD2<Int32>,
+        maxDistSq: Int32
+    ) -> Bool {
+        let minCx = ck.gx * 2
+        let maxCx = minCx + 1
+        let minCz = ck.gz * 2
+        let maxCz = minCz + 1
+        let clampedCx = min(max(refChunk.x, minCx), maxCx)
+        let clampedCz = min(max(refChunk.y, minCz), maxCz)
+        let dcx = clampedCx - refChunk.x
+        let dcz = clampedCz - refChunk.y
+        return (dcx * dcx + dcz * dcz) <= maxDistSq
+    }
+
+    private func scheduleClusterColliderUpdate(
+        clusterKey ck: OpaqueClusterKey,
+        targetEntity: ModelEntity,
+        mesh: MeshResource,
+        gen: UInt64
+    ) {
+        clusterCollisionTasks.removeValue(forKey: ck)?.cancel()
+        clusterCollisionTaskIds.removeValue(forKey: ck)
+        pendingClusterCollisionKeys.remove(ck)
+
+        let refChunk = interactiveColliderReferenceChunk()
+        let maxDistSq: Int32 = isImmersiveOpen ? 10 : 32
+        let isNearInteractive = Self.isClusterNearInteractive(ck, refChunk: refChunk, maxDistSq: maxDistSq)
+        let nowCol = CACurrentMediaTime()
+        let prevColTime = lastClusterCollisionBuildTime[ck] ?? 0
+        if !isNearInteractive {
+            deferredClusterCollisionDeadline.removeValue(forKey: ck)
+            if targetEntity.collision != nil {
+                targetEntity.collision = nil
+            }
+        } else if targetEntity.collision == nil || (nowCol - prevColTime) >= 15.0 {
+            deferredClusterCollisionDeadline.removeValue(forKey: ck)
+            if !pendingOrder.isEmpty || !dirtyOpaqueClusters.isEmpty || !dirtyDhRings.isEmpty {
+                pendingClusterCollisionKeys.insert(ck)
+            } else {
+                startClusterCollisionBuild(clusterKey: ck, targetEntity: targetEntity, meshForCollision: mesh, gen: gen)
+            }
+        } else {
+            deferredClusterCollisionDeadline[ck] = prevColTime + 15.0
+        }
+    }
+
+    private func startClusterCollisionBuild(
+        clusterKey ck: OpaqueClusterKey,
+        targetEntity: ModelEntity,
+        meshForCollision: MeshResource,
+        gen: UInt64
+    ) {
+        clusterCollisionTasks.removeValue(forKey: ck)?.cancel()
+        clusterCollisionTaskIds.removeValue(forKey: ck)
+        collisionTaskCounter &+= 1
+        let taskId = collisionTaskCounter
+        clusterCollisionTaskIds[ck] = taskId
+        let detached = Task.detached(priority: .utility) { () -> ShapeResource? in
+            guard !Task.isCancelled else { return nil }
+            return try? await ShapeResource.generateStaticMesh(from: meshForCollision)
+        }
+        clusterCollisionTasks[ck] = Task { @MainActor [weak self, weak targetEntity] in
+            let shape = await withTaskCancellationHandler {
+                await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
+            guard let self else { return }
+            if self.clusterCollisionTaskIds[ck] == taskId {
+                self.clusterCollisionTaskIds.removeValue(forKey: ck)
+                self.clusterCollisionTasks.removeValue(forKey: ck)
+            }
+            guard !Task.isCancelled, gen == self.worldGeneration, let shape else { return }
+            self.lastClusterCollisionBuildTime[ck] = CACurrentMediaTime()
+            targetEntity?.collision = CollisionComponent(
+                shapes: [shape],
+                isStatic: true,
+                filter: CollisionFilter(group: [.default, Self.worldCollisionGroup], mask: .all)
+            )
+        }
+    }
+
     private func refreshInteractiveColliders(inImmersive: Bool) {
-        guard !entities.isEmpty else { return }
+        guard !entities.isEmpty || !opaqueClusterEntities.isEmpty else { return }
         let ref = interactiveColliderReferenceChunk()
         lastInteractiveRefChunk = ref
         let maxDistSq: Int32 = inImmersive ? 10 : 32
+        for (ck, entity) in opaqueClusterEntities {
+            let isNearInteractive = Self.isClusterNearInteractive(ck, refChunk: ref, maxDistSq: maxDistSq)
+            if isNearInteractive {
+                if entity.collision == nil && clusterCollisionTasks[ck] == nil {
+                    pendingClusterCollisionKeys.insert(ck)
+                }
+            } else {
+                clusterCollisionTasks.removeValue(forKey: ck)?.cancel()
+                clusterCollisionTaskIds.removeValue(forKey: ck)
+                pendingClusterCollisionKeys.remove(ck)
+                deferredClusterCollisionDeadline.removeValue(forKey: ck)
+                if entity.collision != nil {
+                    entity.collision = nil
+                }
+            }
+        }
         for (key, entity) in entities {
             let dcx = key.cx - ref.x
             let dcz = key.cz - ref.y
@@ -2980,6 +3446,14 @@ final class SceneManager: ObservableObject {
 
     private func drainDeferredCollisions(limit: Int) {
         let now = CACurrentMediaTime()
+        if !deferredClusterCollisionDeadline.isEmpty {
+            for (ck, deadline) in deferredClusterCollisionDeadline where now >= deadline {
+                deferredClusterCollisionDeadline.removeValue(forKey: ck)
+                if opaqueClusterEntities[ck] != nil {
+                    pendingClusterCollisionKeys.insert(ck)
+                }
+            }
+        }
         if !deferredCollisionDeadline.isEmpty {
             for (key, deadline) in deferredCollisionDeadline where now >= deadline {
                 deferredCollisionDeadline.removeValue(forKey: key)
@@ -2988,9 +3462,18 @@ final class SceneManager: ObservableObject {
                 }
             }
         }
-        guard !pendingCollisionKeys.isEmpty else { return }
+        guard !pendingClusterCollisionKeys.isEmpty || !pendingCollisionKeys.isEmpty else { return }
         let gen = worldGeneration
         var started = 0
+        while started < limit, let ck = pendingClusterCollisionKeys.first {
+            pendingClusterCollisionKeys.remove(ck)
+            guard let targetEntity = opaqueClusterEntities[ck],
+                  let meshForCollision = targetEntity.model?.mesh else {
+                continue
+            }
+            startClusterCollisionBuild(clusterKey: ck, targetEntity: targetEntity, meshForCollision: meshForCollision, gen: gen)
+            started += 1
+        }
         while started < limit, let key = pendingCollisionKeys.first {
             pendingCollisionKeys.remove(key)
             guard let targetEntity = entities[key],
@@ -3249,7 +3732,7 @@ final class SceneManager: ObservableObject {
             }
         } else if targetEntity.collision == nil || (nowCol - prevColTime) >= 15.0 {
             deferredCollisionDeadline.removeValue(forKey: key)
-            if usedStockPath && (!pendingOrder.isEmpty || !dirtyDhRings.isEmpty) {
+            if usedStockPath && (!pendingOrder.isEmpty || !dirtyOpaqueClusters.isEmpty || !dirtyDhRings.isEmpty) {
                 // Defer BVH compilation until initial mesh burst finishes so 100% of CPU goes to fast world loading!
                 pendingCollisionKeys.insert(key)
             } else {
@@ -3306,6 +3789,54 @@ final class SceneManager: ObservableObject {
         let indexCount: Int
         let isPureCompactQuads: Bool
         let bounds: BoundingBox
+    }
+
+    nonisolated private static func packMergedOpaqueClusterBuffers(
+        clusterKey: OpaqueClusterKey,
+        members: [(SubchunkKey, StoredOpaqueSubchunk)]
+    ) -> (vertices: [StockMinecraftVertex], indices: [UInt32], bounds: BoundingBox)? {
+        guard !members.isEmpty else { return nil }
+        if members.count == 1 {
+            let (subKey, sub) = members[0]
+            let off = clusterKey.localSubchunkOffset(cx: subKey.cx, cz: subKey.cz)
+            if off.x == 0 && off.z == 0 {
+                guard !sub.vertices.isEmpty, !sub.indices.isEmpty else { return nil }
+                return (sub.vertices, sub.indices, sub.localBounds)
+            }
+        }
+
+        var totalVerts = 0
+        var totalIndices = 0
+        for (_, sub) in members {
+            totalVerts += sub.vertices.count
+            totalIndices += sub.indices.count
+        }
+        guard totalVerts > 0, totalIndices > 0 else { return nil }
+
+        var mergedVertices: [StockMinecraftVertex] = []
+        var mergedIndices: [UInt32] = []
+        mergedVertices.reserveCapacity(totalVerts)
+        mergedIndices.reserveCapacity(totalIndices)
+
+        var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+
+        for (subKey, sub) in members {
+            let off = clusterKey.localSubchunkOffset(cx: subKey.cx, cz: subKey.cz)
+            let baseVertex = UInt32(mergedVertices.count)
+            for var v in sub.vertices {
+                v.px += off.x
+                v.pz += off.z
+                mergedVertices.append(v)
+            }
+            for idx in sub.indices {
+                mergedIndices.append(baseVertex &+ idx)
+            }
+            minP = simd_min(minP, sub.localBounds.min + off)
+            maxP = simd_max(maxP, sub.localBounds.max + off)
+        }
+
+        return (mergedVertices, mergedIndices, BoundingBox(min: minP, max: maxP))
     }
 
     nonisolated private static func packLowLevelStockBuffers(_ packet: NearSubchunkPacket) -> (vertices: [StockMinecraftVertex], bounds: BoundingBox)? {
@@ -3421,12 +3952,21 @@ final class SceneManager: ObservableObject {
         )
     }
 
+    private func opaqueClusterPosition(for key: OpaqueClusterKey) -> SIMD3<Float> {
+        SIMD3<Float>(
+            Float(key.gx * 32) - worldOrigin.x,
+            Float(key.cy * 16) - worldOrigin.y,
+            Float(key.gz * 32) - worldOrigin.z
+        )
+    }
+
     private func dhTilePosition(for key: DhLodKey) -> SIMD3<Float> {
         let blocks = Float(key.tileBlocks)
-        // Slight vertical skirt bias (-0.04m) prevents stereo Z-fighting along Tier 0 <-> DH seam borders!
+        // Progressive per-tier vertical skirt bias (-0.04m on T1, -0.06m on T2, ... -0.14m on T6) prevents stereo Z-fighting across all ring seams!
+        let tierBias = -0.04 - 0.02 * Float(max(0, Int(key.tier) - 1))
         return SIMD3<Float>(
             Float(key.rx) * blocks - worldOrigin.x,
-            -worldOrigin.y - 0.04,
+            -worldOrigin.y + tierBias,
             Float(key.rz) * blocks - worldOrigin.z
         )
     }
@@ -3456,8 +3996,9 @@ final class SceneManager: ObservableObject {
 
         for pkt in packets {
             let blocks = Float(pkt.key.tileBlocks)
+            let tierBias = -0.04 - 0.02 * Float(max(0, Int(pkt.key.tier) - 1))
             let offX = Float(pkt.key.rx) * blocks - origin.x
-            let offY = -origin.y - 0.04
+            let offY = -origin.y + tierBias
             let offZ = Float(pkt.key.rz) * blocks - origin.z
             for var v in pkt.vertices {
                 let wx = v.px + offX
@@ -3635,6 +4176,14 @@ final class SceneManager: ObservableObject {
                     entity.model?.materials = buckets.map { material(for: key.layer, rgb: $0) }
                 }
             }
+            let clusterMat: RealityKit.Material? = wantGhost
+                ? stockGhostMat
+                : stockMaterial(for: .opaque)
+            if let clusterMat {
+                for (_, entity) in opaqueClusterEntities {
+                    entity.model?.materials = [clusterMat]
+                }
+            }
         }
 
         dhLodRoot.isEnabled = shouldEnableDhLod
@@ -3663,6 +4212,7 @@ final class SceneManager: ObservableObject {
             layerDetailRoot.isEnabled = false
             layerOpaqueRoot.isEnabled = xrayGhostShell
         }
+        fovCullingNeedsRefresh = true
     }
 
     private func applyYCutaway() {
@@ -3676,6 +4226,19 @@ final class SceneManager: ObservableObject {
                     entity.isEnabled = frustum.intersects(minP: p + lb.min, maxP: p + lb.max)
                 } else {
                     entity.isEnabled = frustum.intersects(minP: p, maxP: p + SIMD3<Float>(16, 16, 16))
+                }
+            } else {
+                entity.isEnabled = yOk
+            }
+        }
+        for (clusterKey, entity) in opaqueClusterEntities {
+            let yOk = Int(clusterKey.cy) >= minY && Int(clusterKey.cy) <= maxSubchunkY
+            if yOk, isFovCullingActive, let frustum = lastFovFrustum {
+                let p = entity.position
+                if let lb = opaqueClusterLocalBounds[clusterKey] {
+                    entity.isEnabled = frustum.intersects(minP: p + lb.min, maxP: p + lb.max)
+                } else {
+                    entity.isEnabled = frustum.intersects(minP: p, maxP: p + SIMD3<Float>(32, 16, 32))
                 }
             } else {
                 entity.isEnabled = yOk

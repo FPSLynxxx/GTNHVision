@@ -314,7 +314,8 @@ public class WireProtocolTest {
         assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_ATLAS_TILE_PATCH, 0, 0, 0, 0 }));
         assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_INSPECT_RESPONSE, 0, 0, 0, 0 }));
 
-        // 0x03 DH block atlas (tier byte at offset 9 == 0xFF) is non-droppable, while normal DH tile (tier=1) is droppable
+        // C1 fix: Both 0x03 DH block atlas (0xFF) AND 0x03 DH tiles (1..6) + 0x02 near subchunks are non-droppable stateful geometry
+        // (coalesced by key in Lanes 2 & 3 so queued tiles never silently vanish into permanent horizon holes!)
         byte[] dhAtlas = new byte[10];
         dhAtlas[0] = WireProtocol.MSG_DH_LOD_TILE_MESH;
         dhAtlas[9] = (byte) 0xFF;
@@ -323,13 +324,21 @@ public class WireProtocolTest {
         byte[] dhTile = new byte[10];
         dhTile[0] = WireProtocol.MSG_DH_LOD_TILE_MESH;
         dhTile[9] = 1;
-        assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, dhTile));
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, dhTile));
+        assertTrue(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_NEAR_SUBCHUNK_MESH, 0, 0, 0, 0 }));
 
-        // Droppable periodic / mesh frames
-        assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_NEAR_SUBCHUNK_MESH, 0, 0, 0, 0 }));
+        // Ephemeral periodic status frames coalesce in single-slot registers
         assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_ENTITY_BATCH, 0, 0, 0, 0 }));
         assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_TELEMETRY_TICK, 0, 0, 0, 0 }));
         assertFalse(LanWebSocketServer.isNonDroppableFrame(0x02, new byte[] { WireProtocol.MSG_ALERT_BEACONS, 0, 0, 0, 0 }));
+
+        // Verify radial reconnect subchunk sort key & multi-lane 64-bit keys
+        assertTrue(LanWebSocketServer.subchunkReplaySortKey("0:0:4:0:0", 0, 4, 0)
+                < LanWebSocketServer.subchunkReplaySortKey("0:3:4:3:0", 0, 4, 0));
+        assertTrue(LanWebSocketServer.packNearLaneKey(0, -5, 4, 12, 0)
+                != LanWebSocketServer.packNearLaneKey(0, -5, 4, 12, 2));
+        assertTrue(LanWebSocketServer.packDhLaneKey(0, 2, -3, 4)
+                != LanWebSocketServer.packDhLaneKey(0, 3, -3, 4));
 
         LanWebSocketServer srv = new LanWebSocketServer(0);
         assertEquals(0L, srv.getConnectionGeneration());

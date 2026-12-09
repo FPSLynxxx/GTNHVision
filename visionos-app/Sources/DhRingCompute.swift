@@ -38,6 +38,9 @@ final class DhRingMeshPool {
     private let commandQueue: MTLCommandQueue?
     private var quadIdx16Pipeline: MTLComputePipelineState?
     private var quadIdx32Pipeline: MTLComputePipelineState?
+    private var sharedStagingBuffer: MTLBuffer? = nil
+    private var sharedStagingCapacity: Int = 0
+    private var sharedStagingInFlight: Bool = false
 
     private static let computeSource = """
     #include <metal_stdlib>
@@ -98,6 +101,9 @@ final class DhRingMeshPool {
     func removeAll() {
         poolGeneration &+= 1
         pools.removeAll()
+        sharedStagingBuffer = nil
+        sharedStagingCapacity = 0
+        sharedStagingInFlight = false
     }
 
     /// Updates (or allocates once) a pooled `LowLevelMesh` for `ringKey` in-place.
@@ -118,9 +124,11 @@ final class DhRingMeshPool {
         let vertexBytes = vCount * MemoryLayout<StockDhLodVertex>.stride
         let quadCount = UInt32(vCount / 4)
 
-        // FAST IN-PLACE POOL REUSE: only when an existing MeshResource already has valid parts & sufficient capacity!
+        // FAST IN-PLACE POOL REUSE: reuse when existing buffer fits AND isn't >3x over-provisioned above 16k verts
+        // (automatically right-sizes & reclaims hundreds of MB of Metal VRAM when stepping quality down from Extreme 8x8 -> Max/Fast!)
         if let existing = pools[ringKey],
            existing.vertexCapacity >= vCount,
+           existing.vertexCapacity <= max(16_384, vCount * 3),
            existing.indexCapacity >= indexCount,
            existing.useUInt16 == wantUInt16 {
             if isPureCompactQuads,
@@ -130,8 +138,22 @@ final class DhRingMeshPool {
                let queue = commandQueue,
                let pipe = wantUInt16 ? quadIdx16Pipeline : quadIdx32Pipeline,
                let cmdBuf = queue.makeCommandBuffer() {
+                var usedSharedStaging = false
                 let stageOpt: MTLBuffer? = vertices.withUnsafeBytes { src in
                     guard let base = src.baseAddress else { return nil }
+                    if !self.sharedStagingInFlight {
+                        if self.sharedStagingBuffer == nil || self.sharedStagingCapacity < vertexBytes {
+                            let newCap = max(262_144, Int(Double(vertexBytes) * 1.5))
+                            self.sharedStagingBuffer = dev.makeBuffer(length: newCap, options: .storageModeShared)
+                            self.sharedStagingCapacity = (self.sharedStagingBuffer != nil) ? newCap : 0
+                        }
+                        if let shared = self.sharedStagingBuffer, self.sharedStagingCapacity >= vertexBytes {
+                            memcpy(shared.contents(), base, vertexBytes)
+                            self.sharedStagingInFlight = true
+                            usedSharedStaging = true
+                            return shared
+                        }
+                    }
                     return dev.makeBuffer(bytes: base, length: vertexBytes, options: .storageModeShared)
                 }
                 if let stage = stageOpt, let blit = cmdBuf.makeBlitCommandEncoder() {
@@ -161,8 +183,13 @@ final class DhRingMeshPool {
                         existing.lastCommandGen &+= 1
                         let cmdGen = existing.lastCommandGen
                         existing.lastCommandBuffer = cmdBuf
-                        cmdBuf.addCompletedHandler { [weak existing] _ in
-                            Task { @MainActor [weak existing] in
+                        let releaseShared = usedSharedStaging
+                        let poolGen = poolGeneration
+                        cmdBuf.addCompletedHandler { [weak self, weak existing] _ in
+                            Task { @MainActor [weak self, weak existing] in
+                                if releaseShared, let self, self.poolGeneration == poolGen {
+                                    self.sharedStagingInFlight = false
+                                }
                                 if existing?.lastCommandGen == cmdGen {
                                     existing?.lastCommandBuffer = nil
                                 }
@@ -171,9 +198,12 @@ final class DhRingMeshPool {
                         cmdBuf.commit()
                         return existing.resource
                     } else {
+                        if usedSharedStaging { sharedStagingInFlight = false }
                         cmdBuf.commit()
                         cmdBuf.waitUntilCompleted()
                     }
+                } else if usedSharedStaging {
+                    sharedStagingInFlight = false
                 }
             }
 

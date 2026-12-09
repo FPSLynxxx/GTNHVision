@@ -90,6 +90,7 @@ describe("Static Safety & Regression Guardrails", () => {
     const requiredOpcodes: Array<[string, string]> = [
       ["0x01", "helloAtlas"],
       ["0x02", "nearSubchunkMesh"],
+      ["0x03", "dhLodTileMesh"],
       ["0x04", "meshUnload"],
       ["0x05", "entityBatch"],
       ["0x06", "telemetryTick"],
@@ -106,6 +107,7 @@ describe("Static Safety & Regression Guardrails", () => {
     expect(javaWire).toContain("PROTOCOL_VERSION = 2");
     expect(javaWire).toContain("LAYER_OPAQUE_DARK = 9");
     expect(swiftWire).toContain("case opaqueDark = 9");
+    expect(previewHtml).toContain("msgType === 0x03");
     expect(previewHtml).toContain("0x0C");
   });
 });
@@ -454,6 +456,28 @@ describe("Interactive Preview Pages (Syntax & Headless Browser E2E)", () => {
     expect(dom).toContain('id="fov-banner"');
     expect(dom).toContain('id="chk-sync-resize"');
     expect(dom).toContain("zoom:1.0000");
+  }, 15000);
+
+  test("scripts/preview.html boots cleanly in headless Edge with Controls, Dock Pill, Atlas modal & LZ4/DH decoders", async () => {
+    const edgePath = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    if (!existsSync(edgePath)) return;
+
+    const fileUrl = "file:///" + PREVIEW_HTML.replace(/\\/g, "/");
+    const proc = Bun.spawn(
+      [edgePath, "--headless=new", "--disable-gpu", "--virtual-time-budget=1200", "--dump-dom", fileUrl],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    const dom = await new Response(proc.stdout).text();
+    const exitCode = await proc.exited;
+    expect(exitCode).toBe(0);
+    expect(dom).toContain('id="viewport"');
+    expect(dom).toContain('id="dock-btn-controls"');
+    expect(dom).toContain('id="dock-btn-inspector"');
+    expect(dom).toContain('id="atlas-modal"');
+    const html = readFileSync(PREVIEW_HTML, "utf8");
+    expect(html).toContain("function decompressLz4RawBlock");
+    expect(html).toContain("function sendCameraFocus");
+    expect(html).toContain("r.headlessNative === true");
   }, 15000);
 });
 

@@ -4,13 +4,15 @@ All messages are sent over a standard LAN WebSocket connection (`ws://<host>:<po
 
 ---
 
-## Common Frame Header (5 Bytes)
+## Common Frame Header (5 Bytes) + Optional Raw LZ4 Block Compression (`0x80`)
 
 | Offset | Type | Field | Description |
 | :--- | :--- | :--- | :--- |
-| `0` | `u8` | `msg_type` | Frame type identifier |
+| `0` | `u8` | `msg_type` | Frame type identifier (`0x01..0x0C`); high bit `0x80` (`msg_type \| 0x80`) marks **Raw LZ4 Block compression** |
 | `1` | `u32` | `payload_len` | Byte length of `payload` following this header |
-| `5` | `[u8]` | `payload` | Message-specific binary payload |
+| `5` | `[u8]` | `payload` | Uncompressed payload, OR `[u32 uncompressed_len][raw_lz4_block...]` when `(msg_type & 0x80) != 0` |
+
+*When a client sets `mode` bit `0x04` (`supportsLz4`) in `0x07 CAMERA_FOCUS`, servers compress `0x02`/`0x03` payloads `>= 512` bytes using standard Yann Collet Raw LZ4 Block format (`3.5×–5×` wire reduction, zero frame header/checksum).*
 
 ---
 
@@ -53,18 +55,26 @@ Greedy-meshed geometry for a single `16×16×16` subchunk and render layer. Posi
 ---
 
 ### `0x03` — `DH_LOD_TILE_MESH` (Server → AVP)
-Coarse Distant Horizons far-field regional LOD mesh (untextured, vertex-colored). Positions are relative to `(rx * tileBlocks, 0, rz * tileBlocks)`.
+Coarse Distant Horizons far-field regional LOD mesh across **Tiers `1..6`** (`64×64` to `2048×2048` blocks/tile, up to `~9.2 km`), plus the reserved `tier == 0xFF` 256×256 ratio-encoded DH block texture atlas PNG.
+
+#### Sub-Format A: Compact Index-Less Quad Stream (`index_count & 0x80000000 != 0`, Production Default)
+Positions are tile-local integer block coordinates (`0..tileBlocks`) relative to `(rx * tileBlocks, 0, rz * tileBlocks)`:
 
 | Type | Field | Description |
 | :--- | :--- | :--- |
 | `i32` | `dim` | Dimension ID |
-| `u8` | `tier` | DH LOD tier (`1` = 64×64, `2` = 128×128, `3` = 256×256) |
+| `u8` | `tier` | DH LOD tier (`1` = 64, `2` = 128, `3` = 256, `4` = 512, `5` = 1024, `6` = 2048 blocks) |
 | `i32` | `rx` | Region X index |
 | `i32` | `rz` | Region Z index |
-| `u32` | `vertex_count` | Number of vertices |
-| `u32` | `index_count` | Number of triangle indices |
-| `[Vertex28]` | `vertices` | `vertex_count × 28` bytes: `f32 px, py, pz, nx, ny, nz` + `u8 r, g, b, a` |
-| `[u32]` | `indices` | `index_count × 4` bytes |
+| `u32` | `vertex_count` | `quad_count × 4` |
+| `u32` | `index_count` | `0x80000000 \| quad_count` (index buffer generated on GPU via `DhRingCompute` `[0,1,2, 0,2,3]`) |
+| `[CompactVert12]` | `vertices` | `vertex_count × 12` bytes: `i16 ix, iy, iz`, `u8 r, g, b`, `u8 tex_tile_id`, `u8 packed_light` (`sky<<4 \| blk`), `u8 flags` (`normalIdx[0..2] \| microX[3..4] \| microZ[5..6] \| isWater[7]`) |
+
+#### Sub-Format B: Ratio-Encoded DH Block Texture Atlas (`tier == 0xFF`)
+Header: `[i32 0][u8 0xFF][i32 width=256][i32 height=256][u32 png_len][u32 0]` followed by `png_len` PNG bytes (`16×16` grid of `16×16` block ratio tiles centered on neutral `128`).
+
+#### Sub-Format C: Legacy Indexed `Vertex28` (`index_count & 0x80000000 == 0` and `tier != 0xFF`)
+`21`-byte header followed by `vertex_count × 28` bytes (`f32 px, py, pz, nx, ny, nz` + `u8 r, g, b, a`) and `index_count × 4` bytes (`u32` indices).
 
 ---
 
@@ -82,13 +92,15 @@ Evicts a subchunk (all layers) or DH LOD tile from the RealityKit scene and RAM.
 ---
 
 ### `0x05` — `ENTITY_BATCH` (Server → AVP)
-Live player beacon pose streamed at ~10 Hz (20-byte binary payload):
+Live player beacon pose + optional crosshair target block streamed at ~10 Hz (`20`-byte base or `33`-byte extended binary payload):
 
 | Type | Field | Description |
 | :--- | :--- | :--- |
 | `i32` | `dim` | Player dimension ID (clients filter against active `currentDimension`) |
 | `f32` | `x, y, z` | Player world position |
 | `f32` | `yaw_deg` | Player horizontal yaw in degrees |
+| `u8` | `has_look_block` | *(Optional, bytes 20..32)* `1` if player crosshair targets a block, `0` otherwise |
+| `i32` | `look_x, look_y, look_z` | *(Optional)* Targeted block coordinates when `has_look_block == 1` |
 
 ---
 
@@ -127,15 +139,15 @@ UTF-8 JSON payload sent at ~1 Hz containing live server, dimension & environment
 ---
 
 ### `0x07` — `CAMERA_FOCUS` (AVP → Server)
-Sent when the user pans, switches modes, or changes radii.
+Sent on connect and whenever the user switches viewing modes, toggles Base Anchor, or changes near/DH range or quality (`19`-byte payload):
 
 | Type | Field | Description |
 | :--- | :--- | :--- |
 | `i32` | `dim` | Active dimension ID |
-| `f32` | `x, y, z` | World focus coordinates |
-| `u8` | `mode` | `0` = Tabletop Diorama, `1` = 1:1 ImmersiveSpace |
-| `u8` | `near_radius` | Requested near-field chunk radius (`1..12`) |
-| `u8` | `dh_enabled` | `0` = disabled, `1` = enabled |
+| `f32` | `x, y, z` | World focus coordinates (or pinned Base Anchor coordinates when `mode & 0x02 != 0`) |
+| `u8` | `mode` | Bit `0x01`: `1` = 1:1 ImmersiveSpace (`0` = Tabletop); Bit `0x02`: `1` = Pin Base Anchor active; Bit `0x04`: `1` = Client supports `0x80` Raw LZ4 Block frames |
+| `u8` | `near_radius` | Requested near-field chunk radius (`1..5` enforced by active capture engine) |
+| `u8` | `dh_flags` | Bits `0..3`: DH range (`0` Off, `1` Near T1–2, `2` Med T1–3, `3` Far T1–4, `4` Ultra T1–4, `5` 4km T1–5, `6` 8km T1–6); Bits `4..5`: DH quality (`0` Fast, `1` Ultra, `2` Max, `3` Extreme 8×8) |
 
 ### `0x08` — `INSPECT_REQUEST` (AVP → Server)
 
@@ -145,8 +157,8 @@ UTF-8 JSON payload. Four forms:
 | :--- | :--- | :--- |
 | Start | `{"dim":0,"fx":12.5,"fy":64.0,"fz":-3.2}` | Inspect the block at the raycast hit point (world coordinates). Starts the tooltip stream for that target and replaces any active stream. |
 | Cancel | `{"cancel":true}` | Stops the active tooltip stream. No-op when none is active. |
-| Validate | `{"validateId":"...","x":12,"y":64,"z":-4,"expectedName":"..."}` | Checks whether a persisted locked WAILA block still exists without interrupting the primary WAILA stream. |
-| Poll Assigned Blocks | `{"pollBlocks":[[x,y,z], ...]}` | Polls live read-only metrics ONLY for blocks explicitly assigned by the user in Custom Spatial GUIs (max 64). |
+| Validate | `{"validateId":"...","dim":0,"x":12,"y":64,"z":-4,"expectedName":"...","liveRefresh":true}` | Checks whether a persisted locked WAILA block still exists (and optionally refreshes its WAILA PNG) without interrupting the primary stream. |
+| Poll Assigned Blocks | `{"pollBlocks":[[x,y,z,dim], ...]}` | Polls live read-only metrics ONLY for blocks explicitly assigned by the user in Custom Spatial GUIs (max 64; 3-tuple `[x,y,z]` defaults to current `dim`). |
 
 Clients send Cancel when the inspector is dismissed (Close, tap on empty space, view disappears, preview page closes). Selecting a new block sends a new Start without Cancel.
 
@@ -179,12 +191,16 @@ UTF-8 JSON payload. After a Start request the server sends an initial response, 
 
 No `wailaImage` and no `wailaError` means the capture is still loading. With `wailaError`, the tooltip is unavailable. Clients never recreate the tooltip from text or metadata.
 
-Clients display the PNG scaled cleanly to fit the inspector container (`aspectRatio(.fit)`, nearest-neighbor sampling, native aspect ratio, zero scrollbars). Viewer coordinates and Close/Fly controls appear outside the image.
+Additional `0x09` response fields & forms multiplexed on this opcode:
+- **Headless Native Vector WAILA (`"headlessNative": true`):** Emitted by pure server-side engines (`ServerCaptureEngine`, Rust `bridge/`) when no Minecraft client GL context exists; Vision Pro and `preview.html` render a native Liquid Glass vector WAILA card directly from `name`, `mod`, `status`, `progress`, `euText`, `lines`, and `items`.
+- **Pinned Card Validation:** `{"validateId":"...","isValid":true|false,"x":12,"y":64,"z":-4,...}` (optionally includes refreshed `wailaImage`).
+- **Custom GUI Widget Poll Batch:** `{"widgetPoll":true,"blocks":[...]}` returning `AssignedBlockMetric` objects (`euStoredNum`, `euCapacityNum`, `euRateNum`, `drawerSlots`, fluid/tank/progress fields, plus Wave 3 `modKind`, `extraLabel`, `customStoredNum`, `customCapacityNum`).
+- **On-Device Self-Test Trigger:** `{"runSelfTest":true}` instructing Vision Pro to execute `OnDeviceSelfTest` and report back via `0x0A`.
 
 ---
 
 ### `0x0A` — `CLIENT_PERF` (AVP → Server)
-1 Hz UTF-8 JSON performance telemetry (`fps`, `avgFrameMs`, `p95FrameMs`, `maxFrameMs`, `rssMB`, `activeMeshes`, `activeTriangles`, `pendingMeshes`, `mode`, `xrayFilter`, `maxY`) OR Tier C `SelfTestReport` JSON (`{"selfTestReport":true, ...}`).
+1 Hz UTF-8 JSON performance telemetry (`timestampMs`, `fps`, `avgFrameMs`, `p95FrameMs`, `maxFrameMs`, `rssMB`, `activeMeshes`, `activeTriangles`, `pendingMeshes`, `mode`, `xrayFilter`, `maxY`, optional `thermalState`) OR Tier C `SelfTestReport` JSON (`{"selfTestReport":true, ...}`).
 
 ---
 

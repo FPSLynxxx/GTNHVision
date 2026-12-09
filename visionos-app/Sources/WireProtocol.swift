@@ -66,10 +66,10 @@ enum XRayFilter: String, CaseIterable, Identifiable {
 
 /// Phase 3 Distant Horizons LOD mesh detail quality (packed into bits 4..5 of `0x07` byte 23).
 enum DhQualityPreset: UInt8, CaseIterable, Identifiable {
-    case fast = 0          // 64x64 T1-2 (1/2 blk), 32x32 T3-6 (8/16/32/64 blk) — maximum 90 fps headroom
-    case ultra = 1         // 128x128 T2-3 (1/2 blk), 64x64 T1,T4-6 (1/8/16/32 blk) — balanced crisp 90 fps
-    case maxCapped = 2     // 128x128 T2-6 (1/2/4/8/16 blk) — safe 80-90 fps thermal cap at 9.2 km
-    case extreme8x8 = 3    // Uncapped warning tier: 256x256 T6 (8x8 blk at 9.2 km — heavy M2 thermal/VRAM!)
+    case fast = 0          // 32x32 T1-6 (2/4/8/16/32/64 blk) — maximum 90 fps headroom
+    case ultra = 1         // 64x64 T1 (1 blk), 32x32 T2-6 (4/8/16/32/64 blk) — balanced crisp 90 fps
+    case maxCapped = 2     // 64x64 T1-6 (1/2/4/8/16/32 blk) — full native DH resolution across ~8 km
+    case extreme8x8 = 3    // Uncapped warning tier: 64 T1 / 128 T2-5 / 256 T6 (<=8x8 blk at 9.2 km — heavy M2 thermal/VRAM!)
 
     var id: UInt8 { rawValue }
 
@@ -305,6 +305,14 @@ struct AssignedBlockMetric: Codable, Equatable {
     let itemCount: Int64?
     let itemCapacity: Int64?
     let drawerSlots: [DrawerSlotMetric]?
+    /// Wave 3 deep GTNH mod adapter tag (e.g. `"ae2_monitor"`, `"cropsnh"`, `"nuclear_control"`, `"thaumcraft_jar"`, `"botania_mana"`).
+    var modKind: String? = nil
+    /// Wave 3 rich adapter detail label (e.g. `"G:21 Ga:31 Re:0"`, `"Ordo · 48/64"`, `"Emit >= 10k"`).
+    var extraLabel: String? = nil
+    /// Wave 3 generic numeric stored value (Mana, Essentia, Crop growth %, AE2 item count, Reactor heat).
+    var customStoredNum: Double? = nil
+    /// Wave 3 generic numeric capacity/threshold value corresponding to `customStoredNum`.
+    var customCapacityNum: Double? = nil
 
     var coordKey: String { "\(x),\(y),\(z)" }
 }
@@ -363,6 +371,8 @@ struct InspectResult: Codable, Equatable {
     let validateId: String?
     /// Optional validation result (`true` = block still exists/matches, `false` = removed/changed/unloaded).
     let isValid: Bool?
+    /// True when emitted by Phase 4 Pure Server-Side Mode (`wailaImage == nil`, rendered natively as Liquid Glass vector UI on AVP).
+    var headlessNative: Bool? = nil
 
     /// Returns a lightweight copy without base64 `wailaImage` bytes so session persistence stays tiny.
     func strippingWailaImage() -> InspectResult {
@@ -373,7 +383,8 @@ struct InspectResult: Codable, Equatable {
             progress: progress, progressText: progressText,
             euText: euText, lines: lines, items: items,
             wailaImage: nil, wailaImageWidth: nil, wailaImageHeight: nil,
-            wailaError: wailaError, validateId: validateId, isValid: isValid
+            wailaError: wailaError, validateId: validateId, isValid: isValid,
+            headlessNative: headlessNative
         )
     }
 }
@@ -384,6 +395,11 @@ enum WireDecoder {
     static let maxAtlasPatchesPerFrame = 4_096
     static let dhCompactQuadFlag: UInt32 = 0x8000_0000
     static let dhAtlasTierMarker: UInt8 = 0xFF
+    /// High bit on wire `msgType` indicating `[u32LE uncompressedLen][raw LZ4 block...]` framing.
+    static let lz4CompressedFlag: UInt8 = 0x80
+    /// `0x07 CAMERA_FOCUS` `mode` bit advertising Vision Pro Raw LZ4 frame decompression support.
+    static let cameraFocusSupportsLz4Flag: UInt8 = 0x04
+    static let maxLz4UncompressedBytes = 64 * 1024 * 1024
 
     /// Exact IEC 61966-2-1 sRGB -> linear byte LUT for DH vertex colors so Tier 1 matches Tier 0 `.rgba8Unorm_srgb` hardware decode 1:1!
     static let dhSrgbToLinearByte: [UInt8] = (0..<256).map { i in
@@ -395,10 +411,219 @@ enum WireDecoder {
     static func decodeHeader(_ data: Data) -> (UInt8, Data)? {
         guard data.count >= 5 else { return nil }
         let s = data.startIndex
-        let msgType = data[s]
-        let payloadLen = Int(data.readUInt32LE(at: 1))
-        guard payloadLen >= 0, data.count >= 5 + payloadLen else { return nil }
-        return (msgType, data.subdata(in: (s + 5)..<(s + 5 + payloadLen)))
+        let rawType = data[s]
+        let outerPayloadLen = Int(data.readUInt32LE(at: 1))
+        guard outerPayloadLen >= 0, data.count >= 5 + outerPayloadLen else { return nil }
+        if (rawType & lz4CompressedFlag) != 0 {
+            guard outerPayloadLen >= 4 else { return nil }
+            let uncompressedLenRaw = data.readUInt32LE(at: 5)
+            guard uncompressedLenRaw <= UInt32(maxLz4UncompressedBytes) else { return nil }
+            let uncompressedCount = Int(uncompressedLenRaw)
+            let compressedSlice = data.subdata(in: (s + 9)..<(s + 5 + outerPayloadLen))
+            guard let decompressed = decompressLz4RawBlock(compressedSlice, uncompressedCount: uncompressedCount) else {
+                return nil
+            }
+            return (rawType & 0x7F, decompressed)
+        }
+        return (rawType, data.subdata(in: (s + 5)..<(s + 5 + outerPayloadLen)))
+    }
+
+    /// Bounds-checked pure-Swift Yann Collet Standard Raw LZ4 Block decompressor.
+    /// Decodes `[token][extLitLen...][literals][u16LE backOffset][extMatchLen...]` sequences,
+    /// supporting overlapping RLE matches (`backOffset < matchLen`) and rejecting any malformed or truncated input.
+    static func decompressLz4RawBlock(_ src: Data, uncompressedCount: Int) -> Data? {
+        guard uncompressedCount >= 0, uncompressedCount <= maxLz4UncompressedBytes else { return nil }
+        if uncompressedCount == 0 {
+            return src.isEmpty ? Data() : nil
+        }
+        guard !src.isEmpty else { return nil }
+
+        var out = Data(count: uncompressedCount)
+        let ok = out.withUnsafeMutableBytes { dstRaw -> Bool in
+            src.withUnsafeBytes { srcRaw -> Bool in
+                guard let dBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let sBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return false
+                }
+                let sEnd = srcRaw.count
+                let dEnd = uncompressedCount
+                var sIdx = 0
+                var dIdx = 0
+
+                while sIdx < sEnd {
+                    let token = Int(sBase[sIdx])
+                    sIdx += 1
+
+                    var litLen = (token >> 4) & 0x0F
+                    if litLen == 15 {
+                        while true {
+                            guard sIdx < sEnd else { return false }
+                            let ext = Int(sBase[sIdx])
+                            sIdx += 1
+                            guard litLen <= dEnd - ext else { return false }
+                            litLen += ext
+                            if ext != 255 { break }
+                        }
+                    }
+
+                    guard litLen >= 0, sIdx + litLen <= sEnd, dIdx + litLen <= dEnd else {
+                        return false
+                    }
+                    if litLen > 0 {
+                        dBase.advanced(by: dIdx).update(from: sBase.advanced(by: sIdx), count: litLen)
+                        sIdx += litLen
+                        dIdx += litLen
+                    }
+
+                    // Standard raw LZ4 block: the final sequence terminates immediately after its literals (match nibble == 0).
+                    if sIdx == sEnd {
+                        guard (token & 0x0F) == 0 else { return false }
+                        break
+                    }
+
+                    guard sIdx + 2 <= sEnd else { return false }
+                    let backOffset = Int(sBase[sIdx]) | (Int(sBase[sIdx + 1]) << 8)
+                    sIdx += 2
+                    guard backOffset > 0, backOffset <= dIdx else { return false }
+
+                    var matchLen = (token & 0x0F) + 4
+                    if (token & 0x0F) == 15 {
+                        while true {
+                            guard sIdx < sEnd else { return false }
+                            let ext = Int(sBase[sIdx])
+                            sIdx += 1
+                            guard matchLen <= dEnd - ext else { return false }
+                            matchLen += ext
+                            if ext != 255 { break }
+                        }
+                    }
+
+                    guard dIdx + matchLen <= dEnd else { return false }
+                    var matchSrc = dIdx - backOffset
+                    if backOffset >= matchLen {
+                        dBase.advanced(by: dIdx).update(from: dBase.advanced(by: matchSrc), count: matchLen)
+                        dIdx += matchLen
+                    } else {
+                        // Overlapping RLE / periodic match (backOffset < matchLen): forward byte-by-byte copy.
+                        for _ in 0..<matchLen {
+                            dBase[dIdx] = dBase[matchSrc]
+                            dIdx += 1
+                            matchSrc += 1
+                        }
+                    }
+                }
+
+                return sIdx == sEnd && dIdx == dEnd
+            }
+        }
+        return ok ? out : nil
+    }
+
+    /// Pure-Swift Standard Raw LZ4 Block compressor matching Java/Rust/JS raw LZ4 block framing bit-for-bit.
+    static func compressLz4RawBlock(_ src: Data) -> Data {
+        if src.isEmpty { return Data() }
+
+        func appendExtLength(_ out: inout Data, _ remaining: Int) {
+            var rem = remaining
+            while rem >= 255 {
+                out.append(255)
+                rem -= 255
+            }
+            out.append(UInt8(rem))
+        }
+
+        return src.withUnsafeBytes { srcRaw -> Data in
+            let n = srcRaw.count
+            guard n > 0, let sBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return Data()
+            }
+            var out = Data()
+            out.reserveCapacity(n + (n / 255) + 16)
+
+            if n < 13 {
+                let litNib = min(n, 15)
+                out.append(UInt8(litNib << 4))
+                if n >= 15 {
+                    appendExtLength(&out, n - 15)
+                }
+                out.append(sBase, count: n)
+                return out
+            }
+
+            @inline(__always)
+            func readU32(_ pos: Int) -> UInt32 {
+                UInt32(sBase[pos])
+                    | (UInt32(sBase[pos + 1]) << 8)
+                    | (UInt32(sBase[pos + 2]) << 16)
+                    | (UInt32(sBase[pos + 3]) << 24)
+            }
+
+            var hashTable = [Int32](repeating: -1, count: 4096)
+            let mfLimit = n - 12
+            let matchLimit = n - 5
+            var anchor = 0
+            var ip = 0
+
+            while ip <= mfLimit {
+                let seq = readU32(ip)
+                let h = Int((seq &* 2654435761) >> 20) & 0x0FFF
+                let ref = Int(hashTable[h])
+                hashTable[h] = Int32(ip)
+                let offset = ip - ref
+
+                if ref >= 0, offset > 0, offset <= 65_535, readU32(ref) == seq {
+                    var matchLen = 4
+                    while ip + matchLen < matchLimit && sBase[ref + matchLen] == sBase[ip + matchLen] {
+                        matchLen += 1
+                    }
+
+                    let litLen = ip - anchor
+                    let litNib = min(litLen, 15)
+                    let matchExtra = matchLen - 4
+                    let matchNib = min(matchExtra, 15)
+                    out.append(UInt8((litNib << 4) | matchNib))
+                    if litLen >= 15 {
+                        appendExtLength(&out, litLen - 15)
+                    }
+                    if litLen > 0 {
+                        out.append(sBase.advanced(by: anchor), count: litLen)
+                    }
+                    out.append(UInt8(offset & 0xFF))
+                    out.append(UInt8((offset >> 8) & 0xFF))
+                    if matchExtra >= 15 {
+                        appendExtLength(&out, matchExtra - 15)
+                    }
+
+                    ip += matchLen
+                    anchor = ip
+                } else {
+                    ip += 1
+                }
+            }
+
+            let tailLen = n - anchor
+            let tailNib = min(tailLen, 15)
+            out.append(UInt8(tailNib << 4))
+            if tailLen >= 15 {
+                appendExtLength(&out, tailLen - 15)
+            }
+            if tailLen > 0 {
+                out.append(sBase.advanced(by: anchor), count: tailLen)
+            }
+            return out
+        }
+    }
+
+    /// Wraps an arbitrary payload into a `0x80 | msgType` LZ4-compressed binary wire frame (`[u8 type|0x80][u32LE outerLen][u32LE rawLen][lz4...]`).
+    static func encodeLz4Frame(msgType: UInt8, payload: Data) -> Data {
+        let compressed = compressLz4RawBlock(payload)
+        let outerLen = UInt32(4 + compressed.count)
+        var frame = Data(capacity: 9 + compressed.count)
+        frame.append(msgType | lz4CompressedFlag)
+        frame.appendLE(outerLen)
+        frame.appendLE(UInt32(payload.count))
+        frame.append(compressed)
+        return frame
     }
 
     static func decodeHelloAtlas(_ payload: Data) -> HelloAtlasPacket? {
@@ -771,14 +996,17 @@ enum WireDecoder {
         immersive: Bool,
         nearRadius: UInt8,
         dhFlags: UInt8,
-        useBaseAnchor: Bool = false
+        useBaseAnchor: Bool = false,
+        advertiseLz4: Bool = true
     ) -> Data {
         var payload = Data(capacity: 19)
         payload.appendLE(dim)
         payload.appendLE(x)
         payload.appendLE(y)
         payload.appendLE(z)
-        let modeByte: UInt8 = (immersive ? 0x01 : 0x00) | (useBaseAnchor ? 0x02 : 0x00)
+        let modeByte: UInt8 = (immersive ? 0x01 : 0x00)
+            | (useBaseAnchor ? 0x02 : 0x00)
+            | (advertiseLz4 ? cameraFocusSupportsLz4Flag : 0x00)
         payload.append(modeByte)
         payload.append(nearRadius)
         payload.append(dhFlags)

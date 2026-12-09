@@ -158,6 +158,69 @@ function makeAnimatedPatch(step: number): Uint8Array {
   return frame(0x0c, p);
 }
 
+function makeDhBlockAtlasFrame(): Uint8Array {
+  const png = makeSolidPng(256, 256, 128, 128, 128);
+  const p = new Uint8Array(21 + png.length);
+  const dv = new DataView(p.buffer);
+  dv.setInt32(0, 0, true);
+  dv.setUint8(4, 0xff);
+  dv.setInt32(5, 256, true);
+  dv.setInt32(9, 256, true);
+  dv.setUint32(13, png.length, true);
+  dv.setUint32(17, 0, true);
+  p.set(png, 21);
+  return frame(0x03, p);
+}
+
+function makeSyntheticDhCompactTile(dim: number, tier: number, rx: number, rz: number): Uint8Array {
+  const quadCount = 16;
+  const vertexCount = quadCount * 4;
+  const p = new Uint8Array(21 + vertexCount * 12);
+  const dv = new DataView(p.buffer);
+  dv.setInt32(0, dim, true);
+  dv.setUint8(4, tier & 0xff);
+  dv.setInt32(5, rx, true);
+  dv.setInt32(9, rz, true);
+  dv.setUint32(13, vertexCount, true);
+  dv.setUint32(17, (0x80000000 | quadCount) >>> 0, true);
+  let o = 21;
+  const cell = 16 << Math.max(0, tier - 1);
+  for (let q = 0; q < quadCount; q++) {
+    const x0 = (q % 4) * cell;
+    const z0 = Math.floor(q / 4) * cell;
+    const y = 62 + ((q * 3) % 7);
+    const corners = [
+      [x0, y, z0],
+      [x0, y, z0 + cell],
+      [x0 + cell, y, z0 + cell],
+      [x0 + cell, y, z0],
+    ];
+    for (const [vx, vy, vz] of corners) {
+      dv.setInt16(o, vx, true);
+      dv.setInt16(o + 2, vy, true);
+      dv.setInt16(o + 4, vz, true);
+      p[o + 6] = 92;
+      p[o + 7] = 158;
+      p[o + 8] = 74;
+      p[o + 9] = 0;
+      p[o + 10] = 0xf0;
+      p[o + 11] = 0x00; // +Y top normal
+      o += 12;
+    }
+  }
+  return frame(0x03, p);
+}
+
+function makeSyntheticAlertsFrame(): Uint8Array {
+  const json = JSON.stringify({
+    alerts: [
+      { x: 4, y: 65, z: -4, severity: "maintenance", kind: "maintenance", label: "Electric Blast Furnace", detail: "Wrench, Soft Mallet" },
+      { x: -8, y: 65, z: 6, severity: "fault", kind: "powerfail", label: "Cleanroom Controller", detail: "Power Fail · 12s ago" },
+    ],
+  });
+  return frame(0x0b, new TextEncoder().encode(json));
+}
+
 const perfSamples: Array<{ fps: number; rssMB: number; maxMs: number }> = [];
 let selfTestResult: any = null;
 let clientConnected = false;
@@ -174,9 +237,14 @@ const server = Bun.serve({
       clientConnected = true;
       console.log(`[SOAK] Apple Vision Pro connected! Streaming ${SUBCHUNK_COUNT} subchunks + 6 Hz animations + Tier C self-test...`);
       ws.send(makeHelloAtlas());
+      ws.send(makeDhBlockAtlasFrame());
       for (let i = 0; i < SUBCHUNK_COUNT; i++) {
         ws.send(makeSyntheticSubchunk(0, (i % 6) - 3, 4, Math.floor(i / 6) - 2));
       }
+      for (const [tier, rx, rz] of [[1, -2, -2], [1, 1, -2], [2, -2, 1], [3, 1, 1]] as const) {
+        ws.send(makeSyntheticDhCompactTile(0, tier, rx, rz));
+      }
+      ws.send(makeSyntheticAlertsFrame());
 
       let sec = 0;
       const dims = [
@@ -197,8 +265,8 @@ const server = Bun.serve({
           tps: 19.8,
           mspt: 11.2,
           nearSubchunks: SUBCHUNK_COUNT,
-          dhTiles: 0,
-          totalTriangles: SUBCHUNK_COUNT * 32,
+          dhTiles: 4,
+          totalTriangles: SUBCHUNK_COUNT * 32 + 4 * 32,
           originX: 0,
           originY: 64,
           originZ: 0,
@@ -220,6 +288,9 @@ const server = Bun.serve({
           lastDimSent = d.dim;
           for (let i = 0; i < SUBCHUNK_COUNT; i++) {
             ws.send(makeSyntheticSubchunk(d.dim, (i % 6) - 3, 4, Math.floor(i / 6) - 2));
+          }
+          for (const [tier, rx, rz] of [[1, -2, -2], [1, 1, -2], [2, -2, 1], [3, 1, 1]] as const) {
+            ws.send(makeSyntheticDhCompactTile(d.dim, tier, rx, rz));
           }
         }
         if (sec === 3) {

@@ -32,7 +32,19 @@ public final class WireProtocol {
     public static final byte LAYER_OPAQUE_TORCHLIT = 8;
     public static final byte LAYER_OPAQUE_DARK = 9;
 
+    public static final int MODE_IMMERSIVE = 0x01;
+    public static final int MODE_BASE_ANCHOR = 0x02;
+    public static final int MODE_SUPPORTS_LZ4 = 0x04;
+
     private WireProtocol() {}
+
+    public static byte[] compressWireFrame(byte[] rawFrame) {
+        return Lz4FrameCodec.compressWireFrame(rawFrame);
+    }
+
+    public static byte[] decompressWireFrame(byte[] frame) {
+        return Lz4FrameCodec.decompressWireFrame(frame);
+    }
 
     public static byte[] encodeHelloAtlas(
             int atlasWidth,

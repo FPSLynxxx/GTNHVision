@@ -8,11 +8,12 @@ on:
     branches: [main, master]
     paths:
       - "visionos-app/**"
+      - "protocol/**"
       - "tests/**"
       - "mc-mod/**"
       - "bridge/**"
       - "scripts/**"
-      - ".github/workflows/build-visionos.yml"
+      - ".github/**"
   workflow_dispatch:
     inputs:
       runner:
@@ -32,20 +33,89 @@ on:
     branches: [main, master]
     paths:
       - "visionos-app/**"
+      - "protocol/**"
       - "tests/**"
       - "mc-mod/**"
       - "bridge/**"
       - "scripts/**"
-      - ".github/workflows/build-visionos.yml"
+      - ".github/**"
 
 concurrency:
   group: visionos-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build Unsigned IPA (xros)
+  changes:
+    name: Detect visionOS / Protocol Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      visionos: ${{ steps.filter.outputs.visionos }}
+
+    steps:
+      - name: Check modified paths (SHA-256 & PR compatible)
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          REPO_URL: "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "workflow_dispatch triggered -> enabling visionOS build & test"
+            echo "visionos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git init .
+          git remote add origin "$REPO_URL"
+
+          CHANGED=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            if git fetch --depth=50 origin "$PR_BASE_SHA" "$GITHUB_SHA"; then
+              BASE=$(git merge-base "$PR_BASE_SHA" "$GITHUB_SHA" 2>/dev/null || echo "$PR_BASE_SHA")
+              CHANGED=$(git diff --name-only "$BASE" "$GITHUB_SHA")
+            else
+              echo "Shallow PR base fetch fallback -> enabling visionOS build"
+              echo "visionos=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$BEFORE_SHA" ] || printf '%s' "$BEFORE_SHA" | grep -Eq '^0+$'; then
+              echo "New branch push -> enabling visionOS build"
+              echo "visionos=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif git fetch --depth=25 origin "$BEFORE_SHA" "$GITHUB_SHA" 2>/dev/null; then
+              CHANGED=$(git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA")
+            elif git fetch --depth=2 origin "$GITHUB_SHA" 2>/dev/null && git rev-parse "${GITHUB_SHA}~1" >/dev/null 2>&1; then
+              CHANGED=$(git diff --name-only "${GITHUB_SHA}~1" "$GITHUB_SHA")
+            else
+              echo "Force-push/base fallback -> enabling visionOS build"
+              echo "visionos=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "visionos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED"
+
+          if printf '%s\n' "$CHANGED" | grep -Eq '^(visionos-app/|protocol/|\.github/)'; then
+            echo "Matched visionos-app/**, protocol/**, or .github/** -> visionos=true"
+            echo "visionos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No visionOS/protocol/workflow changes -> visionos=false (skipping macos-26 runner)"
+            echo "visionos=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  visionos-build-and-test:
+    name: Build Unsigned IPA & Simulator XCTest (visionOS)
+    needs: [changes]
+    if: needs.changes.outputs.visionos == 'true'
     runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository (SHA-256 & PR compatible)
@@ -56,21 +126,24 @@ jobs:
           git checkout --detach FETCH_HEAD
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: which xcodegen || brew install xcodegen
 
-      - name: Ensure visionOS SDK is available
+      - name: Ensure visionOS SDK & Simulator are available
         run: |
           xcodebuild -showsdks
-          if ! xcodebuild -showsdks | grep -q "xros"; then
-            echo "visionOS SDK not preinstalled; downloading..."
+          if ! xcodebuild -showsdks | grep -q "xros" || ! xcodebuild -showsdks | grep -q "xrsimulator"; then
+            echo "visionOS SDK/Simulator not preinstalled; downloading..."
             xcodebuild -downloadPlatform visionOS
           fi
 
-      - name: Generate Xcode project
+      - name: Generate Xcode project (once)
         working-directory: visionos-app
         run: xcodegen generate
 
-      - name: Build unsigned visionOS app
+      - name: Build unsigned visionOS app (Release-xros)
         working-directory: visionos-app
         run: |
           xcodebuild \
@@ -99,35 +172,8 @@ jobs:
           path: visionos-app/GTNHVision-unsigned.ipa
           retention-days: 5
 
-  test-simulator:
-    name: Unit & Launch Tests (xrsimulator)
-    if: github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_simulator_tests)
-    runs-on: ${{ inputs.runner || 'macos-26' }}
-
-    steps:
-      - name: Checkout repository (SHA-256 & PR compatible)
-        run: |
-          git init .
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${GITHUB_SHA}"
-          git checkout --detach FETCH_HEAD
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Ensure visionOS SDK is available
-        run: |
-          xcodebuild -showsdks
-          if ! xcodebuild -showsdks | grep -q "xrsimulator"; then
-            echo "visionOS Simulator SDK not preinstalled; downloading..."
-            xcodebuild -downloadPlatform visionOS
-          fi
-
-      - name: Generate Xcode project
-        working-directory: visionos-app
-        run: xcodegen generate
-
       - name: Run visionOS Simulator XCTest Suite (Tier A)
+        if: github.event_name != 'workflow_dispatch' || inputs.run_simulator_tests
         working-directory: visionos-app
         run: |
           xcrun simctl list runtimes
@@ -162,6 +208,7 @@ jobs:
   test-bun:
     name: Protocol & Invariant Tests (Bun)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository (SHA-256 & PR compatible)
@@ -180,6 +227,7 @@ jobs:
   test-mc-mod:
     name: Minecraft 1.7.10 Mod Tests (Gradle / Java 25)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository (SHA-256 & PR compatible)
@@ -194,6 +242,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+          cache: gradle
 
       - name: Run Gradle unit tests
         working-directory: mc-mod
@@ -204,6 +253,7 @@ jobs:
   test-bridge:
     name: Rust Bridge Tests (Cargo)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository (SHA-256 & PR compatible)
@@ -212,6 +262,11 @@ jobs:
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git fetch --depth 1 origin "${GITHUB_SHA}"
           git checkout --detach FETCH_HEAD
+
+      - name: Cache Rust Cargo registry & bridge target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "bridge -> target"
 
       - name: Run Cargo unit tests
         working-directory: bridge

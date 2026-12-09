@@ -1,11 +1,17 @@
 use anyhow::Result;
 use image::{ImageBuffer, Rgba, RgbaImage};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use tracing::{info, warn};
 use zip::ZipArchive;
+
+const ATLAS_CACHE_SUBDIR: &str = "gtnhvision-atlas-cache";
+const ATLAS_CACHE_SCHEMA: &[u8] = b"gtnhvision-atlas-cache-v2";
+const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Logical block visual styles used by both the demo generator and GTNH registry mapping.
 #[repr(u16)]
@@ -53,6 +59,18 @@ pub enum TileId {
     Basalt = 39,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct AtlasCacheMeta {
+    width: u32,
+    height: u32,
+    tile_px: u16,
+    tiles_per_row: u16,
+    tile_names: Vec<String>,
+    name_to_tile: HashMap<String, u16>,
+    mod_textures: HashMap<String, Vec<(String, u16)>>,
+    stem_to_tile: HashMap<String, u16>,
+}
+
 pub struct TextureAtlas {
     pub width: u32,
     pub height: u32,
@@ -68,9 +86,40 @@ pub struct TextureAtlas {
 }
 
 impl TextureAtlas {
-    /// Builds a crisp nearest-neighbor upscaled PNG atlas so RealityKit renders
-    /// razor-sharp Minecraft pixel art without linear blur.
+    /// Builds (or loads from OS temp disk cache in `< 50 ms`) a crisp nearest-neighbor upscaled PNG atlas
+    /// so RealityKit renders razor-sharp Minecraft pixel art without linear blur.
     pub fn build(mods_dir: Option<&Path>, vanilla_jar: Option<&Path>) -> Result<Self> {
+        let default_cache = std::env::temp_dir().join(ATLAS_CACHE_SUBDIR);
+        Self::build_with_cache_dir(mods_dir, vanilla_jar, Some(&default_cache))
+    }
+
+    pub fn build_with_cache_dir(
+        mods_dir: Option<&Path>,
+        vanilla_jar: Option<&Path>,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self> {
+        // Check OS-temp disk cache whenever a real `mods_dir` is supplied
+        let fingerprint = match mods_dir {
+            Some(dir) if dir.is_dir() => compute_mods_fingerprint(dir, vanilla_jar),
+            _ => None,
+        };
+
+        if let (Some(fp), Some(cdir), Some(mdir)) = (&fingerprint, cache_dir, mods_dir) {
+            if is_safe_cache_dir(cdir, mdir) {
+                if let Some(cached) = try_load_cached_atlas(cdir, fp) {
+                    info!(
+                        "Loaded disk-cached active atlas '{}' ({}x{}, {} tiles, {:.1} KB PNG)",
+                        fp,
+                        cached.width,
+                        cached.height,
+                        cached.tile_names.len(),
+                        cached.png_bytes.len() as f64 / 1024.0
+                    );
+                    return Ok(cached);
+                }
+            }
+        }
+
         let mut raw_tiles: Vec<RgbaImage> = Vec::new();
         let mut tile_names: Vec<String> = Vec::new();
         let mut name_to_tile: HashMap<String, u16> = HashMap::new();
@@ -128,7 +177,7 @@ impl TextureAtlas {
             name_to_tile.insert(name.to_ascii_lowercase(), id as u16);
         }
 
-        // 1b. Replace procedural vanilla tiles with REAL Minecraft 1.7.10 textures from client jar if available!
+        // 1b. Replace procedural vanilla tiles with REAL Minecraft 1.7.10 textures from client jar if available
         if let Some(jar_path) = vanilla_jar {
             if jar_path.is_file() {
                 ingest_vanilla_jar_textures(jar_path, &mut raw_tiles, &mut tile_names, &mut name_to_tile);
@@ -137,7 +186,7 @@ impl TextureAtlas {
             }
         }
 
-        // 2. Ingest real 16x16 block textures from GTNH 2.9.0 mods/*.jar (up to 2400 tiles)
+        // 2. Ingest real 16x16 block textures from GTNH 2.9.0 mods/*.jar (strictly read-only)
         if let Some(dir) = mods_dir {
             if dir.is_dir() {
                 ingest_mod_jar_textures(
@@ -154,7 +203,7 @@ impl TextureAtlas {
             }
         }
 
-        // 3. Pack into a crisp nearest-neighbor atlas (3x upscale = 48px if >1024 tiles so total stays <= 4096px)
+        // 3. Pack into a crisp nearest-neighbor atlas (3x upscale = 48px if >1600 tiles so total stays <= 4096px)
         let count = raw_tiles.len() as u32;
         let scale: u32 = if count > 1600 { 3 } else { 4 };
         let tile_px: u32 = 16 * scale;
@@ -192,7 +241,7 @@ impl TextureAtlas {
             png_bytes.len() as f64 / 1024.0
         );
 
-        Ok(Self {
+        let built = Self {
             width,
             height,
             tile_px: tile_px as u16,
@@ -202,7 +251,15 @@ impl TextureAtlas {
             name_to_tile,
             mod_textures,
             stem_to_tile,
-        })
+        };
+
+        if let (Some(fp), Some(cdir), Some(mdir)) = (&fingerprint, cache_dir, mods_dir) {
+            if is_safe_cache_dir(cdir, mdir) {
+                save_cached_atlas(cdir, fp, &built);
+            }
+        }
+
+        Ok(built)
     }
 
     /// Returns `(u0, v0, u1, v1)` inset slightly by 1 texel to prevent atlas bleeding.
@@ -228,11 +285,9 @@ impl TextureAtlas {
             return (id, true);
         }
 
-        // Split `modid:blockname` and normalize blockname (strip `tile.`, `block.`, punctuation)
         let (modid, raw_block) = lower.split_once(':').unwrap_or(("minecraft", &lower));
         let norm_block = normalize_token(raw_block);
 
-        // 1. Exact normalized match within the SAME modid only (prevents random cross-mod texture hijacking)
         if let Some(list) = self.mod_textures.get(modid) {
             for (stem, idx) in list {
                 if stem == &norm_block {
@@ -241,14 +296,12 @@ impl TextureAtlas {
             }
         }
 
-        // 2. Exact stem match only for well-known vanilla/shared block names (>= 6 chars)
         if norm_block.len() >= 6 {
             if let Some(&idx) = self.stem_to_tile.get(&norm_block) {
                 return (idx, true);
             }
         }
 
-        // 3. Rich vanilla + GTNH keyword palette fallback
         let fallback = if lower.contains("grass") {
             TileId::GrassTop as u16
         } else if lower.contains("dirt") || lower.contains("podzol") || lower.contains("mud") || lower.contains("soil") {
@@ -334,6 +387,156 @@ impl TextureAtlas {
     }
 }
 
+/// Deterministic 128-bit FNV-1a fingerprint over `mods/*.jar` filenames, byte lengths, and mtimes
+/// (plus optional `vanilla_jar`), ensuring instant warm startup and automatic cache invalidation on mod updates.
+pub fn compute_mods_fingerprint(mods_dir: &Path, vanilla_jar: Option<&Path>) -> Option<String> {
+    let entries = std::fs::read_dir(mods_dir).ok()?;
+    let mut jar_records: Vec<(String, u64, u64, u32)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jar") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let meta = entry.metadata().ok()?;
+        let len = meta.len();
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        jar_records.push((name, len, secs, nanos));
+    }
+    jar_records.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ (b as u64);
+        }
+    };
+
+    feed(ATLAS_CACHE_SCHEMA);
+    if let Some(vpath) = vanilla_jar {
+        if let Ok(vmeta) = std::fs::metadata(vpath) {
+            let vname = vpath.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let (vsecs, vnanos) = vmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            feed(b"|vanilla:");
+            feed(vname.as_bytes());
+            feed(&vmeta.len().to_le_bytes());
+            feed(&vsecs.to_le_bytes());
+            feed(&vnanos.to_le_bytes());
+        }
+    }
+
+    feed(&(jar_records.len() as u64).to_le_bytes());
+    for (name, len, secs, nanos) in &jar_records {
+        feed(name.as_bytes());
+        feed(&[0xFF]);
+        feed(&len.to_le_bytes());
+        feed(&secs.to_le_bytes());
+        feed(&nanos.to_le_bytes());
+    }
+
+    Some(format!("{h1:016x}{h2:016x}"))
+}
+
+/// Ensures the atlas cache directory NEVER resides inside the read-only `mods_dir`!
+fn is_safe_cache_dir(cache_dir: &Path, mods_dir: &Path) -> bool {
+    let mods_abs = std::fs::canonicalize(mods_dir).unwrap_or_else(|_| mods_dir.to_path_buf());
+    let cache_abs = std::fs::canonicalize(cache_dir)
+        .or_else(|_| {
+            cache_dir
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .map(|p| p.join(cache_dir.file_name().unwrap_or_default()))
+                .ok_or(())
+        })
+        .unwrap_or_else(|_| cache_dir.to_path_buf());
+    !cache_abs.starts_with(&mods_abs)
+}
+
+fn cache_paths(cache_dir: &Path, fingerprint: &str) -> (PathBuf, PathBuf) {
+    (
+        cache_dir.join(format!("atlas-{fingerprint}.png")),
+        cache_dir.join(format!("atlas-{fingerprint}.json")),
+    )
+}
+
+fn try_load_cached_atlas(cache_dir: &Path, fingerprint: &str) -> Option<TextureAtlas> {
+    let (png_path, meta_path) = cache_paths(cache_dir, fingerprint);
+    let png_bytes = std::fs::read(&png_path).ok()?;
+    if !png_bytes.starts_with(&PNG_SIGNATURE) {
+        return None;
+    }
+    let meta_bytes = std::fs::read(&meta_path).ok()?;
+    let meta: AtlasCacheMeta = serde_json::from_slice(&meta_bytes).ok()?;
+    if meta.tile_names.len() < 40 || meta.width == 0 || meta.height == 0 || meta.tiles_per_row == 0 {
+        return None;
+    }
+    Some(TextureAtlas {
+        width: meta.width,
+        height: meta.height,
+        tile_px: meta.tile_px,
+        tiles_per_row: meta.tiles_per_row,
+        png_bytes,
+        tile_names: meta.tile_names,
+        name_to_tile: meta.name_to_tile,
+        mod_textures: meta.mod_textures,
+        stem_to_tile: meta.stem_to_tile,
+    })
+}
+
+fn save_cached_atlas(cache_dir: &Path, fingerprint: &str, atlas: &TextureAtlas) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let (png_path, meta_path) = cache_paths(cache_dir, fingerprint);
+    let meta = AtlasCacheMeta {
+        width: atlas.width,
+        height: atlas.height,
+        tile_px: atlas.tile_px,
+        tiles_per_row: atlas.tiles_per_row,
+        tile_names: atlas.tile_names.clone(),
+        name_to_tile: atlas.name_to_tile.clone(),
+        mod_textures: atlas.mod_textures.clone(),
+        stem_to_tile: atlas.stem_to_tile.clone(),
+    };
+    let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
+        return;
+    };
+
+    let pid = std::process::id();
+    let tmp_png = cache_dir.join(format!("atlas-{fingerprint}.{pid}.png.tmp"));
+    let tmp_meta = cache_dir.join(format!("atlas-{fingerprint}.{pid}.json.tmp"));
+
+    if std::fs::write(&tmp_png, &atlas.png_bytes).is_ok() {
+        let _ = std::fs::rename(&tmp_png, &png_path)
+            .or_else(|_| std::fs::write(&png_path, &atlas.png_bytes).inspect(|_| {
+                let _ = std::fs::remove_file(&tmp_png);
+            }));
+    }
+    if std::fs::write(&tmp_meta, &meta_bytes).is_ok() {
+        let _ = std::fs::rename(&tmp_meta, &meta_path)
+            .or_else(|_| std::fs::write(&meta_path, &meta_bytes).inspect(|_| {
+                let _ = std::fs::remove_file(&tmp_meta);
+            }));
+    }
+}
+
 fn normalize_token(s: &str) -> String {
     let trimmed = s
         .trim_start_matches("tile.")
@@ -357,16 +560,15 @@ fn ingest_vanilla_jar_textures(
     let Ok(file) = File::open(jar_path) else { return };
     let Ok(mut archive) = ZipArchive::new(file) else { return };
 
-    // Map real Minecraft 1.7.10 vanilla block PNGs directly over our built-in TileIds + extra vanilla names
     let overrides: [(&str, TileId, Option<[f32; 3]>); 24] = [
         ("stone", TileId::Stone, None),
-        ("grass_top", TileId::GrassTop, Some([0.48, 0.78, 0.34])), // biome grass green tint
+        ("grass_top", TileId::GrassTop, Some([0.48, 0.78, 0.34])),
         ("grass_side", TileId::GrassSide, None),
         ("dirt", TileId::Dirt, None),
         ("cobblestone", TileId::Cobblestone, None),
         ("planks_oak", TileId::Planks, None),
         ("log_oak", TileId::WoodLog, None),
-        ("leaves_oak", TileId::Leaves, Some([0.38, 0.72, 0.28])), // biome foliage green tint
+        ("leaves_oak", TileId::Leaves, Some([0.38, 0.72, 0.28])),
         ("sand", TileId::Sand, None),
         ("sandstone_normal", TileId::Sandstone, None),
         ("gravel", TileId::Gravel, None),
@@ -457,7 +659,6 @@ fn ingest_mod_jar_textures(
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jar"))
         .collect();
-    // Prioritize GregTech, Chisel, AE2, Railcraft, TConstruct, BiomesOPlenty, Thaumcraft first
     jars.sort_by_key(|p| {
         let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let prio = if n.contains("gregtech") || n.contains("chisel") || n.contains("appliedenergistics")
@@ -499,7 +700,8 @@ fn ingest_mod_jar_textures(
             let parts: Vec<&str> = name.split('/').collect();
             if parts.len() >= 5 {
                 let modid = parts[1].to_ascii_lowercase();
-                let stem_raw = parts.last().unwrap().trim_end_matches(".png").to_ascii_lowercase();
+                let Some(last_part) = parts.last() else { continue };
+                let stem_raw = last_part.trim_end_matches(".png").to_ascii_lowercase();
                 let key = format!("{modid}:{stem_raw}");
                 if !name_to_tile.contains_key(&key) {
                     let idx = raw_tiles.len() as u16;
@@ -511,7 +713,6 @@ fn ingest_mod_jar_textures(
                         mod_textures.entry(modid.clone()).or_default().push((norm.clone(), idx));
                         stem_to_tile.entry(norm).or_insert(idx);
                     }
-                    // Also index parent subfolder name (e.g. `assets/chisel/textures/blocks/cobblestone/variant.png` -> `chisel:cobblestone`)
                     if parts.len() >= 6 {
                         let folder = normalize_token(parts[parts.len() - 2]);
                         if folder.len() >= 3 {
@@ -693,15 +894,16 @@ fn make_ore_tile(stone: [u8; 4], ore: [u8; 4]) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn builds_builtin_atlas_png_with_valid_grid_and_non_overlapping_uvs() {
         let atlas = TextureAtlas::build(None, None).expect("builtin atlas build");
         assert_eq!(atlas.tile_names.len(), 40);
-        assert_eq!(atlas.tile_px, 64); // 16 * 4x upscale when <= 1600 tiles
+        assert_eq!(atlas.tile_px, 64);
         assert_eq!(atlas.width, atlas.tiles_per_row as u32 * atlas.tile_px as u32);
         assert!(atlas.height >= atlas.tile_px as u32);
-        assert!(atlas.png_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(atlas.png_bytes.starts_with(&PNG_SIGNATURE));
 
         let mut prev_uvs = Vec::new();
         for idx in 0..40u16 {
@@ -717,14 +919,83 @@ mod tests {
     }
 
     #[test]
+    fn caches_mod_atlas_in_os_temp_dir_and_invalidates_when_jar_changes() {
+        let unique = format!(
+            "gtnhvision-atlas-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let sandbox = std::env::temp_dir().join(unique);
+        let mods_dir = sandbox.join("ro_mods");
+        let cache_dir = sandbox.join("cache");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let write_test_jar = |jar_path: &Path, tex_name: &str| {
+            let tile = make_bordered_tile([90, 140, 220, 255], [40, 60, 90, 255]);
+            let mut png = Vec::new();
+            tile.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let f = File::create(jar_path).unwrap();
+            let mut zip = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file(
+                format!("assets/gregtech/textures/blocks/{tex_name}.png"),
+                opts,
+            )
+            .unwrap();
+            zip.write_all(&png).unwrap();
+            zip.finish().unwrap();
+        };
+
+        let jar_a = mods_dir.join("gregtech-test.jar");
+        write_test_jar(&jar_a, "super_fusion_casing");
+
+        let fp1 = compute_mods_fingerprint(&mods_dir, None).expect("fingerprint");
+        let cold =
+            TextureAtlas::build_with_cache_dir(Some(&mods_dir), None, Some(&cache_dir)).unwrap();
+        assert_eq!(cold.tile_names.len(), 41);
+        assert_eq!(
+            cold.resolve_registry_name("gregtech:super_fusion_casing"),
+            (40, true)
+        );
+
+        // Verify read-only invariant: zero cache files written inside `mods_dir`
+        let mods_files: Vec<_> = std::fs::read_dir(&mods_dir).unwrap().flatten().collect();
+        assert_eq!(mods_files.len(), 1);
+        assert!(cache_dir.join(format!("atlas-{fp1}.png")).is_file());
+        assert!(cache_dir.join(format!("atlas-{fp1}.json")).is_file());
+
+        // Warm load hits disk cache and preserves exact PNG bytes and tile resolutions
+        let warm =
+            TextureAtlas::build_with_cache_dir(Some(&mods_dir), None, Some(&cache_dir)).unwrap();
+        assert_eq!(warm.png_bytes, cold.png_bytes);
+        assert_eq!(
+            warm.resolve_registry_name("gregtech:super_fusion_casing"),
+            (40, true)
+        );
+
+        // Adding a second jar changes fingerprint and invalidates cache cleanly
+        let jar_b = mods_dir.join("ae2-test.jar");
+        write_test_jar(&jar_b, "quantum_bridge_ring");
+        let fp2 = compute_mods_fingerprint(&mods_dir, None).expect("fingerprint 2");
+        assert_ne!(fp1, fp2);
+        let rebuilt =
+            TextureAtlas::build_with_cache_dir(Some(&mods_dir), None, Some(&cache_dir)).unwrap();
+        assert_eq!(rebuilt.tile_names.len(), 42);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
     fn resolves_exact_keyword_fallbacks_and_unknown_registry_names() {
         let atlas = TextureAtlas::build(None, None).unwrap();
 
-        // Exact built-in matches (case-insensitive)
         assert_eq!(atlas.resolve_registry_name("MINECRAFT:STONE"), (TileId::Stone as u16, true));
         assert_eq!(atlas.resolve_registry_name("gregtech:gt.blockcasings.11"), (TileId::EbfCasing as u16, true));
 
-        // Keyword palette fallbacks
         assert_eq!(atlas.resolve_registry_name("mod:super_kanthal_coil"), (TileId::KanthalCoil as u16, true));
         assert_eq!(atlas.resolve_registry_name("appliedenergistics2:dense_cable"), (TileId::Ae2DenseCable as u16, true));
         assert_eq!(atlas.resolve_registry_name("gregtech:gt.black_granite"), (TileId::GraniteBlack as u16, true));
@@ -733,7 +1004,6 @@ mod tests {
         assert_eq!(atlas.resolve_registry_name("mod:mystery_liquid_water"), (TileId::Water as u16, true));
         assert_eq!(atlas.resolve_registry_name("mod:ender_pipe_mk2"), (TileId::GtSteelPipe as u16, true));
 
-        // Completely unknown registry name falls back cleanly with matched=false
         assert_eq!(atlas.resolve_registry_name("xyzmod:flibbertigibbet"), (TileId::Unknown as u16, false));
     }
 

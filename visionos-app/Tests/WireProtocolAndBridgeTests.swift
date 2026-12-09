@@ -345,14 +345,15 @@ final class WireProtocolAndBridgeTests: XCTestCase {
     // MARK: - 7. Outbound Encoders (0x07, 0x08, 0x0A) & InspectResult
 
     func testCameraFocusBitfieldsInspectAndClientPerfEncoders() throws {
-        // Test all 4 combinations of (immersive, useBaseAnchor)
+        // Test all 4 combinations of (immersive, useBaseAnchor) with default advertiseLz4 = true (bit 0x04 set)
+        // and explicit advertiseLz4 = false (legacy 0x00..0x03).
         let cases: [(Bool, Bool, UInt8)] = [
             (false, false, 0x00),
             (true, false, 0x01),
             (false, true, 0x02),
             (true, true, 0x03)
         ]
-        for (imm, base, expectedMode) in cases {
+        for (imm, base, baseModeBits) in cases {
             let dhFlags: UInt8 = (DhDistancePreset.mega512.rawValue & 0x0F) | ((DhQualityPreset.maxCapped.rawValue & 0x03) << 4)
             let frame = WireDecoder.encodeCameraFocus(
                 dim: 1, x: -50.5, y: 72.0, z: 120.25,
@@ -363,9 +364,19 @@ final class WireProtocolAndBridgeTests: XCTestCase {
             }
             XCTAssertEqual(msgType, WireMsgType.cameraFocus.rawValue)
             XCTAssertEqual(payload.count, 19)
-            XCTAssertEqual(payload[16], expectedMode)
+            XCTAssertEqual(payload[16], baseModeBits | WireDecoder.cameraFocusSupportsLz4Flag)
             XCTAssertEqual(payload[17], 4)
             XCTAssertEqual(payload[18], dhFlags)
+
+            let noLz4Frame = WireDecoder.encodeCameraFocus(
+                dim: 1, x: -50.5, y: 72.0, z: 120.25,
+                immersive: imm, nearRadius: 4, dhFlags: dhFlags, useBaseAnchor: base,
+                advertiseLz4: false
+            )
+            guard let (_, noLz4Payload) = WireDecoder.decodeHeader(noLz4Frame) else {
+                return XCTFail("Failed decoding non-LZ4 cameraFocus frame")
+            }
+            XCTAssertEqual(noLz4Payload[16], baseModeBits)
         }
 
         // InspectRequest JSON round-trip
@@ -569,5 +580,172 @@ final class WireProtocolAndBridgeTests: XCTestCase {
         client2.sendActiveCameraFocus()
         client2.sendValidateRequest(validateId: "v-1", x: 0, y: 64, z: 0, expectedName: "Test", liveRefresh: true, dim: -1)
         client2.dismissInspector()
+    }
+
+    // MARK: - 10. Raw LZ4 Wire Codec & 0x80 Framing + Headless Native WAILA & Wave 3 Models
+
+    func testRawLz4BlockRoundTripsHeaderDecompressionAndCorruptInputRejection() {
+        // 1. Empty, tiny (< 13B), exact 15B literal extension, RLE overlapping (offset=1 & offset=4), random, and >64KB window
+        var pseudoRandom = Data(capacity: 2048)
+        var seed: UInt32 = 0x1234_5678
+        for _ in 0..<2048 {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            pseudoRandom.append(UInt8((seed >> 24) & 0xFF))
+        }
+
+        var periodicMesh = Data(capacity: 8192)
+        for i in 0..<2048 {
+            let pattern: [UInt8] = [UInt8(i & 0x03), 0x40, 0x80, 0xFF]
+            periodicMesh.append(contentsOf: pattern)
+        }
+
+        var slidingWindow72K = Data(capacity: 72_000)
+        for i in 0..<72_000 {
+            slidingWindow72K.append(UInt8((i / 16) & 0xFF))
+        }
+
+        let corpora: [Data] = [
+            Data(),
+            Data([0x7F]),
+            Data("GTNHVision12".utf8),
+            Data("Exactly15Bytes!".utf8),
+            Data(repeating: 0xAB, count: 4096), // offset = 1 overlapping RLE
+            periodicMesh,                       // offset = 4..16 overlapping & long matches
+            pseudoRandom,                       // incompressible literal-heavy stream
+            slidingWindow72K                    // > 65,535-byte back-reference clamp
+        ]
+
+        for sample in corpora {
+            let compressed = WireDecoder.compressLz4RawBlock(sample)
+            if sample.count == 4096 && sample.first == 0xAB {
+                XCTAssertLessThan(compressed.count, 64, "4KB RLE block should compress < 64B")
+            }
+            guard let roundTripped = WireDecoder.decompressLz4RawBlock(compressed, uncompressedCount: sample.count) else {
+                return XCTFail("Failed LZ4 round-trip for sample of \(sample.count) bytes")
+            }
+            XCTAssertEqual(roundTripped, sample)
+        }
+
+        // 2. Full 0x80 WireDecoder.decodeHeader framing (including non-zero Data slice)
+        var subchunkPayload = Data()
+        appendI32(&subchunkPayload, 0); appendI32(&subchunkPayload, -4); appendI32(&subchunkPayload, 5); appendI32(&subchunkPayload, 7)
+        subchunkPayload.append(RenderLayer.opaque.rawValue)
+        appendU32(&subchunkPayload, 3); appendU32(&subchunkPayload, 3)
+        for i in 0..<3 {
+            appendF32(&subchunkPayload, Float(i)); appendF32(&subchunkPayload, 64.0); appendF32(&subchunkPayload, 2.0)
+            appendF32(&subchunkPayload, 0.0); appendF32(&subchunkPayload, 1.0); appendF32(&subchunkPayload, 0.0)
+            appendF32(&subchunkPayload, 0.25); appendF32(&subchunkPayload, 0.5)
+            subchunkPayload.append(contentsOf: [220, 220, 220, 255])
+        }
+        appendU32(&subchunkPayload, 0); appendU32(&subchunkPayload, 1); appendU32(&subchunkPayload, 2)
+
+        let lz4Frame = WireDecoder.encodeLz4Frame(msgType: WireMsgType.nearSubchunkMesh.rawValue, payload: subchunkPayload)
+        XCTAssertEqual(lz4Frame[0], WireMsgType.nearSubchunkMesh.rawValue | 0x80)
+
+        var slicedBuf = Data([0x99, 0x88, 0x77])
+        slicedBuf.append(lz4Frame)
+        guard let (decodedType, decodedPayload) = WireDecoder.decodeHeader(slicedBuf[3...]) else {
+            return XCTFail("Expected 0x82 LZ4 subchunk frame to decode from slice")
+        }
+        XCTAssertEqual(decodedType, WireMsgType.nearSubchunkMesh.rawValue)
+        XCTAssertEqual(decodedPayload, subchunkPayload)
+        XCTAssertNotNil(WireDecoder.decodeNearSubchunk(decodedPayload))
+
+        // 3. Malformed & adversarial LZ4 inputs MUST return nil safely
+        // 3a. 0x80 frame with outerPayloadLen < 4
+        let shortOuter = wrapFrame(0x82, payload: Data([1, 2, 3]))
+        XCTAssertNil(WireDecoder.decodeHeader(shortOuter))
+
+        // 3b. 0x80 frame claiming > 64 MB uncompressed size
+        var hugeClaim = Data()
+        appendU32(&hugeClaim, UInt32(WireDecoder.maxLz4UncompressedBytes + 1))
+        hugeClaim.append(0x00)
+        XCTAssertNil(WireDecoder.decodeHeader(wrapFrame(0x82, payload: hugeClaim)))
+
+        // 3c. Illegal zero back-offset (1 literal 'A', matchLen=4, backOffset=0)
+        let zeroOffsetBlock = Data([0x10, 0x41, 0x00, 0x00])
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(zeroOffsetBlock, uncompressedCount: 5))
+
+        // 3d. Out-of-bounds back-offset > dIdx (1 literal 'A', backOffset=5 > dIdx=1)
+        let oobOffsetBlock = Data([0x10, 0x41, 0x05, 0x00])
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(oobOffsetBlock, uncompressedCount: 5))
+
+        // 3e. Truncated literal run (claims 8 literals, only 2 follow)
+        let truncatedLit = Data([0x80, 0x41, 0x42])
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(truncatedLit, uncompressedCount: 8))
+
+        // 3f. Truncated 1-byte match offset after literal
+        let truncatedOffset = Data([0x10, 0x41, 0x01])
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(truncatedOffset, uncompressedCount: 5))
+
+        // 3g. Output length mismatch (too small or too large vs actual decompressed bytes)
+        let validCompressed = WireDecoder.compressLz4RawBlock(Data("Hello GTNH LZ4 World!".utf8))
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(validCompressed, uncompressedCount: 5))
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(validCompressed, uncompressedCount: 999))
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(Data([0x10, 0x41]), uncompressedCount: 0))
+
+        // 3h. Canonical Yann Collet raw LZ4 vector ("ABCDABCDABCDEFGHI") & non-zero final match nibble rejection
+        let canonicalVector = Data([0x44, 0x41, 0x42, 0x43, 0x44, 0x04, 0x00, 0x50, 0x45, 0x46, 0x47, 0x48, 0x49])
+        XCTAssertEqual(
+            WireDecoder.decompressLz4RawBlock(canonicalVector, uncompressedCount: 17),
+            Data("ABCDABCDABCDEFGHI".utf8)
+        )
+        let badFinalMatchNibble = Data([0x51, 0x48, 0x45, 0x4C, 0x4C, 0x4F])
+        XCTAssertNil(WireDecoder.decompressLz4RawBlock(badFinalMatchNibble, uncompressedCount: 5))
+    }
+
+    func testHeadlessNativeInspectResultAndWave3AssignedBlockMetricDecoding() throws {
+        let inspectJson = Data(#"""
+        {
+          "x": -240, "y": 65, "z": 132, "meta": 2,
+          "name": "§bElectric Blast Furnace",
+          "mod": "GregTech",
+          "category": "Multiblock Machine",
+          "status": "Running",
+          "statusColor": "#22C55E",
+          "progress": 0.62,
+          "progressText": "12.4s / 20.0s",
+          "euText": "1,920 EU/t (HV)",
+          "lines": ["§7Coil Tier: Kanthal (2,701 K)", " Muffler: Clean", "Problems: 0"],
+          "items": ["2x Steel Ingot", "Tiny Dark Ashes"],
+          "headlessNative": true
+        }
+        """#.utf8)
+
+        let decoded = try JSONDecoder().decode(InspectResult.self, from: inspectJson)
+        XCTAssertEqual(decoded.headlessNative, true)
+        XCTAssertNil(decoded.wailaImage)
+        XCTAssertEqual(decoded.strippingWailaImage().headlessNative, true)
+        XCTAssertEqual(InspectorCardView.stripMinecraftCodes(decoded.name), "Electric Blast Furnace")
+        XCTAssertEqual(InspectorCardView.stripMinecraftCodes(decoded.lines[0]), "Coil Tier: Kanthal (2,701 K)")
+        XCTAssertEqual(
+            InspectorCardView.categorySystemImage(category: decoded.category, mod: decoded.mod, name: decoded.name),
+            "gearshape.2.fill"
+        )
+
+        let pollJson = Data(#"""
+        {
+          "widgetPoll": true,
+          "blocks": [
+            {
+              "x": 12, "y": 68, "z": -44,
+              "name": "Warded Jar",
+              "status": "48 / 64",
+              "modKind": "thaumcraft_jar",
+              "extraLabel": "Ordo · 48/64",
+              "customStoredNum": 48.0,
+              "customCapacityNum": 64.0
+            }
+          ]
+        }
+        """#.utf8)
+
+        let batch = try JSONDecoder().decode(WidgetPollBatch.self, from: pollJson)
+        XCTAssertEqual(batch.blocks.count, 1)
+        let jar = batch.blocks[0]
+        XCTAssertEqual(jar.modKind, "thaumcraft_jar")
+        XCTAssertEqual(jar.extraLabel, "Ordo · 48/64")
+        XCTAssertEqual(jar.customStoredNum, 48.0)
+        XCTAssertEqual(jar.customCapacityNum, 64.0)
     }
 }

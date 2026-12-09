@@ -135,11 +135,22 @@ struct CustomDashboardCanvasView: View {
                         }
 
                         Menu {
+                            Section("Starter Blueprints") {
+                                ForEach(DashboardBlueprintKind.allCases) { bp in
+                                    Button {
+                                        _ = store.createStarterBlueprint(bp, defaultDim: sceneManager.currentDimension)
+                                        isEditing = false
+                                    } label: {
+                                        Label(bp.title, systemImage: bp.icon)
+                                    }
+                                }
+                            }
+                            Divider()
                             Button {
                                 _ = store.createPowerTemplate()
                                 isEditing = false
                             } label: {
-                                Label("New Power Grid GUI", systemImage: "bolt.batteryblock.fill")
+                                Label("Minimal Power Skeleton", systemImage: "bolt.fill")
                             }
                             Button {
                                 _ = store.createBlankDashboard(title: "Custom GUI \(store.dashboards.count + 1)")
@@ -151,12 +162,13 @@ struct CustomDashboardCanvasView: View {
                             Image(systemName: "plus")
                                 .font(.callout.bold())
                                 .foregroundStyle(Color.cyan)
-                                .frame(width: 40, height: 40)
+                                .frame(width: 44, height: 44)
                                 .background(Color.cyan.opacity(0.16), in: Circle())
                         }
                         .buttonStyle(.plain)
+                        .contentShape(.hoverEffect, Circle())
                         .hoverEffect(.highlight)
-                        .help("Create a new custom GUI")
+                        .help("Create a new custom GUI or Wave 3 Starter Blueprint")
                     }
                 }
 

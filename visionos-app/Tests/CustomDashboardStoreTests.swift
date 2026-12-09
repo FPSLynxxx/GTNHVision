@@ -614,4 +614,175 @@ final class CustomDashboardStoreTests: XCTestCase {
         XCTAssertEqual(store.blockSnapshots["42,64,42"]?.name, "LSC Rich")
         XCTAssertEqual(store.blockSnapshots["42,64,42"]?.category, "Power")
     }
+
+    // MARK: - 7. Wave 3 Deep GTNH Mod Adapters & 1-Tap Starter Blueprints
+
+    func testWave3DeepModAdaptersSparklineRunwayAndExtraLabel() {
+        let store = CustomDashboardStore(ephemeral: true)
+        let bridge = BridgeClient()
+        let sm = bridge.sceneManager
+        let dash = store.createBlankDashboard(title: "Wave 3 Mods")
+
+        let manaGraph = DashboardWidget(
+            kind: .graph, label: "Mana Pool",
+            source: .worldBlock(x: 1, y: 64, z: 1, blockName: "Mana Pool", field: .energyCharge)
+        )
+        let manaRunway = DashboardWidget(
+            kind: .runway, label: "Mana ETA",
+            source: .worldBlock(x: 1, y: 64, z: 1, blockName: "Mana Pool", field: .energyCharge)
+        )
+        let jarBar = DashboardWidget(
+            kind: .progressBar, label: "Ordo Jar",
+            source: .worldBlock(x: 2, y: 64, z: 1, blockName: "Warded Jar", field: .fluidLevel),
+            threshold: DashboardThresholdRule(comparator: .below, thresholdPercent: 80.0, severity: .warn, spawn3DBeacon: true)
+        )
+        let cropBar = DashboardWidget(
+            kind: .progressBar, label: "Stickreed",
+            source: .worldBlock(x: 3, y: 64, z: 1, blockName: "Crop", field: .machineProgress)
+        )
+        let ae2Metric = DashboardWidget(
+            kind: .metricText, label: "AE2 Certus",
+            source: .worldBlock(x: 4, y: 64, z: 1, blockName: "ME Level Emitter", field: .storageCount)
+        )
+        let ncHeatBar = DashboardWidget(
+            kind: .progressBar, label: "Reactor Heat",
+            source: .worldBlock(x: 5, y: 64, z: 1, blockName: "Advanced Info Panel", field: .energyCharge),
+            threshold: DashboardThresholdRule(comparator: .above, thresholdPercent: 85.0, severity: .critical, spawn3DBeacon: true)
+        )
+        for w in [manaGraph, manaRunway, jarBar, cropBar, ae2Metric, ncHeatBar] {
+            store.addWidget(to: dash.id, widget: w)
+        }
+
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        store.recordPolledBlockMetrics([
+            AssignedBlockMetric(
+                x: 1, y: 64, z: 1, name: "Mana Pool", status: "Filling",
+                progress: nil, progressText: nil,
+                euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil,
+                euRate: nil, euRateNum: nil,
+                fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
+                itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil,
+                modKind: "botania_mana", extraLabel: nil, customStoredNum: 500_000, customCapacityNum: 1_000_000
+            )
+        ], at: t0)
+
+        store.recordPolledBlockMetrics([
+            AssignedBlockMetric(
+                x: 1, y: 64, z: 1, name: "Mana Pool", status: "Filling",
+                progress: nil, progressText: nil,
+                euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil,
+                euRate: nil, euRateNum: nil,
+                fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
+                itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil,
+                modKind: "botania_mana", extraLabel: nil, customStoredNum: 600_000, customCapacityNum: 1_000_000
+            ),
+            AssignedBlockMetric(
+                x: 2, y: 64, z: 1, name: "Warded Jar", status: "48/64",
+                progress: nil, progressText: nil,
+                euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil,
+                euRate: nil, euRateNum: nil,
+                fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
+                itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil,
+                modKind: "thaumcraft_jar", extraLabel: "Ordo · 48/64", customStoredNum: 48, customCapacityNum: 64
+            ),
+            AssignedBlockMetric(
+                x: 3, y: 64, z: 1, name: "Stickreed Crop", status: "Growing",
+                progress: 0.75, progressText: nil,
+                euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil,
+                euRate: nil, euRateNum: nil,
+                fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
+                itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil,
+                modKind: "cropsnh", extraLabel: "G:21 Ga:31 Re:0", customStoredNum: 75, customCapacityNum: nil
+            ),
+            AssignedBlockMetric(
+                x: 4, y: 64, z: 1, name: "ME Level Emitter", status: "Emitting",
+                progress: nil, progressText: nil,
+                euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil,
+                euRate: nil, euRateNum: nil,
+                fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
+                itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil,
+                modKind: "ae2_emitter", extraLabel: "Emit >= 10k", customStoredNum: 12_500, customCapacityNum: 10_000
+            ),
+            AssignedBlockMetric(
+                x: 5, y: 64, z: 1, name: "Advanced Info Panel", status: "Hot",
+                progress: nil, progressText: nil,
+                euStored: nil, euCapacity: nil, euStoredNum: nil, euCapacityNum: nil, euPercent: nil,
+                euRate: nil, euRateNum: nil,
+                fluidName: nil, fluidStored: nil, fluidCapacity: nil, fluidPercent: nil,
+                itemName: nil, itemCount: nil, itemCapacity: nil, drawerSlots: nil,
+                modKind: "nuclear_control", extraLabel: "Core Heat · 8800 HU", customStoredNum: 8_800, customCapacityNum: 10_000
+            )
+        ], at: t0.addingTimeInterval(2.0))
+
+        // 1. Botania Mana Pool: sparkline records customStoredNum, ratio = 0.60, +50k Mana/s -> Full in 8s
+        XCTAssertEqual(store.histories[manaGraph.id] ?? [], [500_000, 600_000])
+        let rMana = store.resolveReading(for: manaGraph, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(rMana.primaryText, "60.0%")
+        XCTAssertEqual(rMana.progressRatio ?? -1, 0.60, accuracy: 0.001)
+        XCTAssertTrue(rMana.secondaryText.contains("Mana"))
+        let rManaEta = store.resolveReading(for: manaRunway, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(rManaEta.rateText, "+50.0k Mana/s")
+        XCTAssertEqual(rManaEta.runwayText, "Full in 8s")
+        XCTAssertEqual(rManaEta.primaryText, "Full in 8s")
+
+        // 2. Thaumcraft Warded Jar: 48/64 = 75%, surfaces extraLabel, triggers <80% warn beacon
+        let rJar = store.resolveReading(for: jarBar, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(rJar.primaryText, "75.0%")
+        XCTAssertEqual(rJar.secondaryText, "Ordo · 48/64")
+        XCTAssertEqual(rJar.progressRatio ?? -1, 0.75, accuracy: 0.001)
+        XCTAssertEqual(rJar.alarmSeverity, .warn)
+
+        // 3. CropsNH: falls back to metric.progress (0.75) when customCapacityNum is nil, surfaces G/Ga/Re stats
+        let rCrop = store.resolveReading(for: cropBar, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(rCrop.primaryText, "75%")
+        XCTAssertEqual(rCrop.secondaryText, "G:21 Ga:31 Re:0")
+        XCTAssertEqual(rCrop.progressRatio ?? -1, 0.75, accuracy: 0.001)
+
+        // 4. AE2 Emitter: compact count + extraLabel + clamped ratio 1.0
+        let rAe2 = store.resolveReading(for: ae2Metric, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(rAe2.primaryText, "12.5k")
+        XCTAssertEqual(rAe2.secondaryText, "Emit >= 10k")
+        XCTAssertEqual(rAe2.progressRatio ?? -1, 1.0, accuracy: 0.001)
+
+        // 5. Nuclear Control Info Panel: 88% > 85% critical threshold + 3D beacon
+        let rNc = store.resolveReading(for: ncHeatBar, bridge: bridge, sceneManager: sm)
+        XCTAssertEqual(rNc.primaryText, "88.0%")
+        XCTAssertEqual(rNc.secondaryText, "Core Heat · 8800 HU")
+        XCTAssertEqual(rNc.alarmSeverity, .critical)
+        XCTAssertEqual(store.triggeredWidgetBeacons.count, 2)
+    }
+
+    func testWave3StarterBlueprintsValidationAndRecentBlockAutoBinding() {
+        let blueprints = CustomDashboardSpec.starterBlueprints
+        XCTAssertEqual(blueprints.count, 4)
+        XCTAssertEqual(Set(blueprints.map(\.title)).count, 4)
+
+        for bp in blueprints {
+            XCTAssertFalse(bp.id.isEmpty)
+            XCTAssertFalse(bp.title.isEmpty)
+            XCTAssertFalse(bp.icon.isEmpty)
+            XCTAssertGreaterThanOrEqual(bp.widgets.count, 6, "Blueprint \(bp.title) should be richly populated")
+            for w in bp.widgets {
+                XCTAssertTrue(w.colSpan == 1 || w.colSpan == 2)
+                XCTAssertTrue(w.source.allBoundCoords.isEmpty, "Unbound starter blueprint must not poll bogus (0,0,0) coordinates")
+            }
+        }
+
+        // Auto-binding from recentInspectedBlocks when user creates a Starter Blueprint in store
+        let store = CustomDashboardStore(ephemeral: true)
+        store.syncObservedDimension(0)
+        store.recordBlockInspect(makeInspect(x: 120, y: 64, z: -40, name: "Lapotronic Supercapacitor", category: "Power"))
+        store.recordBlockInspect(makeInspect(x: 125, y: 64, z: -42, name: "Super Tank", category: "Fluid"))
+
+        let powerDash = store.createStarterBlueprint(.mainPowerGrid, defaultDim: 0)
+        XCTAssertEqual(store.activeDashboardId, powerDash.id)
+        XCTAssertTrue(powerDash.widgets.contains { w in
+            w.source.allBoundCoords.contains { $0.x == 120 && $0.y == 64 && $0.z == -40 }
+        })
+
+        let petroDash = store.createStarterBlueprint(.petrochemTankLine, defaultDim: 0)
+        XCTAssertTrue(petroDash.widgets.contains { w in
+            w.source.allBoundCoords.contains { $0.x == 125 && $0.y == 64 && $0.z == -42 }
+        })
+    }
 }

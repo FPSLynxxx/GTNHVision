@@ -50,6 +50,24 @@ public class DistantHorizonsMathTest {
     }
 
     @Test
+    public void testInnerSeamFloorQuantizationPreventsOuterTierPokeThrough() {
+        // 2x1 Tier-6 grid (`cell = 64`, `yMask = ~7`, `half = 4`):
+        // Cell 0 (x=0..64) touches inner cutout box [64..128) -> MUST floor-quantize 67 -> 64 (never poke up to 72!)
+        // Cell 1 (x=192..256 -> simulate at gridRes=4, gx=3 -> x=192..256) far from inner box -> rounds 69 -> 72 normally
+        DistantHorizonsLodEngine.ColumnBodyGrid g = new DistantHorizonsLodEngine.ColumnBodyGrid(4, false, 1, 1);
+        for (int gx = 0; gx < 4; gx++) {
+            g.populateColumnFromSlices(
+                    gx, 1, new int[] { 0 }, new int[] { 69 }, new int[] { 0x4D633D },
+                    new byte[] { 15 }, new byte[] { 15 }, new byte[] { 0 }, new byte[] { 0 }, new byte[] { 0 },
+                    new boolean[] { false }, 6, 0xF0F0F0);
+        }
+        // Inner box at [64..128) x [0..64): gx=0 (0..64) and gx=2 (128..192) border it; gx=3 (192..256) is away from seam
+        g.quantizeFarTierHeights(0, 6, 0, 4, 0, 0, 64, 64, 128, 0, 64);
+        assertEquals("Seam-adjacent cell must floor-quantize 69 -> 64 so T6 never pokes above T5!", 64, g.bTopY[0]);
+        assertEquals("Far interior cell away from seam still rounds-to-nearest 69 -> 72", 72, g.bTopY[3 * DistantHorizonsLodEngine.MAX_BODIES]);
+    }
+
+    @Test
     public void testMaxTierForRangeLevelMapping() {
         assertEquals(2, DistantHorizonsLodEngine.maxTierForRangeLevelForTest(1));
         assertEquals(3, DistantHorizonsLodEngine.maxTierForRangeLevelForTest(2));

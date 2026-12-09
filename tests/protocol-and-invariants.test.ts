@@ -391,4 +391,74 @@ describe("Static Architecture & visionOS Safety Invariants", () => {
       expect(declaredInputs.has(param)).toBe(true);
     }
   });
+
+  test("protocol/golden-v2-frames.json verifies bit-for-bit across TypeScript & preview.html LZ4 raw block decoder", () => {
+    const goldenPath = join(REPO_ROOT, "protocol", "golden-v2-frames.json");
+    const golden = JSON.parse(readFileSync(goldenPath, "utf8"));
+    expect(golden.protocolVersion).toBe(2);
+    expect(golden.lz4Format).toBe("raw-yann-collet-block-0x80-high-bit");
+
+    const fromHex = (hex: string): Uint8Array => {
+      const out = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      return out;
+    };
+
+    const decompressLz4Raw = (src: Uint8Array, srcOff: number, srcLen: number, outLen: number): Uint8Array => {
+      const out = new Uint8Array(outLen);
+      let ip = srcOff, op = 0;
+      const iEnd = srcOff + srcLen;
+      while (ip < iEnd) {
+        const token = src[ip++];
+        let litLen = token >>> 4;
+        if (litLen === 15) { let b; do { b = src[ip++]; litLen += b; } while (b === 255); }
+        out.set(src.subarray(ip, ip + litLen), op);
+        ip += litLen; op += litLen;
+        if (ip >= iEnd) break;
+        const offset = src[ip] | (src[ip + 1] << 8); ip += 2;
+        expect(offset).toBeGreaterThan(0);
+        expect(offset).toBeLessThanOrEqual(op);
+        let matchLen = (token & 0x0f) + 4;
+        if ((token & 0x0f) === 15) { let b; do { b = src[ip++]; matchLen += b; } while (b === 255); }
+        let mp = op - offset;
+        for (let i = 0; i < matchLen; i++) out[op++] = out[mp++];
+      }
+      expect(op).toBe(outLen);
+      return out;
+    };
+
+    // 1. LZ4-compressed 0x82 NEAR_SUBCHUNK_MESH decodes cleanly to 697-byte Vertex36 payload
+    const lz4Bytes = fromHex(golden.frames.lz4CompressedNearSubchunk);
+    expect(lz4Bytes[0]).toBe(0x82);
+    const lz4Dv = new DataView(lz4Bytes.buffer);
+    const outerLen = lz4Dv.getUint32(1, true);
+    const rawLen = lz4Dv.getUint32(5, true);
+    expect(outerLen).toBe(lz4Bytes.length - 5);
+    expect(rawLen).toBe(697);
+    const rawPayload = decompressLz4Raw(lz4Bytes, 9, outerLen - 4, rawLen);
+    const pDv = new DataView(rawPayload.buffer);
+    expect(pDv.getInt32(0, true)).toBe(0);
+    expect(pDv.getInt32(4, true)).toBe(1);
+    expect(pDv.getInt32(8, true)).toBe(5);
+    expect(pDv.getInt32(12, true)).toBe(-3);
+    expect(rawPayload[16]).toBe(0);
+    expect(pDv.getUint32(17, true)).toBe(16);
+    expect(pDv.getUint32(21, true)).toBe(24);
+
+    // 2. Verify all remaining golden v2 frames match declared metadata
+    const cfBytes = fromHex(golden.frames.cameraFocusLz4);
+    expect(cfBytes[0]).toBe(0x07);
+    expect(cfBytes[21]).toBe(0x07); // immersive | useBaseAnchor | supportsLz4
+    expect(cfBytes[23]).toBe(0x12);
+
+    const dhBytes = fromHex(golden.frames.dhCompactQuadV2);
+    expect(dhBytes[0]).toBe(0x03);
+    const dhDv = new DataView(dhBytes.buffer);
+    expect(dhDv.getUint32(22, true)).toBe(0x80000001);
+
+    const ebBytes = fromHex(golden.frames.entityBatch33);
+    expect(ebBytes[0]).toBe(0x05);
+    expect(ebBytes.length).toBe(5 + 33);
+    expect(ebBytes[25]).toBe(1);
+  });
 });

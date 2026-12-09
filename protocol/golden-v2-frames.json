@@ -1,0 +1,101 @@
+{
+  "frames": {
+    "cameraFocusLz4": "071300000000000000008070c30000824200400443070412",
+    "dhCompactQuadV2": "03450000000000000001fdffffff0500000004000000010000800000400010005c9e4801f0001000400010005c9e4801f0001000400000005c9e4801f0000000400000005c9e4801f000",
+    "entityBatch33": "052100000000000000008070c30000824200400443000034430110ffffff4000000082000000",
+    "helloAtlasV2": "012a000000020000000008000000080000400020000a00000047544e4820322e392e300800000089504e470d0a1a0a",
+    "lz4CompressedNearSubchunk": "8249010000b9020000f007000000000100000005000000fdffffff001000000018160001020022803f0400000200000c0006020010ff2d00011400040400000200000c0000020020803e06000a240004020008240022803e2400000200041800000200090c00032400001400040400000200000c0006020003480012401800041c00050800079000042400040200082400049000001400000400040200090c00039000044800041c0004080002020002900013406c00041c00050800079000042400040200082400049000046c00040200042400000200042400044800041c000408000202000290001f8090001004240004020004480000d4010c6c00040200042400000200042400025902100209000308005303000000046d0213060c00000800d30700000008000000090000000a0c00000800d30b0000000c0000000d0000000e0c00800e0000000f000000",
+    "meshUnloadDh": "04110000000100000000fdffffff0100000005000000",
+    "nearSubchunkV2": "02c100000000000000feffffff0400000007000000000400000006000000000000000000803f0000803f000000000000803f00000000000000000000003fffffffff0000803f0000803f0000803f000000000000803f000000000000003f0000003fd4d4d4ff0000803f0000803f00000000000000000000803f000000000000003f0000803fa8a8a8ff000000000000803f00000000000000000000803f00000000000000000000803ff0e0c0ff000000000100000002000000000000000200000003000000"
+  },
+  "lz4Format": "raw-yann-collet-block-0x80-high-bit",
+  "metadata": {
+    "cameraFocusLz4": {
+      "compressed": false,
+      "dhFlags": 18,
+      "dhQuality": 1,
+      "dhRange": 2,
+      "dim": 0,
+      "immersive": true,
+      "mode": 7,
+      "msgType": 7,
+      "nearRadius": 4,
+      "supportsLz4": true,
+      "useBaseAnchor": true,
+      "x": -240.5,
+      "y": 65.0,
+      "z": 132.25
+    },
+    "dhCompactQuadV2": {
+      "compressed": false,
+      "dim": 0,
+      "indexCountRaw": 2147483649,
+      "msgType": 3,
+      "quadCount": 1,
+      "rx": -3,
+      "rz": 5,
+      "tier": 1,
+      "vertexCount": 4
+    },
+    "entityBatch33": {
+      "compressed": false,
+      "dim": 0,
+      "hasLook": 1,
+      "lookBlock": [
+        -240,
+        64,
+        130
+      ],
+      "msgType": 5,
+      "x": -240.5,
+      "y": 65.0,
+      "yawDeg": 180.0,
+      "z": 132.25
+    },
+    "helloAtlasV2": {
+      "atlasHeight": 2048,
+      "atlasWidth": 2048,
+      "compressed": false,
+      "msgType": 1,
+      "pngBytes": 8,
+      "tilePx": 64,
+      "tilesPerRow": 32,
+      "worldName": "GTNH 2.9.0"
+    },
+    "lz4CompressedNearSubchunk": {
+      "compressed": true,
+      "cx": 1,
+      "cy": 5,
+      "cz": -3,
+      "dim": 0,
+      "indexCount": 24,
+      "layer": 0,
+      "msgType": 2,
+      "uncompressedPayloadLen": 697,
+      "vertexCount": 16,
+      "wireByte0": 130
+    },
+    "meshUnloadDh": {
+      "compressed": false,
+      "dim": 0,
+      "kind": 1,
+      "msgType": 4,
+      "x": -3,
+      "yOrTier": 1,
+      "z": 5
+    },
+    "nearSubchunkV2": {
+      "compressed": false,
+      "cx": -2,
+      "cy": 4,
+      "cz": 7,
+      "dim": 0,
+      "indexCount": 6,
+      "layer": 0,
+      "msgType": 2,
+      "vertexCount": 4,
+      "vertexStride": 36
+    }
+  },
+  "protocolVersion": 2
+}

@@ -89,8 +89,8 @@ public final class DistantHorizonsLodEngine {
     /// 0 = Off, 1 = Near (T1-2 ~448m), 2 = Med (T1-3 ~896m), 3 = Far (T1-4 ~1.8km), 4 = Ultra (T1-4 ~2.3km),
     /// 5 = 512ch (T1-5 ~4.6km / 576ch across), 6 = 8km (T1-6 ~9.2km / 512ch+ radius / 1152ch across)
     private volatile int dhRangeLevel = 2;
-    /// 0 = Fast (64x64 T1-2 / 32x32 T3-6), 1 = Ultra (128x128 T2-3 / 64x64 T1,T4-6),
-    /// 2 = Max (128x128 T2-6 — 80-90 fps safe cap), 3 = Extreme <=8x8 (256x256 T6 — uncapped warning tier!)
+    /// 0 = Fast (32x32 T1-6), 1 = Ultra (64x64 T1 / 32x32 T2-6),
+    /// 2 = Max (64x64 T1-6 native DH resolution across ~8 km), 3 = Extreme <=8x8 (64 T1 / 128 T2-5 / 256 T6)
     private volatile int dhQualityLevel = 1;
     private volatile int currentDim = Integer.MIN_VALUE;
     private volatile int centerBlockX = 0;
@@ -555,7 +555,10 @@ public final class DistantHorizonsLodEngine {
             final World worldRef = world;
             if (!submitCoordinator(() -> {
                 try {
-                    processAllPendingWaves(worldRef, wsServer, false);
+                    do {
+                        pendingReplay = false;
+                        processAllPendingWaves(worldRef, wsServer, false);
+                    } while (pendingReplay && !shutdownFlag.get() && dhEnabled && wsServer.hasClients());
                 } catch (Throwable t) {
                     GTNHVisionMod.LOG.debug("DH LOD coordinator skipped: {}", t.toString());
                 } finally {
@@ -810,6 +813,7 @@ public final class DistantHorizonsLodEngine {
         final int rangeLevel = prewarmOnly ? Math.max(2, dhRangeLevel) : dhRangeLevel;
         final int qualityLevel = dhQualityLevel;
         final Set<Long> nearOcc = nearChunkOccupancy;
+        final int waveOccVer = nearOccupancyVersion;
         final long nowMs = System.currentTimeMillis();
 
         // Compute desired concentric ring tiles around player (Tier 1 -> Tier 6, up to ~9.2 km / 1152ch across!)
@@ -931,6 +935,17 @@ public final class DistantHorizonsLodEngine {
                         && dhQualityLevel == qualityLevel;
                 boolean prewarmActive = prewarmOnly && !dhEnabled;
                 if (!liveActive && !prewarmActive) {
+                    break;
+                }
+
+                // C3 preemption: once Tier 1 finishes (`activeWaveTier >= 2`), if new Tier 0 near chunks loaded
+                // (`nearOccupancyVersion != waveOccVer`) or the viewer moved >= 64 blocks, preempt outer Tier 3-6 work
+                // immediately so Tier 1 seam tiles re-cut in <15ms (eliminating 10-25s Tier 0 <-> Tier 1 Z-fighting!).
+                if (!prewarmOnly && (
+                        (activeWaveTier >= 2 && nearOccupancyVersion != waveOccVer)
+                        || Math.abs(centerBlockX - px) >= 64
+                        || Math.abs(centerBlockZ - pz) >= 64)) {
+                    pendingReplay = true;
                     break;
                 }
 
@@ -1322,9 +1337,22 @@ public final class DistantHorizonsLodEngine {
         emittedTileCutSig.clear();
         partialRetriedTiles.clear();
         emptyRetryAfterMs.clear();
-        // H4 fix: reset DH ratio texture atlas & palette cache on dimension/world change so modded dims never starve!
+        // H4 + H6 fix: reset DH ratio texture atlas, palette caches & reflection wrapper caches on dimension/world change
+        // so old-dimension DH block/biome wrappers are never pinned across disconnects or frozen at 4,096 entries!
         dhAtlasPacker.reset();
         setIdToSlotsCache.clear();
+        airCache.clear();
+        bsSerialCache.clear();
+        biomeSerialCache.clear();
+        colorCache.clear();
+        for (Object sc : trackedSoftCaches) {
+            if (sc instanceof AutoCloseable) {
+                try {
+                    ((AutoCloseable) sc).close();
+                } catch (Throwable ignored) {}
+            }
+        }
+        trackedSoftCaches.clear();
         lastDhAtlasVersion = 0;
         lastDhAtlasFrame = null;
         lastDhAtlasFlushMs = 0L;
@@ -1522,9 +1550,10 @@ public final class DistantHorizonsLodEngine {
         // floating islands hollow while welding sealed subterranean caves cleanly so buried mountain caves cost 0 tris!
         grid.filterBuriedCaveGaps(dim, tier, cell, minHeight, minAirGap);
 
-        // Watertight round-to-nearest height quantization on far tiers (T3=2, T4=4, T5=4, T6=8; skip water so sea level stays exact!)
+        // Watertight round-to-nearest height quantization on far tiers (T3=2, T4=4, T5=4, T6=8; skip water so sea level stays exact,
+        // and floor-quantize cells touching the inner-ring cutout border so outer rings NEVER poke +1..+4 blocks above inner rings!)
         if (tier >= 3) {
-            grid.quantizeFarTierHeights(dim, tier, minHeight, minAirGap);
+            grid.quantizeFarTierHeights(dim, tier, minHeight, minAirGap, baseX, baseZ, cell, innerMinX, innerMaxX, innerMinZ, innerMaxZ);
         }
 
         boolean partialCoverage = (queriedCells >= 16) && (validCount * 100 < queriedCells * 85);
@@ -1539,7 +1568,8 @@ public final class DistantHorizonsLodEngine {
         TileBorderHeights westNbr = tileBorderCache.get(packTileKey(dim, tier, rx - 1, rz));
         TileBorderHeights eastNbr = tileBorderCache.get(packTileKey(dim, tier, rx + 1, rz));
 
-        CompactQuadBuilder qb = new CompactQuadBuilder(validCount * 2);
+        // Cap initial scratch allocation to 4096 quads (192 KB; grows dynamically if needed) — eliminates 6.3 MB G1GC humongous churn on T6!
+        CompactQuadBuilder qb = new CompactQuadBuilder(Math.min(validCount * 2, 4096));
         meshColumnBodyGrid(grid, tier, cell, rgbMergeMask, skyMask, northNbr, southNbr, westNbr, eastNbr, qb);
 
         if (qb.quadCount == 0) {
@@ -2024,18 +2054,42 @@ public final class DistantHorizonsLodEngine {
         }
 
         void quantizeFarTierHeights(int dim, int tier, int minHeight, int minAirGap) {
+            quantizeFarTierHeights(dim, tier, minHeight, minAirGap, 0, 0, 1,
+                    Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE);
+        }
+
+        void quantizeFarTierHeights(
+                int dim, int tier, int minHeight, int minAirGap,
+                int baseX, int baseZ, int cell,
+                int innerMinX, int innerMaxX, int innerMinZ, int innerMaxZ) {
             final int half = (tier <= 3) ? 1 : ((tier <= 5) ? 2 : 4);
             final int yMask = (tier <= 3) ? ~1 : ((tier <= 5) ? ~3 : ~7);
             final int voidThreshold = minHeight + Math.max(4, minAirGap);
+            final boolean hasInnerBox = (innerMinX < innerMaxX && innerMinZ < innerMaxZ);
+            final int seamMinX = hasInnerBox ? (innerMinX - cell) : Integer.MAX_VALUE;
+            final int seamMaxX = hasInnerBox ? (innerMaxX + cell) : Integer.MIN_VALUE;
+            final int seamMinZ = hasInnerBox ? (innerMinZ - cell) : Integer.MAX_VALUE;
+            final int seamMaxZ = hasInnerBox ? (innerMaxZ + cell) : Integer.MIN_VALUE;
             for (int i = 0; i < gridCells; i++) {
                 int bc = bodyCount[i] & 0xFF;
                 if (bc <= 0) continue;
+                int localHalf = half;
+                if (hasInnerBox) {
+                    int gx = i % gridRes;
+                    int gz = i / gridRes;
+                    int wx = baseX + gx * cell;
+                    int wz = baseZ + gz * cell;
+                    if (wx + cell > seamMinX && wx < seamMaxX && wz + cell > seamMinZ && wz < seamMaxZ) {
+                        // Floor-quantize along inner ring seam so outer tier tucks cleanly under inner tier (zero upward poke-through!)
+                        localHalf = 0;
+                    }
+                }
                 int baseB = i * MAX_BODIES;
                 for (int k = 0; k < bc; k++) {
                     int b = baseB + k;
                     if (!bWater[b]) {
-                        int qTop = (bTopY[b] + half) & yMask;
-                        int qBot = Math.min(qTop - 1, (bBotY[b] + half) & yMask);
+                        int qTop = (bTopY[b] + localHalf) & yMask;
+                        int qBot = Math.min(qTop - 1, (bBotY[b] + localHalf) & yMask);
                         bTopY[b] = qTop;
                         bBotY[b] = qBot;
                     }

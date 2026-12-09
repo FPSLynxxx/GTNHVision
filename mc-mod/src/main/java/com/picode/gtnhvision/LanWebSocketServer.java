@@ -8,6 +8,7 @@ import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -15,15 +16,17 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Deque;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -117,12 +120,59 @@ public final class LanWebSocketServer {
         return !clients.isEmpty();
     }
 
+    /** Returns the bound TCP port (useful when started with port 0 in loopback integration tests), or -1 if unbound. */
+    public int getBoundPort() {
+        ServerSocket ss = this.serverSocket;
+        return (ss != null && ss.isBound()) ? ss.getLocalPort() : -1;
+    }
+
     public long getConnectionGeneration() {
         return totalConnections.get();
     }
 
     public int getCachedMeshCount() {
         return cachedSubchunks.size();
+    }
+
+    /** Returns the maximum Distant Horizons range tier (0..6) requested by any connected 1:1 client session. */
+    public int getMaxClientDhRange() {
+        int maxRange = 0;
+        for (ClientSession c : clients) {
+            if (!c.closed.get()) {
+                int r = c.sessionDhRange;
+                if (r > maxRange) {
+                    maxRange = r;
+                }
+            }
+        }
+        return maxRange;
+    }
+
+    /** Returns the maximum Distant Horizons quality preset (0..3) requested across active client sessions. */
+    public int getMaxClientDhQuality() {
+        int maxActiveQuality = 0;
+        boolean anyActiveDh = false;
+        int maxAnyQuality = 0;
+        boolean anySession = false;
+        for (ClientSession c : clients) {
+            if (!c.closed.get()) {
+                anySession = true;
+                int q = c.sessionDhQuality;
+                if (q > maxAnyQuality) {
+                    maxAnyQuality = q;
+                }
+                if (c.sessionDhRange > 0) {
+                    anyActiveDh = true;
+                    if (q > maxActiveQuality) {
+                        maxActiveQuality = q;
+                    }
+                }
+            }
+        }
+        if (anyActiveDh) {
+            return maxActiveQuality;
+        }
+        return anySession ? maxAnyQuality : 1;
     }
 
     /** Updates the current player/base anchor subchunk coordinate so newly connected clients receive cached subchunks closest-first. */
@@ -238,23 +288,60 @@ public final class LanWebSocketServer {
             return false;
         }
         byte msgType = payload[0];
-        if (msgType == WireProtocol.MSG_HELLO_ATLAS
-                || msgType == WireProtocol.MSG_MESH_UNLOAD
-                || msgType == WireProtocol.MSG_ATLAS_TILE_PATCH
-                || msgType == WireProtocol.MSG_INSPECT_RESPONSE) {
-            return true;
-        }
-        return msgType == WireProtocol.MSG_DH_LOD_TILE_MESH
-                && payload.length >= 10
-                && (payload[9] & 0xFF) == 0xFF;
+        // Stateful world geometry (`0x02` near subchunks and `0x03` DH tiles) MUST NEVER be silently dropped!
+        // Only ephemeral periodic status broadcasts (`0x05`, `0x06`, `0x0B`) coalesce via latest-value registers.
+        return msgType != WireProtocol.MSG_ENTITY_BATCH
+                && msgType != WireProtocol.MSG_TELEMETRY_TICK
+                && msgType != WireProtocol.MSG_ALERT_BEACONS;
+    }
+
+    static int readLeInt(byte[] p, int off) {
+        return (p[off] & 0xFF)
+                | ((p[off + 1] & 0xFF) << 8)
+                | ((p[off + 2] & 0xFF) << 16)
+                | ((p[off + 3] & 0xFF) << 24);
+    }
+
+    static long packNearLaneKey(int dim, int cx, int cy, int cz, int layer) {
+        return (((long) (dim & 0xFFF)) << 52)
+                | (((long) (cx & 0x1FFFFF)) << 31)
+                | (((long) (cz & 0x1FFFFF)) << 10)
+                | (((long) (cy & 0x1F)) << 5)
+                | ((long) (layer & 0x1F));
+    }
+
+    static long packDhLaneKey(int dim, int tier, int rx, int rz) {
+        return (((long) (tier & 0xF)) << 60)
+                | (((long) (dim & 0xFFFF)) << 44)
+                | (((long) (rx & 0x3FFFFF)) << 22)
+                | ((long) (rz & 0x3FFFFF));
     }
 
     private void acceptLoop() {
         ServerSocket ss = null;
         try {
-            ss = new ServerSocket();
-            ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(port));
+            // Bounded bind retry on Windows hot-reload socket handoff (prevents permanent port-8765 death on TIME_WAIT race!)
+            int bindAttempt = 0;
+            while (true) {
+                ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                try {
+                    ss.bind(new InetSocketAddress(port));
+                    break;
+                } catch (BindException be) {
+                    try { ss.close(); } catch (IOException ignored) {}
+                    ss = null;
+                    if (!running.get() || ++bindAttempt >= 6) {
+                        throw be;
+                    }
+                    try {
+                        Thread.sleep(150L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
             serverSocket = ss;
             GTNHVisionMod.LOG.info("GTNHVision WebSocket bridge listening on ws://0.0.0.0:{}/ws", port);
             while (running.get()) {
@@ -289,19 +376,33 @@ public final class LanWebSocketServer {
         }
     }
 
-    private void handleIncomingBinary(byte[] data) {
+    private void handleIncomingBinary(ClientSession session, byte[] data) {
         if (data.length < 5) {
             return;
         }
         byte msgType = data[0];
-        if (msgType == WireProtocol.MSG_CLIENT_PERF) {
+        if (session != null && data.length >= 24 && msgType == WireProtocol.MSG_CAMERA_FOCUS) {
+            int pLen = readLeInt(data, 1);
+            if (pLen >= 19 && pLen <= data.length - 5) {
+                session.sessionDim = readLeInt(data, 5);
+                int mode = data[21] & 0xFF;
+                session.supportsLz4 = (mode & 0x04) != 0;
+                int dhFlags = data[23] & 0xFF;
+                session.sessionDhRange = ((mode & 0x01) != 0) ? (dhFlags & 0x0F) : 0;
+                session.sessionDhQuality = (dhFlags >> 4) & 0x03;
+            }
+        } else if (msgType == WireProtocol.MSG_CLIENT_PERF) {
             int len = (data[1] & 0xFF)
                     | ((data[2] & 0xFF) << 8)
                     | ((data[3] & 0xFF) << 16)
                     | ((data[4] & 0xFF) << 24);
             if (len > 0 && len <= data.length - 5) {
                 String json = new String(data, 5, len, StandardCharsets.UTF_8);
-                GTNHVisionMod.LOG.info("AVP Perf: {}", json);
+                if (json.contains("selfTest")) {
+                    GTNHVisionMod.LOG.info("AVP SelfTest: {}", json);
+                } else {
+                    GTNHVisionMod.LOG.debug("AVP Perf: {}", json);
+                }
                 appendTelemetry(json);
             }
         }
@@ -352,9 +453,26 @@ public final class LanWebSocketServer {
     private final class ClientSession {
         private final Socket socket;
         private final Object enqueueLock = new Object();
-        private final ArrayBlockingQueue<OutboundFrame> outbound = new ArrayBlockingQueue<>(OUTBOUND_QUEUE_CAPACITY);
+        // 4-Lane Priority + Key-Coalescing Outbound Scheduler:
+        // - Lane 0 (Control/Atlas/Unload/Pong): strict FIFO (`0x09`/`0x0A` WS control, `0x01` HELLO, `0x0C` patch, `0x03:0xFF` DH atlas, `0x04` unload)
+        // - Lane 1 (Interactive & Latest Ephemeral): `0x09` WAILA/widget FIFO + single-slot coalesced `0x05` / `0x06` / `0x0B`
+        // - Lane 2 (Near-Field `0x02`): key-coalesced `LinkedHashMap` (latest mesh/0-vert clear overwrites stale queued copy; ZERO drops!)
+        // - Lane 3 (Far-Field DH `0x03`): key-coalesced `LinkedHashMap` (Pass-1 overwrites Pass-0; ZERO drops, ZERO HoL stall!)
+        private final Deque<OutboundFrame> lane0Control = new ArrayDeque<>(256);
+        private final Deque<OutboundFrame> lane1Inspect = new ArrayDeque<>(64);
+        private OutboundFrame latestEntityBatch = null;
+        private OutboundFrame latestTelemetryTick = null;
+        private OutboundFrame latestAlertBeacons = null;
+        private final LinkedHashMap<Long, OutboundFrame> lane2Near = new LinkedHashMap<>(512);
+        private final LinkedHashMap<Long, OutboundFrame> lane3Dh = new LinkedHashMap<>(384);
+        private boolean poisoned = false;
+        private final byte[] frameHeaderScratch = new byte[10];
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private volatile long sessionId;
+        volatile boolean supportsLz4 = false;
+        volatile int sessionDhRange = 0;
+        volatile int sessionDhQuality = 1;
+        volatile int sessionDim = 0;
         private OutputStream out;
         private Thread writerThread;
 
@@ -379,9 +497,8 @@ public final class LanWebSocketServer {
                 writerThread.setDaemon(true);
                 writerThread.start();
 
-                // Atomically enqueue initial atlas + cached meshes AND register in `clients` under `membershipLock`
-                // (strict lock order: membershipLock -> enqueueLock) so no setHelloAtlas/unload is missed and no
-                // session can join after stop().
+                // Atomically snapshot initial atlas + cached meshes AND register in `clients` under `membershipLock`
+                // (pre-computing radial sort keys ONCE per entry instead of O(N log N) string parsing!)
                 boolean registered;
                 synchronized (membershipLock) {
                     if (!running.get() || closed.get()) {
@@ -395,12 +512,20 @@ public final class LanWebSocketServer {
                             final int fcx = focusSubchunkX;
                             final int fcy = focusSubchunkY;
                             final int fcz = focusSubchunkZ;
-                            List<Map.Entry<String, byte[]>> sortedSubchunks = new ArrayList<>(cachedSubchunks.entrySet());
-                            sortedSubchunks.sort((a, b) -> Long.compare(
-                                    subchunkReplaySortKey(a.getKey(), fcx, fcy, fcz),
-                                    subchunkReplaySortKey(b.getKey(), fcx, fcy, fcz)));
-                            for (Map.Entry<String, byte[]> entry : sortedSubchunks) {
-                                enqueueFrame(0x02, entry.getValue(), false);
+                            final int n = cachedSubchunks.size();
+                            final List<byte[]> payloads = new ArrayList<>(n);
+                            final long[] sortKeys = new long[n];
+                            final Integer[] order = new Integer[n];
+                            int idx = 0;
+                            for (Map.Entry<String, byte[]> entry : cachedSubchunks.entrySet()) {
+                                payloads.add(entry.getValue());
+                                sortKeys[idx] = subchunkReplaySortKey(entry.getKey(), fcx, fcy, fcz);
+                                order[idx] = Integer.valueOf(idx);
+                                idx++;
+                            }
+                            java.util.Arrays.sort(order, 0, idx, (a, b) -> Long.compare(sortKeys[a.intValue()], sortKeys[b.intValue()]));
+                            for (int i = 0; i < idx; i++) {
+                                enqueueFrame(0x02, payloads.get(order[i].intValue()), false);
                             }
                         } else {
                             for (byte[] mesh : cachedSubchunks.values()) {
@@ -469,7 +594,7 @@ public final class LanWebSocketServer {
                         }
                         if (fin) {
                             if (opcode == 0x02) {
-                                handleIncomingBinary(payload);
+                                handleIncomingBinary(this, payload);
                             }
                         } else {
                             fragBuf = new ByteArrayOutputStream(Math.min(Math.max(payload.length * 2, 256), MAX_INCOMING_FRAME_BYTES));
@@ -490,7 +615,7 @@ public final class LanWebSocketServer {
                             fragBuf = null;
                             fragOpcode = -1;
                             if (completedOpcode == 0x02) {
-                                handleIncomingBinary(assembled);
+                                handleIncomingBinary(this, assembled);
                             }
                         }
                     }
@@ -504,19 +629,87 @@ public final class LanWebSocketServer {
             }
         }
 
+        private OutboundFrame pollNextScheduledLocked() {
+            if (poisoned) {
+                return OutboundFrame.POISON;
+            }
+            OutboundFrame f = lane0Control.pollFirst();
+            if (f != null) return f;
+            f = lane1Inspect.pollFirst();
+            if (f != null) return f;
+            if (latestEntityBatch != null) {
+                f = latestEntityBatch;
+                latestEntityBatch = null;
+                return f;
+            }
+            if (latestTelemetryTick != null) {
+                f = latestTelemetryTick;
+                latestTelemetryTick = null;
+                return f;
+            }
+            if (latestAlertBeacons != null) {
+                f = latestAlertBeacons;
+                latestAlertBeacons = null;
+                return f;
+            }
+            if (!lane2Near.isEmpty()) {
+                Iterator<OutboundFrame> it = lane2Near.values().iterator();
+                f = it.next();
+                it.remove();
+                return f;
+            }
+            if (!lane3Dh.isEmpty()) {
+                Iterator<OutboundFrame> it = lane3Dh.values().iterator();
+                f = it.next();
+                it.remove();
+                return f;
+            }
+            return null;
+        }
+
+        private boolean hasAnyScheduledLocked() {
+            return poisoned
+                    || !lane0Control.isEmpty()
+                    || !lane1Inspect.isEmpty()
+                    || latestEntityBatch != null
+                    || latestTelemetryTick != null
+                    || latestAlertBeacons != null
+                    || !lane2Near.isEmpty()
+                    || !lane3Dh.isEmpty();
+        }
+
         private void writeLoop() {
             try {
                 int unflushedBytes = 0;
                 long lastPingMs = System.currentTimeMillis();
                 while (!closed.get() && !socket.isClosed()) {
-                    OutboundFrame frame = outbound.poll(1000L, TimeUnit.MILLISECONDS);
+                    OutboundFrame frame;
+                    boolean moreQueued;
+                    synchronized (enqueueLock) {
+                        frame = pollNextScheduledLocked();
+                        if (frame == null && !closed.get()) {
+                            enqueueLock.wait(1000L);
+                            frame = pollNextScheduledLocked();
+                        }
+                        moreQueued = hasAnyScheduledLocked();
+                    }
                     if (frame != null) {
                         if (frame.poison) {
                             break;
                         }
-                        sendRawFrame(frame.opcode, frame.payload);
-                        unflushedBytes += frame.payload.length;
-                        if (outbound.isEmpty() || unflushedBytes >= 32768) {
+                        byte[] wirePayload = frame.payload;
+                        if (supportsLz4
+                                && frame.opcode == 0x02
+                                && wirePayload != null
+                                && wirePayload.length >= 517
+                                && (wirePayload[0] & 0x80) == 0
+                                && (wirePayload[0] == WireProtocol.MSG_NEAR_SUBCHUNK_MESH
+                                        || wirePayload[0] == WireProtocol.MSG_DH_LOD_TILE_MESH)) {
+                            wirePayload = Lz4FrameCodec.compressWireFrame(wirePayload);
+                        }
+                        sendRawFrame(frame.opcode, wirePayload);
+                        unflushedBytes += wirePayload.length;
+                        if (!moreQueued || unflushedBytes >= 32768) {
                             if (out != null && !socket.isClosed()) {
                                 out.flush();
                             }
@@ -557,21 +750,89 @@ public final class LanWebSocketServer {
 
         private void enqueueFrame(int opcode, byte[] payload, boolean mustDeliver) {
             if (closed.get() || payload == null) return;
-            boolean nonDroppable = mustDeliver || isNonDroppableFrame(opcode, payload);
             boolean shouldClose = false;
             synchronized (enqueueLock) {
                 if (closed.get()) return;
-                if (!nonDroppable && outbound.size() >= DROPPABLE_HIGH_WATER) {
-                    // Shed incoming droppable frame at high-water mark so stateful frames & head order stay intact
-                    return;
-                }
                 OutboundFrame f = new OutboundFrame(opcode, payload, false);
-                if (!outbound.offer(f)) {
-                    if (nonDroppable) {
-                        // Queue is completely full of non-droppable frames (stalled client): disconnect cleanly
+                if (opcode != 0x02 || payload.length == 0) {
+                    // WebSocket control frames (Pong 0x0A, Ping 0x09) -> Lane 0 immediate priority!
+                    if (lane0Control.size() >= OUTBOUND_QUEUE_CAPACITY) {
                         shouldClose = true;
+                    } else {
+                        lane0Control.addLast(f);
+                    }
+                } else {
+                    byte msgType = payload[0];
+                    if (msgType == WireProtocol.MSG_ENTITY_BATCH) {
+                        latestEntityBatch = f;
+                    } else if (msgType == WireProtocol.MSG_TELEMETRY_TICK) {
+                        latestTelemetryTick = f;
+                    } else if (msgType == WireProtocol.MSG_ALERT_BEACONS) {
+                        latestAlertBeacons = f;
+                    } else if (msgType == WireProtocol.MSG_INSPECT_RESPONSE) {
+                        if (lane1Inspect.size() >= DROPPABLE_HIGH_WATER) {
+                            lane1Inspect.pollFirst();
+                        }
+                        lane1Inspect.addLast(f);
+                    } else if (msgType == WireProtocol.MSG_MESH_UNLOAD && payload.length >= 22) {
+                        // Purge any superseded pending mesh for this exact subchunk/DH tile so Lane-0 unload NEVER resurrects zombies!
+                        int kind = payload[5] & 0xFF;
+                        int dim = readLeInt(payload, 6);
+                        int x = readLeInt(payload, 10);
+                        int yOrTier = readLeInt(payload, 14);
+                        int z = readLeInt(payload, 18);
+                        if (kind == 0) {
+                            for (int l = 0; l < 16; l++) {
+                                lane2Near.remove(Long.valueOf(packNearLaneKey(dim, x, yOrTier, z, l)));
+                            }
+                        } else if (kind == 1) {
+                            lane3Dh.remove(Long.valueOf(packDhLaneKey(dim, yOrTier, x, z)));
+                        }
+                        if (lane0Control.size() >= OUTBOUND_QUEUE_CAPACITY) {
+                            shouldClose = true;
+                        } else {
+                            lane0Control.addLast(f);
+                        }
+                    } else if (msgType == WireProtocol.MSG_NEAR_SUBCHUNK_MESH && payload.length >= 22 && !mustDeliver) {
+                        int dim = readLeInt(payload, 5);
+                        int cx = readLeInt(payload, 9);
+                        int cy = readLeInt(payload, 13);
+                        int cz = readLeInt(payload, 17);
+                        int layer = payload[21] & 0xFF;
+                        Long k = Long.valueOf(packNearLaneKey(dim, cx, cy, cz, layer));
+                        if (lane2Near.containsKey(k)) {
+                            lane2Near.put(k, f); // Overwrite in-place preserving radial queue position!
+                        } else if (lane2Near.size() >= OUTBOUND_QUEUE_CAPACITY) {
+                            shouldClose = true;
+                        } else {
+                            lane2Near.put(k, f);
+                        }
+                    } else if (msgType == WireProtocol.MSG_DH_LOD_TILE_MESH
+                            && payload.length >= 18
+                            && (payload[9] & 0xFF) != 0xFF
+                            && !mustDeliver) {
+                        int dim = readLeInt(payload, 5);
+                        int tier = payload[9] & 0xFF;
+                        int rx = readLeInt(payload, 10);
+                        int rz = readLeInt(payload, 14);
+                        Long k = Long.valueOf(packDhLaneKey(dim, tier, rx, rz));
+                        if (lane3Dh.containsKey(k)) {
+                            lane3Dh.put(k, f); // Pass-1 refinement overwrites queued Pass-0 in-place!
+                        } else if (lane3Dh.size() >= OUTBOUND_QUEUE_CAPACITY) {
+                            shouldClose = true;
+                        } else {
+                            lane3Dh.put(k, f);
+                        }
+                    } else {
+                        // `0x01 HELLO_ATLAS`, `0x0C ATLAS_TILE_PATCH`, `0x03 (tier == 0xFF)` DH block atlas, or explicit priority frame -> Lane 0!
+                        if (lane0Control.size() >= OUTBOUND_QUEUE_CAPACITY) {
+                            shouldClose = true;
+                        } else {
+                            lane0Control.addLast(f);
+                        }
                     }
                 }
+                enqueueLock.notifyAll();
             }
             if (shouldClose) {
                 clients.remove(this);
@@ -581,28 +842,40 @@ public final class LanWebSocketServer {
 
         private void sendRawFrame(int opcode, byte[] payload) throws IOException {
             if (out == null || socket.isClosed()) return;
-            out.write(0x80 | (opcode & 0x0F));
             int len = payload.length;
+            int hdrLen;
+            frameHeaderScratch[0] = (byte) (0x80 | (opcode & 0x0F));
             if (len < 126) {
-                out.write(len);
+                frameHeaderScratch[1] = (byte) len;
+                hdrLen = 2;
             } else if (len < 65536) {
-                out.write(126);
-                out.write((len >> 8) & 0xFF);
-                out.write(len & 0xFF);
+                frameHeaderScratch[1] = 126;
+                frameHeaderScratch[2] = (byte) ((len >> 8) & 0xFF);
+                frameHeaderScratch[3] = (byte) (len & 0xFF);
+                hdrLen = 4;
             } else {
-                out.write(127);
-                for (int shift = 56; shift >= 0; shift -= 8) {
-                    out.write((int) (((long) len >>> shift) & 0xFF));
+                frameHeaderScratch[1] = 127;
+                for (int i = 0; i < 8; i++) {
+                    frameHeaderScratch[2 + i] = (byte) (((long) len >>> (56 - i * 8)) & 0xFF);
                 }
+                hdrLen = 10;
             }
+            out.write(frameHeaderScratch, 0, hdrLen);
             out.write(payload);
         }
 
         void close() {
             if (!closed.compareAndSet(false, true)) return;
             synchronized (enqueueLock) {
-                outbound.clear();
-                outbound.offer(OutboundFrame.POISON);
+                lane0Control.clear();
+                lane1Inspect.clear();
+                latestEntityBatch = null;
+                latestTelemetryTick = null;
+                latestAlertBeacons = null;
+                lane2Near.clear();
+                lane3Dh.clear();
+                poisoned = true;
+                enqueueLock.notifyAll();
             }
             try {
                 socket.close();

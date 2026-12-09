@@ -40,6 +40,13 @@ import net.minecraft.util.ResourceLocation;
 public final class ActiveAtlasPacker {
 
     public static final int ATLAS_SIZE = 2048;
+    public static final int BAND_A_MAX_Y = 1280;
+    public static final int BAND_B_START_Y = 1280;
+    public static final int BAND_B_NOMINAL_MAX_Y = 1600;
+    public static final int MAX_RESOURCE_DIM = 128;
+    public static final int HUGE_SOURCE_PIXELS = 4096 * 4096;
+    public static final int IDLE_TRIM_TICKS = 1200;
+
     // 4px edge-clamp gutter + 8px-aligned cells (40x40 = 2,601 slots) guarantee ZERO cross-tile bleed through Mip 3 (256x256)!
     private static final int GUTTER = 4;
     private static final int MAX_FAILED_RESOURCES = 4096;
@@ -48,20 +55,39 @@ public final class ActiveAtlasPacker {
     private int srcH = 0;
     private int[] srcPixels = null;
     private boolean initialized = false;
+    private Thread initRenderThread = null;
+    private int lastKnownTick = 0;
+    private int lastSourceAllocTick = 0;
 
     private final BufferedImage activeImage = new BufferedImage(ATLAS_SIZE, ATLAS_SIZE, BufferedImage.TYPE_INT_ARGB);
     private final int[] activePixels = ((DataBufferInt) activeImage.getRaster().getDataBuffer()).getData();
 
-    // Shelf packer state
-    private int cursorX = 0;
-    private int cursorY = 0;
-    private int rowHeight = 0;
+    // 3-Band Height-Bucketed Shelf Allocators:
+    // - Band A (<= 40px standard 16x16 2x cells): top-down y = 0 .. 1280 (32 rows x 51 cols = 1,632 slots, 0 wasted vertical px)
+    // - Band B (41..88px medium icons/chests/stickers): top-down y = 1280 .. 1600 (expandable into gap below Band C, fallback to Band A)
+    // - Band C (> 88px downsampled <=128x128 TESR sheets): bottom-up from y = 2048 downward toward Band B!
+    private int bandACursorX = 0;
+    private int bandACursorY = 0;
+    private int bandARowHeight = 0;
+
+    private int bandBCursorX = 0;
+    private int bandBCursorY = BAND_B_START_Y;
+    private int bandBRowHeight = 0;
+
+    private int bandCCursorX = 0;
+    private int bandCRowTopY = ATLAS_SIZE;
+    private int bandCRowBottomY = ATLAS_SIZE;
+
+    private long allocatedPixelArea = 0L;
+    private boolean loggedHighOccupancyWarn = false;
+    private boolean loggedFullWarn = false;
 
     // Spatial index of all uploaded TextureAtlasSprites by 16x16 cell in the source stitched atlas
     private final Map<Long, TextureAtlasSprite> spriteCellGrid = new HashMap<>();
     // Allocated slots keyed by sprite name or grid key ("grid:x:y") or chest skin path
     private final Map<String, AtlasSlot> allocatedSlots = new HashMap<>();
     private final Set<String> failedResources = new HashSet<>();
+    private final Set<String> overflowedKeys = new HashSet<>();
     private final List<AtlasSlot> animatedSlots = new ArrayList<>();
     private final List<TilePatch> pendingPatches = new ArrayList<>();
     private boolean atlasDirtyForNewClients = true;
@@ -79,6 +105,7 @@ public final class ActiveAtlasPacker {
         public final float dstMinU, dstMaxU, dstMinV, dstMaxV;
         public final TextureAtlasSprite sprite;
         public int lastFrameIndex = -1;
+        public boolean rbSwizzled = false;
         public byte[][] cachedFramePngs = null;
 
         AtlasSlot(
@@ -143,12 +170,25 @@ public final class ActiveAtlasPacker {
         srcW = 0;
         srcH = 0;
         srcPixels = null;
-        cursorX = 0;
-        cursorY = 0;
-        rowHeight = 0;
+        initRenderThread = null;
+        lastKnownTick = 0;
+        lastSourceAllocTick = 0;
+        bandACursorX = 0;
+        bandACursorY = 0;
+        bandARowHeight = 0;
+        bandBCursorX = 0;
+        bandBCursorY = BAND_B_START_Y;
+        bandBRowHeight = 0;
+        bandCCursorX = 0;
+        bandCRowTopY = ATLAS_SIZE;
+        bandCRowBottomY = ATLAS_SIZE;
+        allocatedPixelArea = 0L;
+        loggedHighOccupancyWarn = false;
+        loggedFullWarn = false;
         spriteCellGrid.clear();
         allocatedSlots.clear();
         failedResources.clear();
+        overflowedKeys.clear();
         animatedSlots.clear();
         pendingPatches.clear();
         java.util.Arrays.fill(activePixels, 0);
@@ -164,6 +204,8 @@ public final class ActiveAtlasPacker {
             this.srcW = width;
             this.srcH = height;
             this.srcPixels = argb;
+            this.initRenderThread = (mc != null) ? Thread.currentThread() : null;
+            this.lastSourceAllocTick = this.lastKnownTick;
             indexUploadedSprites(mc);
             allocateWhiteFallbackTile();
             this.initialized = true;
@@ -197,6 +239,8 @@ public final class ActiveAtlasPacker {
             this.srcH = srcImg.getHeight();
             this.srcPixels = new int[srcW * srcH];
             srcImg.getRGB(0, 0, srcW, srcH, this.srcPixels, 0, srcW);
+            this.initRenderThread = (mc != null) ? Thread.currentThread() : null;
+            this.lastSourceAllocTick = this.lastKnownTick;
 
             indexUploadedSprites(mc);
             allocateWhiteFallbackTile();
@@ -258,12 +302,14 @@ public final class ActiveAtlasPacker {
 
     /**
      * Loads an external entity/TESR texture (e.g. chest, compartment, ModelBase, WavefrontObject skin)
-     * into the compact active atlas, capping oversized modded textures to 256px max so atlas budget stays healthy.
+     * into the compact active atlas, box-filter 2x downsampling textures larger than 128x128 so Band C
+     * fits 4x more modded TESR sheets cleanly without wasting Band A block slots.
      */
     public AtlasSlot ensureResourceTexture(Minecraft mc, String resourceLocation) {
         if (resourceLocation == null || resourceLocation.isEmpty()) return null;
         AtlasSlot existing = allocatedSlots.get(resourceLocation);
         if (existing != null) return existing;
+        if (overflowedKeys.contains(resourceLocation)) return allocatedSlots.get("__white__");
         if (failedResources.contains(resourceLocation)) return null;
         try {
             ResourceLocation rl = new ResourceLocation(resourceLocation);
@@ -279,28 +325,13 @@ public final class ActiveAtlasPacker {
                     recordFailedResource(resourceLocation);
                     return null;
                 }
-                int[] rgb;
-                // Keep ultra-large modded TESR sheets (512px/1024px) compact so they never exhaust the 2048x2048 atlas
-                int maxDim = Math.max(w, h);
-                if (maxDim > 256) {
-                    int step = (maxDim + 255) / 256;
-                    int nw = Math.max(1, w / step);
-                    int nh = Math.max(1, h / step);
-                    int[] full = new int[w * h];
-                    img.getRGB(0, 0, w, h, full, 0, w);
-                    rgb = new int[nw * nh];
-                    for (int y = 0; y < nh; y++) {
-                        int sy = Math.min(h - 1, y * step);
-                        for (int x = 0; x < nw; x++) {
-                            int sx = Math.min(w - 1, x * step);
-                            rgb[y * nw + x] = full[sy * w + sx];
-                        }
-                    }
-                    w = nw;
-                    h = nh;
-                } else {
-                    rgb = new int[w * h];
-                    img.getRGB(0, 0, w, h, rgb, 0, w);
+                int[] rgb = new int[w * h];
+                img.getRGB(0, 0, w, h, rgb, 0, w);
+                if (w > MAX_RESOURCE_DIM || h > MAX_RESOURCE_DIM) {
+                    DownsampledBuffer ds = boxDownsampleToMax(rgb, w, h, MAX_RESOURCE_DIM);
+                    rgb = ds.pixels;
+                    w = ds.width;
+                    h = ds.height;
                 }
                 return allocateCustomPixels(resourceLocation, rgb, w, h, 1, 0f, 1f, 0f, 1f, null, true);
             }
@@ -329,6 +360,7 @@ public final class ActiveAtlasPacker {
             String key = "itemName@" + iconName;
             AtlasSlot existing = allocatedSlots.get(key);
             if (existing != null) return existing;
+            if (overflowedKeys.contains(key)) return allocatedSlots.get("__white__");
 
             // 1. Try direct resource PNG first (100% native alpha & crisp pixel art across all GTNH mods!)
             if (mc != null) {
@@ -357,6 +389,7 @@ public final class ActiveAtlasPacker {
             String key = "itemSp@" + sp.getOriginX() + ":" + sp.getOriginY() + ":" + w + "x" + h;
             AtlasSlot existing = allocatedSlots.get(key);
             if (existing != null) return existing;
+            if (overflowedKeys.contains(key)) return allocatedSlots.get("__white__");
             try {
                 if (sp.getFrameCount() > 0) {
                     int[][] fd = sp.getFrameTextureData(0);
@@ -378,6 +411,7 @@ public final class ActiveAtlasPacker {
      * first square frame (`w x w`), and packs 16x16 icons at 2x scale with a 4px gutter.
      */
     private AtlasSlot ensureItemResourceSprite(Minecraft mc, String cacheKey, String resourceLocation) {
+        if (overflowedKeys.contains(cacheKey)) return allocatedSlots.get("__white__");
         if (failedResources.contains(resourceLocation)) return null;
         try {
             ResourceLocation rl = new ResourceLocation(resourceLocation);
@@ -450,7 +484,7 @@ public final class ActiveAtlasPacker {
      */
     public AtlasSlot ensureSlotForQuadUVs(
             float u0, float v0, float u1, float v1, float u2, float v2, float u3, float v3) {
-        if (!initialized || srcPixels == null) return null;
+        if (!initialized || srcW <= 0 || srcH <= 0) return null;
         float minU = Math.min(Math.min(u0, u1), Math.min(u2, u3));
         float maxU = Math.max(Math.max(u0, u1), Math.max(u2, u3));
         float minV = Math.min(Math.min(v0, v1), Math.min(v2, v3));
@@ -484,6 +518,7 @@ public final class ActiveAtlasPacker {
         String key = "grid:" + gx + ":" + gy;
         AtlasSlot existing = allocatedSlots.get(key);
         if (existing != null) return existing;
+        if (overflowedKeys.contains(key)) return allocatedSlots.get("__white__");
 
         int[] tile = extractRectFromSource(gx, gy, 16, 16);
         float minU = (float) gx / (float) srcW;
@@ -497,7 +532,7 @@ public final class ActiveAtlasPacker {
      * Resolves the owning active atlas slot for a Tessellator quad whose raw Minecraft UV center is `(uMid, vMcMid)`.
      */
     public AtlasSlot ensureSlotForSourceUV(float uMid, float vMcMid) {
-        if (!initialized || srcPixels == null) return null;
+        if (!initialized || srcW <= 0 || srcH <= 0) return null;
         float cu = Math.max(0f, Math.min(0.99999f, uMid));
         float cv = Math.max(0f, Math.min(0.99999f, vMcMid));
         int px = (int) (cu * srcW);
@@ -514,6 +549,7 @@ public final class ActiveAtlasPacker {
         String key = "grid:" + gx + ":" + gy;
         AtlasSlot existing = allocatedSlots.get(key);
         if (existing != null) return existing;
+        if (overflowedKeys.contains(key)) return allocatedSlots.get("__white__");
 
         int[] tile = extractRectFromSource(gx, gy, 16, 16);
         float minU = (float) gx / (float) srcW;
@@ -534,6 +570,7 @@ public final class ActiveAtlasPacker {
         String key = "sp@" + sp.getOriginX() + ":" + sp.getOriginY() + ":" + w + "x" + h;
         AtlasSlot existing = allocatedSlots.get(key);
         if (existing != null) return existing;
+        if (overflowedKeys.contains(key)) return allocatedSlots.get("__white__");
 
         // Upscale 16x16 pixel art 2x (32x32 + 4px gutter = 40x40 8px-aligned cell, ~2,601 slots in 2048x2048)
         int scale = (w <= 16 && h <= 16) ? 2 : 1;
@@ -544,9 +581,46 @@ public final class ActiveAtlasPacker {
                 sp, true);
         if (slot != null && slot.sprite == sp && sp.hasAnimationMetadata() && sp.getFrameCount() > 1) {
             slot.lastFrameIndex = readSpriteFrameIndex(sp);
+            slot.rbSwizzled = detectFrameDataRbSwizzle(sp, slot.lastFrameIndex, pixels, w, h);
             animatedSlots.add(slot);
         }
         return slot;
+    }
+
+    /**
+     * H4 fix: Detects whether Angelica / modded GTNH sprite loaders left `sp.getFrameTextureData(...)`
+     * channel-swizzled (`0xAABBGGRR` ABGR) relative to the ground-truth GPU `srcPixels` ARGB crop.
+     */
+    private static boolean detectFrameDataRbSwizzle(TextureAtlasSprite sp, int rawFrameIdx, int[] trueArgb, int w, int h) {
+        if (sp == null || trueArgb == null || trueArgb.length < w * h) return false;
+        try {
+            int frameCount = sp.getFrameCount();
+            if (frameCount <= 0) return false;
+            int idx = Math.abs(rawFrameIdx) % frameCount;
+            int[][] fd = sp.getFrameTextureData(idx);
+            if (fd == null || fd.length == 0 || fd[0] == null || fd[0].length < w * h) return false;
+            long errDirect = 0L;
+            long errSwapped = 0L;
+            int samples = 0;
+            int total = w * h;
+            int step = Math.max(1, total / 32);
+            for (int i = 0; i < total && samples < 16; i += step) {
+                int ref = trueArgb[i];
+                if (((ref >>> 24) & 0xFF) < 32) continue;
+                int tr = (ref >>> 16) & 0xFF;
+                int tb = ref & 0xFF;
+                if (Math.abs(tr - tb) < 20) continue; // Skip near-neutral gray texels
+                int raw = fd[0][i];
+                int fr = (raw >>> 16) & 0xFF;
+                int fb = raw & 0xFF;
+                errDirect += Math.abs(fr - tr) + Math.abs(fb - tb);
+                errSwapped += Math.abs(fb - tr) + Math.abs(fr - tb);
+                samples++;
+            }
+            return samples >= 2 && (errSwapped + samples * 8L < errDirect);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
@@ -609,7 +683,17 @@ public final class ActiveAtlasPacker {
                 if (!hasVisible) continue;
 
                 slot.lastFrameIndex = frameIdx;
-                byte[] encoded = blitPaddedTile(slot, frameData[0], w, h, true);
+                int[] srcFrame = frameData[0];
+                if (slot.rbSwizzled) {
+                    int n = w * h;
+                    int[] fixed = new int[n];
+                    for (int p = 0; p < n; p++) {
+                        int px = srcFrame[p];
+                        fixed[p] = (px & 0xFF00FF00) | ((px & 0x00FF0000) >>> 16) | ((px & 0x000000FF) << 16);
+                    }
+                    srcFrame = fixed;
+                }
+                byte[] encoded = blitPaddedTile(slot, srcFrame, w, h, true);
                 if (encoded != null && frameCount <= 64) {
                     if (slot.cachedFramePngs == null || slot.cachedFramePngs.length != frameCount) {
                         slot.cachedFramePngs = new byte[frameCount][];
@@ -685,30 +769,239 @@ public final class ActiveAtlasPacker {
         }
     }
 
+    /**
+     * Releases the huge host-side stitched source `TextureMap` pixel cache (`>= 4096x4096`, ~64-268 MB RAM)
+     * after 1,200 idle ticks (`60s`) with zero new source-atlas sprite allocations, while preserving `srcW`,
+     * `srcH`, `spriteCellGrid`, and all packed active slots. If a new sprite is discovered later,
+     * `extractSpritePixels` gracefully re-captures `TextureMap` or falls back to CPU frame/resource data.
+     */
+    public boolean trimSourceAtlasIfIdle(int tickCounter) {
+        this.lastKnownTick = tickCounter;
+        if (!initialized || srcPixels == null || srcPixels.length < HUGE_SOURCE_PIXELS) {
+            return false;
+        }
+        if ((tickCounter - lastSourceAllocTick) < IDLE_TRIM_TICKS) {
+            return false;
+        }
+        int freedMb = (srcPixels.length * 4) / (1024 * 1024);
+        srcPixels = null;
+        GTNHVisionMod.LOG.info(
+                "ActiveAtlasPacker trimmed idle {}x{} source atlas buffer (~{} MB freed; {} active slots retained)",
+                srcW, srcH, freedMb, allocatedSlots.size());
+        return true;
+    }
+
+    public float getOccupancyRatio() {
+        long totalArea = (long) ATLAS_SIZE * (long) ATLAS_SIZE;
+        long bandAClaimed = (long) bandACursorY * ATLAS_SIZE + (long) bandACursorX * bandARowHeight;
+        long bandBClaimed = (long) Math.max(0, bandBCursorY - BAND_B_START_Y) * ATLAS_SIZE
+                + (long) bandBCursorX * bandBRowHeight;
+        long bandCClaimed = (long) Math.max(0, ATLAS_SIZE - bandCRowBottomY) * ATLAS_SIZE
+                + (long) bandCCursorX * Math.max(0, bandCRowBottomY - bandCRowTopY);
+        long claimed = Math.max(allocatedPixelArea, bandAClaimed + bandBClaimed + bandCClaimed);
+        return Math.min(1.0f, (float) claimed / (float) totalArea);
+    }
+
+    static final class DownsampledBuffer {
+        final int[] pixels;
+        final int width;
+        final int height;
+
+        DownsampledBuffer(int[] pixels, int width, int height) {
+            this.pixels = pixels;
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    static DownsampledBuffer boxDownsampleToMax(int[] src, int w, int h, int maxDim) {
+        int[] cur = src;
+        int cw = w;
+        int ch = h;
+        while (cw > maxDim || ch > maxDim) {
+            int stepX = (cw > maxDim) ? 2 : 1;
+            int stepY = (ch > maxDim) ? 2 : 1;
+            int nw = Math.max(1, (cw + stepX - 1) / stepX);
+            int nh = Math.max(1, (ch + stepY - 1) / stepY);
+            int[] next = new int[nw * nh];
+            for (int ny = 0; ny < nh; ny++) {
+                int y0 = ny * stepY;
+                int y1 = Math.min(ch, y0 + stepY);
+                for (int nx = 0; nx < nw; nx++) {
+                    int x0 = nx * stepX;
+                    int x1 = Math.min(cw, x0 + stepX);
+                    long sumA = 0L, sumR = 0L, sumG = 0L, sumB = 0L;
+                    int count = 0;
+                    for (int sy = y0; sy < y1; sy++) {
+                        int row = sy * cw;
+                        for (int sx = x0; sx < x1; sx++) {
+                            int p = cur[row + sx];
+                            int a = (p >>> 24) & 0xFF;
+                            sumA += a;
+                            sumR += (long) ((p >>> 16) & 0xFF) * a;
+                            sumG += (long) ((p >>> 8) & 0xFF) * a;
+                            sumB += (long) (p & 0xFF) * a;
+                            count++;
+                        }
+                    }
+                    if (sumA == 0L || count == 0) {
+                        next[ny * nw + nx] = 0x00000000;
+                    } else {
+                        int outA = (int) Math.min(255L, (sumA + count / 2) / count);
+                        int outR = (int) Math.min(255L, (sumR + sumA / 2) / sumA);
+                        int outG = (int) Math.min(255L, (sumG + sumA / 2) / sumA);
+                        int outB = (int) Math.min(255L, (sumB + sumA / 2) / sumA);
+                        next[ny * nw + nx] = (outA << 24) | (outR << 16) | (outG << 8) | outB;
+                    }
+                }
+            }
+            cur = next;
+            cw = nw;
+            ch = nh;
+        }
+        return new DownsampledBuffer(cur, cw, ch);
+    }
+
+    private int bandBUsedBottom() {
+        return Math.max(BAND_B_START_Y, bandBCursorY + bandBRowHeight);
+    }
+
+    private int[] tryAllocBandA(int cellW, int cellH) {
+        if (cellW > ATLAS_SIZE || cellH <= 0) return null;
+        if (bandACursorX + cellW <= ATLAS_SIZE) {
+            int newRowH = Math.max(bandARowHeight, cellH);
+            if (bandACursorY + newRowH <= BAND_A_MAX_Y) {
+                int cx = bandACursorX;
+                int cy = bandACursorY;
+                bandACursorX += cellW;
+                bandARowHeight = newRowH;
+                return new int[] { cx, cy };
+            }
+        }
+        int nextY = bandACursorY + bandARowHeight;
+        if (nextY + cellH <= BAND_A_MAX_Y) {
+            bandACursorY = nextY;
+            bandACursorX = cellW;
+            bandARowHeight = cellH;
+            return new int[] { 0, nextY };
+        }
+        return null;
+    }
+
+    private int[] tryAllocBandB(int cellW, int cellH, int maxYLimit) {
+        if (cellW > ATLAS_SIZE || cellH <= 0) return null;
+        int effLimit = Math.min(maxYLimit, bandCRowTopY);
+        if (bandBCursorX + cellW <= ATLAS_SIZE) {
+            int newRowH = Math.max(bandBRowHeight, cellH);
+            if (bandBCursorY + newRowH <= effLimit) {
+                int cx = bandBCursorX;
+                int cy = bandBCursorY;
+                bandBCursorX += cellW;
+                bandBRowHeight = newRowH;
+                return new int[] { cx, cy };
+            }
+        }
+        int nextY = bandBCursorY + bandBRowHeight;
+        if (nextY + cellH <= effLimit) {
+            bandBCursorY = nextY;
+            bandBCursorX = cellW;
+            bandBRowHeight = cellH;
+            return new int[] { 0, nextY };
+        }
+        return null;
+    }
+
+    private int[] tryAllocBandC(int cellW, int cellH) {
+        if (cellW > ATLAS_SIZE || cellH <= 0) return null;
+        int minY = bandBUsedBottom();
+        if (bandCRowTopY < bandCRowBottomY && bandCCursorX + cellW <= ATLAS_SIZE) {
+            int neededTopY = Math.min(bandCRowTopY, bandCRowBottomY - cellH);
+            if (neededTopY >= minY) {
+                int cx = bandCCursorX;
+                int cy = bandCRowBottomY - cellH;
+                bandCRowTopY = neededTopY;
+                bandCCursorX += cellW;
+                return new int[] { cx, cy };
+            }
+        }
+        int nextBottomY = bandCRowTopY;
+        int nextTopY = nextBottomY - cellH;
+        if (nextTopY >= minY) {
+            bandCRowBottomY = nextBottomY;
+            bandCRowTopY = nextTopY;
+            bandCCursorX = cellW;
+            return new int[] { 0, nextTopY };
+        }
+        return null;
+    }
+
     private AtlasSlot allocateCustomPixels(
             String key, int[] srcRgb, int w, int h, int scale,
             float srcMinU, float srcMaxU, float srcMinV, float srcMaxV,
             TextureAtlasSprite sprite, boolean queuePatch) {
+        AtlasSlot existing = allocatedSlots.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        if (overflowedKeys.contains(key)) {
+            return allocatedSlots.get("__white__");
+        }
+
+        // Auto-downsample generic non-animated TESR/resource sheets > 128x128 down to <= 128x128 (2x box filter)
+        if (sprite == null && scale == 1 && (w > MAX_RESOURCE_DIM || h > MAX_RESOURCE_DIM)) {
+            DownsampledBuffer ds = boxDownsampleToMax(srcRgb, w, h, MAX_RESOURCE_DIM);
+            srcRgb = ds.pixels;
+            w = ds.width;
+            h = ds.height;
+        }
+
         int innerW = w * scale;
         int innerH = h * scale;
         // 8px-aligned cell dimensions guarantee clean power-of-2 hardware mipmap blocks up to Mip 3 (8x8 block = 256x256)
         int cellW = (innerW + GUTTER * 2 + 7) & ~7;
         int cellH = (innerH + GUTTER * 2 + 7) & ~7;
-        if (cursorX + cellW > ATLAS_SIZE) {
-            cursorX = 0;
-            cursorY += rowHeight;
-            rowHeight = 0;
+
+        int[] pos;
+        if (cellH <= 40) {
+            // Band A primary (y = 0..1280), spilling into Band B -> Band C only if >1,632 standard tiles exist
+            pos = tryAllocBandA(cellW, cellH);
+            if (pos == null) pos = tryAllocBandB(cellW, cellH, bandCRowTopY);
+            if (pos == null) pos = tryAllocBandC(cellW, cellH);
+        } else if (cellH <= 88) {
+            // Band B primary (y = 1280..1600), spilling into remaining B/C gap -> Band A -> Band C
+            pos = tryAllocBandB(cellW, cellH, BAND_B_NOMINAL_MAX_Y);
+            if (pos == null) pos = tryAllocBandB(cellW, cellH, bandCRowTopY);
+            if (pos == null) pos = tryAllocBandA(cellW, cellH);
+            if (pos == null) pos = tryAllocBandC(cellW, cellH);
+        } else {
+            // Band C primary (bottom-up from y = 2048 toward Band B), falling back to Band A if room remains
+            pos = tryAllocBandC(cellW, cellH);
+            if (pos == null) pos = tryAllocBandA(cellW, cellH);
         }
-        if (cursorY + cellH > ATLAS_SIZE) {
+
+        if (pos == null) {
+            if (!"__white__".equals(key)) {
+                overflowedKeys.add(key);
+            }
+            if (!loggedFullWarn) {
+                loggedFullWarn = true;
+                GTNHVisionMod.LOG.warn(
+                        "ActiveAtlasPacker is 100% full for {}x{} cell '{}' ({} slots allocated); caching fallback",
+                        cellW, cellH, key, allocatedSlots.size());
+            }
             return allocatedSlots.get("__white__");
         }
-        int cx = cursorX;
-        int cy = cursorY;
-        cursorX += cellW;
-        if (cellH > rowHeight) rowHeight = cellH;
+
+        allocatedPixelArea += (long) cellW * (long) cellH;
+        if (!loggedHighOccupancyWarn && getOccupancyRatio() >= 0.90f) {
+            loggedHighOccupancyWarn = true;
+            GTNHVisionMod.LOG.warn(
+                    "ActiveAtlasPacker occupancy exceeded 90% ({}% across {} active slots)",
+                    Math.round(getOccupancyRatio() * 100.0f), allocatedSlots.size() + 1);
+        }
 
         AtlasSlot slot = new AtlasSlot(
-                key, cx, cy, cellW, cellH, innerW, innerH, scale,
+                key, pos[0], pos[1], cellW, cellH, innerW, innerH, scale,
                 srcMinU, srcMaxU, srcMinV, srcMaxV, sprite);
         allocatedSlots.put(key, slot);
         blitPaddedTile(slot, srcRgb, w, h, queuePatch);
@@ -753,13 +1046,40 @@ public final class ActiveAtlasPacker {
         return null;
     }
 
+    private boolean tryRecaptureSourcePixelsIfSafe() {
+        if (srcPixels != null) return true;
+        if (initRenderThread == null || Thread.currentThread() != initRenderThread) {
+            return false;
+        }
+        try {
+            Class<?> proxyCls = Class.forName("com.picode.gtnhvision.ClientProxy");
+            Method m = proxyCls.getMethod("captureStitchedBlockAtlasPixels");
+            Object raw = m.invoke(null);
+            if (raw == null) return false;
+            Class<?> rc = raw.getClass();
+            int rw = rc.getField("width").getInt(raw);
+            int rh = rc.getField("height").getInt(raw);
+            int[] argb = (int[]) rc.getField("argb").get(raw);
+            if (argb != null && rw == srcW && rh == srcH && argb.length >= rw * rh) {
+                this.srcPixels = argb;
+                this.lastSourceAllocTick = this.lastKnownTick;
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private int[] extractSpritePixels(TextureAtlasSprite sp, int w, int h) {
         // Always read from the real GPU-stitched TextureMap capture (`srcPixels`) first!
         // Modded GTNH/CTM sprites often leave `getFrameTextureData` empty, mipmap-cleared, or channel-swizzled,
         // whereas the live GPU atlas at `(originX, originY)` is guaranteed 1:1 with what Minecraft renders.
         int ox = sp.getOriginX();
         int oy = sp.getOriginY();
+        if (srcPixels == null) {
+            tryRecaptureSourcePixelsIfSafe();
+        }
         if (srcPixels != null && ox >= 0 && oy >= 0 && ox + w <= srcW && oy + h <= srcH) {
+            this.lastSourceAllocTick = this.lastKnownTick;
             return extractRectFromSource(ox, oy, w, h);
         }
         try {
@@ -771,15 +1091,48 @@ public final class ActiveAtlasPacker {
                 }
             }
         } catch (Throwable ignored) {}
+        // Pure-Java ResourceManager fallback if `srcPixels` was trimmed while off the render thread
+        try {
+            String iconName = sp.getIconName();
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc != null && iconName != null && !iconName.isEmpty()) {
+                String domain = "minecraft";
+                String path = iconName;
+                int colon = iconName.indexOf(':');
+                if (colon > 0) {
+                    domain = iconName.substring(0, colon);
+                    path = iconName.substring(colon + 1);
+                }
+                ResourceLocation rl = new ResourceLocation(domain + ":textures/blocks/" + path + ".png");
+                try (InputStream is = mc.getResourceManager().getResource(rl).getInputStream()) {
+                    BufferedImage img = ImageIO.read(is);
+                    if (img != null && img.getWidth() >= w && img.getHeight() >= h) {
+                        int[] out = new int[w * h];
+                        img.getRGB(0, 0, w, h, out, 0, w);
+                        return out;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
         return extractRectFromSource(ox, oy, w, h);
     }
 
     private int[] extractRectFromSource(int ox, int oy, int w, int h) {
+        if (srcPixels == null) {
+            tryRecaptureSourcePixelsIfSafe();
+        }
+        if (srcPixels != null) {
+            this.lastSourceAllocTick = this.lastKnownTick;
+        }
         return extractRectFromBuffer(srcPixels, srcW, srcH, ox, oy, w, h);
     }
 
     private static int[] extractRectFromBuffer(int[] buf, int bufW, int bufH, int ox, int oy, int w, int h) {
         int[] out = new int[w * h];
+        if (buf == null || bufW <= 0 || bufH <= 0) {
+            java.util.Arrays.fill(out, 0xFFFFFFFF);
+            return out;
+        }
         for (int y = 0; y < h; y++) {
             int sy = Math.max(0, Math.min(bufH - 1, oy + y));
             int row = sy * bufW;
@@ -840,5 +1193,13 @@ public final class ActiveAtlasPacker {
 
     static long packCellForTest(int gx, int gy) {
         return packCell(gx, gy);
+    }
+
+    boolean hasSourcePixelsForTest() {
+        return srcPixels != null;
+    }
+
+    boolean isKeyOverflowCachedForTest(String key) {
+        return overflowedKeys.contains(key);
     }
 }
