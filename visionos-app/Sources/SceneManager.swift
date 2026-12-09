@@ -674,8 +674,8 @@ final class SceneManager: ObservableObject {
     private let layerGtPipeRoot = Entity()
     private let layerAe2Root = Entity()
     /// Phase 3 Distant Horizons concentric LOD root (enabled ONLY in 1:1 `ImmersiveSpace`, disabled in Tabletop!).
-    /// Tiers 1-3 bucket into `2×2`-tile spatial cells and Tiers 4-6 into `3×3`/`4×4` cells (~40-50 draw calls total)
-    /// for ~70-75% hardware frustum culling & 4× smaller incremental rebuild batches.
+    /// Tier 1 buckets into `2×2`-tile spatial cells and Tiers 2-6 into `4×4` cells (~29 draw calls total, keeping
+    /// total scene meshes safely under RealityKit's ~400 draw-call cliff while preserving hardware frustum culling).
     private let dhLodRoot = Entity()
     private var dhRingEntities: [DhRingKey: ModelEntity] = [:]
     private var dhRingBuiltOrigin: [DhRingKey: SIMD3<Float>] = [:]
@@ -687,9 +687,10 @@ final class SceneManager: ObservableObject {
     private var lastDhTileArrivalTime: CFTimeInterval = 0
     private var dirtyDhBatchChanges: Int = 0
     private var runningDhTriangleTotal: Int = 0
-    private let maxActiveDhTiles: Int = 384
-    /// Hard DH triangle cap (`1.8M` stored; with ~72% 2×2 spatial frustum culling = ~450k shaded per eye -> 90 fps & `≤ 1.2 GB` RSS).
-    private let maxActiveDhTriangles: Int = 1_800_000
+    private let maxActiveDhTiles: Int = 1024
+    /// Safety jetsam guard (`8M` DH tris ≈ ~430 MB GPU buffers) — never silently drops chunks on Ultra/Max/8×8;
+    /// users control actual density directly via Range + LOD Quality presets in Settings!
+    private let maxActiveDhTriangles: Int = 8_000_000
     /// Opt-in animated atlas frames (OFF by default: avoids 16 MB `LowLevelTexture.replace` stalls & keeps locked 90 fps!).
     @Published var animatedTexturesEnabled: Bool = false
     private var stockDhLodShader: ShaderGraphMaterial?
@@ -2005,16 +2006,47 @@ final class SceneManager: ObservableObject {
         return (r != 0 && ((a < 0) != (b < 0))) ? (q - 1) : q
     }
 
-    private func dhRingKey(for key: DhLodKey) -> DhRingKey {
-        // World-space spatial cell bucketing:
-        // - Tiers 1-3: `2×2`-tile cells (~128m / 256m / 512m) for ~70-75% M2 hardware frustum culling & 4× faster rebuilds
-        // - Tiers 4-5: `3×3`-tile cells; Tier 6: `4×4`-tile cells (keeps total DH draw calls ~40-50, well under 400 cap!)
-        let span: Int32
-        switch key.tier {
-        case 1, 2, 3: span = 2
-        case 4, 5: span = 3
-        default: span = 4
+    /// Active Minecraft world focus coordinate used to prioritize nearest-first subchunk & DH bucket uploads.
+    private func activeStreamFocusWorldPos() -> SIMD3<Float> {
+        if isBaseAnchorActive, let anchor = baseAnchorCoord {
+            return SIMD3<Float>(Float(anchor.x), Float(anchor.y), Float(anchor.z))
         }
+        if isImmersiveOpen && mixedSpaceScale >= Self.mixedTabletopScaleThreshold && simd_length_squared(latestHeadWorldPos) > 0.0001 {
+            let invRot = simd_quatf(angle: -immersiveYawRadians, axis: SIMD3<Float>(0, 1, 0))
+            return invRot.act((latestHeadWorldPos - immersiveFlyOffset) / max(mixedSpaceScale, 0.001)) + worldOrigin
+        }
+        return hasReceivedPlayerBeacon ? lastPlayerWorldPos : worldOrigin
+    }
+
+    /// World-space XZ unit vector of the user's current head look direction (accounts for `worldRoot` yaw rotation).
+    private func activeWorldLookXZ() -> SIMD2<Float> {
+        guard isImmersiveOpen else { return .zero }
+        let worldYaw = latestHeadYawRadians - immersiveYawRadians
+        return SIMD2<Float>(-sin(worldYaw), -cos(worldYaw))
+    }
+
+    /// Radial distance score for a DH spatial bucket relative to `focus`, softly biased toward the user's current gaze.
+    private static func dhRingPriorityScore(_ rk: DhRingKey, focus: SIMD3<Float>, lookXZ: SIMD2<Float>) -> Float {
+        let tileBlocks = Float(64 << max(0, Int(rk.tier) - 1))
+        let span: Float = (rk.tier <= 1) ? 2.0 : 4.0
+        let cellSpan = tileBlocks * span
+        let cx = (Float(rk.qx) + 0.5) * cellSpan
+        let cz = (Float(rk.qz) + 0.5) * cellSpan
+        let dx = cx - focus.x
+        let dz = cz - focus.z
+        let dist = hypot(dx, dz)
+        if simd_length_squared(lookXZ) > 0.01 && dist > 1.0 {
+            let dot = (dx * lookXZ.x + dz * lookXZ.y) / dist
+            return dist * (1.0 - 0.35 * dot)
+        }
+        return dist
+    }
+
+    private func dhRingKey(for key: DhLodKey) -> DhRingKey {
+        // World-space spatial cell bucketing tuned to stay <= 35 DH draw calls even at full 8 km (T1-T6):
+        // - Tier 1: `2×2`-tile cells (~9 buckets, tightest frustum culling on densest near ring)
+        // - Tiers 2-6: `4×4`-tile cells (~4 buckets/tier -> ~29 DH draw calls total vs 96 before, keeping total meshes < 370!)
+        let span: Int32 = (key.tier <= 1) ? 2 : 4
         return DhRingKey(
             tier: key.tier,
             qx: Self.floorDiv(key.rx, span),
@@ -2512,12 +2544,11 @@ final class SceneManager: ObservableObject {
 
         let nowT = CACurrentMediaTime()
         // S6: Defer DH ring builds until worldOrigin locks so tiles never bake against (0, 0, 0)!
-        // Use a 0.35s quiet-window (or 64-tile batch) + 1-ring-per-tick upload cap so streaming 64x64 DH tiles
-        // NEVER stalls `@MainActor` with simultaneous multi-ring `LowLevelMesh` GPU allocations!
+        // Short 0.12s quiet-window (or 16-tile batch) + 4 small buckets per tick so chunks appear smoothly in <0.5s!
         let dhReady = shouldEnableDhLod
             && hasLockedWorldOrigin
             && !dirtyDhRings.isEmpty
-            && ((nowT - lastDhTileArrivalTime) >= 0.35 || dirtyDhBatchChanges >= 64)
+            && ((nowT - lastDhTileArrivalTime) >= 0.12 || dirtyDhBatchChanges >= 16)
 
         if pendingOrder.isEmpty && !dhReady {
             // Once mesh queues are idle, flush deferred static collision BVHs (2/tick) & brand-new atlas slots!
@@ -2539,6 +2570,26 @@ final class SceneManager: ObservableObject {
                 self.unloadedWhileAwaiting.removeAll(keepingCapacity: true)
             }
 
+            let focus = self.activeStreamFocusWorldPos()
+            let lookXZ = self.activeWorldLookXZ()
+            if self.pendingOrder.count > limit && self.hasLockedWorldOrigin {
+                let fcx = focus.x / 16.0
+                let fcy = focus.y / 16.0
+                let fcz = focus.z / 16.0
+                self.pendingOrder.sort { lhs, rhs in
+                    let ldx = Float(lhs.cx) + 0.5 - fcx
+                    let ldy = Float(lhs.cy) + 0.5 - fcy
+                    let ldz = Float(lhs.cz) + 0.5 - fcz
+                    let rdx = Float(rhs.cx) + 0.5 - fcx
+                    let rdy = Float(rhs.cy) + 0.5 - fcy
+                    let rdz = Float(rhs.cz) + 0.5 - fcz
+                    let ld2 = ldx * ldx + ldy * ldy + ldz * ldz
+                    let rd2 = rdx * rdx + rdy * rdy + rdz * rdz
+                    if abs(ld2 - rd2) > 0.01 { return ld2 < rd2 }
+                    return lhs.layer.rawValue < rhs.layer.rawValue
+                }
+            }
+
             var nearBatch: [NearSubchunkPacket] = []
             nearBatch.reserveCapacity(limit)
             while nearBatch.count < limit && !self.pendingOrder.isEmpty {
@@ -2548,14 +2599,18 @@ final class SceneManager: ObservableObject {
                 }
             }
 
-            // Coalesce dirty DH tiles per spatial bucket — drain up to 2 small buckets per tick
-            // (nearest tier first!) so finer 2×2 buckets stream quickly without hitching stereo 90 fps!
+            // Coalesce dirty DH tiles per spatial bucket — drain up to 4 small buckets per tick
+            // strictly Tier 1 -> Tier 6 and radially closest (with gentle gaze-front bias) so terrain radiates outward from you!
             let ringsToRebuild: [DhRingKey]
             if dhReady {
-                let sortedDirty = self.dirtyDhRings.sorted {
-                    ($0.tier, $0.qx, $0.qz) < ($1.tier, $1.qx, $1.qz)
+                let sortedDirty = self.dirtyDhRings.sorted { lhs, rhs in
+                    if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+                    let lScore = Self.dhRingPriorityScore(lhs, focus: focus, lookXZ: lookXZ)
+                    let rScore = Self.dhRingPriorityScore(rhs, focus: focus, lookXZ: lookXZ)
+                    if abs(lScore - rScore) > 0.5 { return lScore < rScore }
+                    return (lhs.qx, lhs.qz) < (rhs.qx, rhs.qz)
                 }
-                let batchSlice = Array(sortedDirty.prefix(2))
+                let batchSlice = Array(sortedDirty.prefix(4))
                 ringsToRebuild = batchSlice
                 for rk in batchSlice {
                     self.dirtyDhRings.remove(rk)

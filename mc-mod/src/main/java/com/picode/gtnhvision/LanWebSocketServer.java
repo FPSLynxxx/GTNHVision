@@ -58,6 +58,10 @@ public final class LanWebSocketServer {
 
     private volatile byte[] cachedHelloAtlas;
     private final Map<String, byte[]> cachedSubchunks = new ConcurrentHashMap<>();
+    private volatile int focusSubchunkX = 0;
+    private volatile int focusSubchunkY = 4;
+    private volatile int focusSubchunkZ = 0;
+    private volatile boolean hasFocusSubchunk = false;
     private final Set<ClientSession> clients = new CopyOnWriteArraySet<>();
     private final File telemetryLogFile = new File("logs", "gtnh-vision-telemetry.jsonl");
     private volatile Consumer<byte[]> incomingBinaryHandler;
@@ -119,6 +123,40 @@ public final class LanWebSocketServer {
 
     public int getCachedMeshCount() {
         return cachedSubchunks.size();
+    }
+
+    /** Updates the current player/base anchor subchunk coordinate so newly connected clients receive cached subchunks closest-first. */
+    public void setFocusSubchunk(int cx, int cy, int cz) {
+        this.focusSubchunkX = cx;
+        this.focusSubchunkY = cy;
+        this.focusSubchunkZ = cz;
+        this.hasFocusSubchunk = true;
+    }
+
+    /** Parses `dim:cx:cy:cz:layer` cache keys into a radial sort key (3D distSq << 4 | layer) so nearest solid subchunks replay first. */
+    static long subchunkReplaySortKey(String key, int fcx, int fcy, int fcz) {
+        if (key == null) return Long.MAX_VALUE;
+        int c1 = key.indexOf(':');
+        if (c1 < 0) return Long.MAX_VALUE;
+        int c2 = key.indexOf(':', c1 + 1);
+        if (c2 < 0) return Long.MAX_VALUE;
+        int c3 = key.indexOf(':', c2 + 1);
+        if (c3 < 0) return Long.MAX_VALUE;
+        int c4 = key.indexOf(':', c3 + 1);
+        if (c4 < 0) return Long.MAX_VALUE;
+        try {
+            int cx = Integer.parseInt(key.substring(c1 + 1, c2));
+            int cy = Integer.parseInt(key.substring(c2 + 1, c3));
+            int cz = Integer.parseInt(key.substring(c3 + 1, c4));
+            int layer = Integer.parseInt(key.substring(c4 + 1));
+            long dx = cx - fcx;
+            long dy = cy - fcy;
+            long dz = cz - fcz;
+            long distSq = dx * dx + dy * dy + dz * dz;
+            return (distSq << 4) | (layer & 0xFL);
+        } catch (NumberFormatException ignored) {
+            return Long.MAX_VALUE;
+        }
     }
 
     public void setHelloAtlas(byte[] frame) {
@@ -353,8 +391,21 @@ public final class LanWebSocketServer {
                         if (atlas != null) {
                             enqueueFrame(0x02, atlas, true);
                         }
-                        for (byte[] mesh : cachedSubchunks.values()) {
-                            enqueueFrame(0x02, mesh, false);
+                        if (hasFocusSubchunk && cachedSubchunks.size() > 1) {
+                            final int fcx = focusSubchunkX;
+                            final int fcy = focusSubchunkY;
+                            final int fcz = focusSubchunkZ;
+                            List<Map.Entry<String, byte[]>> sortedSubchunks = new ArrayList<>(cachedSubchunks.entrySet());
+                            sortedSubchunks.sort((a, b) -> Long.compare(
+                                    subchunkReplaySortKey(a.getKey(), fcx, fcy, fcz),
+                                    subchunkReplaySortKey(b.getKey(), fcx, fcy, fcz)));
+                            for (Map.Entry<String, byte[]> entry : sortedSubchunks) {
+                                enqueueFrame(0x02, entry.getValue(), false);
+                            }
+                        } else {
+                            for (byte[] mesh : cachedSubchunks.values()) {
+                                enqueueFrame(0x02, mesh, false);
+                            }
                         }
                         this.sessionId = totalConnections.incrementAndGet();
                         clients.add(this);

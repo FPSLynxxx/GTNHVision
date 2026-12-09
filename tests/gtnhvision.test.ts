@@ -764,9 +764,9 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(radiusMatch).not.toBeNull();
     expect(parseFloat(radiusMatch![1])).toBeGreaterThanOrEqual(2500);
 
-    const tileCapMatch = smSwift.match(/maxActiveDhTiles:\s*Int\s*=\s*(\d+)/);
+    const tileCapMatch = smSwift.match(/maxActiveDhTiles:\s*Int\s*=\s*([\d_]+)/);
     expect(tileCapMatch).not.toBeNull();
-    expect(parseInt(tileCapMatch![1], 10)).toBeGreaterThanOrEqual(240);
+    expect(parseInt(tileCapMatch![1].replace(/_/g, ""), 10)).toBeGreaterThanOrEqual(240);
 
     const qCapMatch = wsJava.match(/OUTBOUND_QUEUE_CAPACITY\s*=\s*(\d+)/);
     expect(qCapMatch).not.toBeNull();
@@ -1136,8 +1136,10 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(hub).toContain("claimControlHubInstance(");
 
     const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
-    expect(smSwift).toContain("maxActiveDhTriangles: Int = 1_800_000");
-    expect(smSwift).toContain("maxActiveDhTiles: Int = 384");
+    expect(smSwift).toContain("maxActiveDhTriangles: Int = 8_000_000");
+    expect(smSwift).toContain("maxActiveDhTiles: Int = 1024");
+    expect(smSwift).toContain("private static func dhRingPriorityScore(");
+    expect(smSwift).toContain("private func activeStreamFocusWorldPos(");
     expect(smSwift).toContain("private static func floorDiv(");
     expect(smSwift).toContain("if tier >= 3, let far = stockDhLodFarShader");
     expect(smSwift).toContain("func claimControlHubInstance(");

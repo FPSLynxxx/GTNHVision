@@ -49,7 +49,8 @@ public final class DistantHorizonsLodEngine {
     /// Reserved `tier = 0xFF` on `0x03` streams the 256x256 ratio-encoded DH Block Texture Atlas PNG (zero new opcodes!)
     public static final int DH_ATLAS_TIER_MARKER = 0xFF;
 
-    private static final int GRID_RES_FAST = 32;  // Fast mode: 64x64 T1-2 / 32x32 T3-6
+    private static final int GRID_RES_COARSE = 16; // Ultra-far horizon ring (4-9 km) & smooth adaptive fallback
+    private static final int GRID_RES_FAST = 32;  // Fast / mid-distance ring resolution
     private static final int GRID_RES_HIGH = 64;  // Native 64x64 DH section resolution
     private static final int GRID_RES_ULTRA = 128; // 2x2 stitched child DH sections (1/1/2/4/8 blk/cell)
     private static final int GRID_RES_MAX = 256;   // 4x4 stitched child DH sections on T6 (caps at 8x8 blocks even at 9.2 km!)
@@ -185,6 +186,7 @@ public final class DistantHorizonsLodEngine {
     private final Map<Long, byte[]> cachedTileFrames = new ConcurrentHashMap<>();
     private final Map<Long, Integer> emittedTileHashes = new HashMap<>();
     private final Map<Long, Integer> emittedTileGridRes = new HashMap<>();
+    private final Map<Long, Integer> emittedTileTris = new HashMap<>();
     private final Map<Long, Long> emittedTileCutSig = new HashMap<>();
     private final Set<Long> partialRetriedTiles = new HashSet<>();
     private final Map<Long, Long> emptyRetryAfterMs = new HashMap<>();
@@ -300,6 +302,7 @@ public final class DistantHorizonsLodEngine {
                 tileBorderCache.clear();
                 emittedTileHashes.clear();
                 emittedTileGridRes.clear();
+                emittedTileTris.clear();
                 emittedTileCutSig.clear();
                 partialRetriedTiles.clear();
                 emptyRetryAfterMs.clear();
@@ -400,8 +403,12 @@ public final class DistantHorizonsLodEngine {
             }
             if (!dhEnabled || cachedTileFrames.isEmpty()) return;
             int maxTier = maxTierForRangeLevel(dhRangeLevel);
+            final int px = centerBlockX;
+            final int pz = centerBlockZ;
             List<Map.Entry<Long, int[]>> sorted = new ArrayList<>(emittedTileCoords.entrySet());
-            sorted.sort(Comparator.comparingInt(e -> e.getValue()[1])); // Tier 1 -> Tier 6
+            sorted.sort(Comparator
+                    .comparingInt((Map.Entry<Long, int[]> e) -> e.getValue()[1]) // Tier 1 -> Tier 6
+                    .thenComparingLong(e -> tileWorldDistSqToCenter(e.getValue(), px, pz))); // Closest to player/base first!
             int sentInBurst = 0;
             for (Map.Entry<Long, int[]> e : sorted) {
                 if (!dhEnabled || shutdownFlag.get() || !wsServer.hasClients()) break;
@@ -880,6 +887,7 @@ public final class DistantHorizonsLodEngine {
                 tileBorderCache.remove(e.getKey());
                 emittedTileHashes.remove(e.getKey());
                 emittedTileGridRes.remove(e.getKey());
+                emittedTileTris.remove(e.getKey());
                 emittedTileCutSig.remove(e.getKey());
                 partialRetriedTiles.remove(e.getKey());
                 emptyRetryAfterMs.remove(e.getKey());
@@ -896,13 +904,17 @@ public final class DistantHorizonsLodEngine {
                 .thenComparingLong(a -> a[0])
                 .thenComparingLong(a -> a[3]));
 
-        // Stream tiles as each finishes via CompletionService (zero head-of-line wave blocking!)
+        // Stream tiles strictly ring-by-ring (Tier 1 -> Tier 6, closest-first within each ring) so dense inner tiles
+        // are NEVER starved by fast outer ocean tiles, and outer tiers smoothly adapt LOD resolution to inner tri count!
         final int waveEpoch = configEpoch.get();
         final int waveDimEpoch = dimEpoch.get();
         CompletionService<TileBuildResult> ecs = new ExecutorCompletionService<>(tilePool);
         Set<Future<TileBuildResult>> activeFutures = new HashSet<>(IN_FLIGHT_WINDOW * 2);
+        final int perTierInFlightCap = Math.min(IN_FLIGHT_WINDOW, PARALLEL_WORKERS * 2);
         int nextSubmit = 0;
         int inFlight = 0;
+        int activeWavePass = -1;
+        int activeWaveTier = -1;
         int liveBurstCount = 0;
         final int totalJobs = pendingWork.size();
 
@@ -922,13 +934,27 @@ public final class DistantHorizonsLodEngine {
                     break;
                 }
 
-                while (nextSubmit < totalJobs && inFlight < IN_FLIGHT_WINDOW) {
-                    final long[] job = pendingWork.get(nextSubmit++);
-                    final int tier = (int) job[0];
-                    final int rx = (int) job[1];
-                    final int rz = (int) job[2];
-                    final long cutSig = job[4];
-                    final int tileGridRes = (int) job[6];
+                while (nextSubmit < totalJobs && inFlight < perTierInFlightCap) {
+                    final long[] peek = pendingWork.get(nextSubmit);
+                    final int nextTier = (int) peek[0];
+                    final int nextPass = (int) peek[5];
+                    // Tier fence: drain the current inner ring completely before launching the next outer ring!
+                    if (inFlight > 0 && (nextPass != activeWavePass || nextTier != activeWaveTier)) {
+                        break;
+                    }
+                    activeWavePass = nextPass;
+                    activeWaveTier = nextTier;
+                    nextSubmit++;
+
+                    final int tier = nextTier;
+                    final int rx = (int) peek[1];
+                    final int rz = (int) peek[2];
+                    final long cutSig = peek[4];
+                    final int requestedGridRes = (int) peek[6];
+                    final int innerTris = (tier >= 3 && qualityLevel <= 2) ? sumCachedInnerTierTris(dim, tier) : 0;
+                    final int tileGridRes = (nextPass == 0 && requestedGridRes <= GRID_RES_FAST)
+                            ? requestedGridRes
+                            : Math.min(requestedGridRes, resolveAdaptiveGridRes(tier, qualityLevel, innerTris));
                     final long key = packTileKey(dim, tier, rx, rz);
                     final int innerMinX = (tier == 2) ? t1MinX : (tier == 3 ? t2MinX : (tier == 4 ? t3MinX : (tier == 5 ? t4MinX : (tier == 6 ? t5MinX : Integer.MAX_VALUE))));
                     final int innerMaxX = (tier == 2) ? t1MaxX : (tier == 3 ? t2MaxX : (tier == 4 ? t3MaxX : (tier == 5 ? t4MaxX : (tier == 6 ? t5MaxX : Integer.MIN_VALUE))));
@@ -975,6 +1001,7 @@ public final class DistantHorizonsLodEngine {
                     }
                     emittedTileCutSig.put(res.key, res.cutSig);
                     emittedTileGridRes.put(res.key, res.gridRes);
+                    emittedTileTris.put(res.key, res.triCount);
                     // H6 fix: if freshly fetched tile had <85% coverage (DH still generating), allow one 12s re-check!
                     if (res.partialCoverage && partialRetriedTiles.add(res.key)) {
                         emptyRetryAfterMs.put(res.key, System.currentTimeMillis() + 12000L);
@@ -1013,6 +1040,7 @@ public final class DistantHorizonsLodEngine {
                     cachedTileFrames.remove(res.key);
                     emittedTileHashes.remove(res.key);
                     emittedTileGridRes.remove(res.key);
+                    emittedTileTris.remove(res.key);
                     if (clientVisibleTiles.remove(res.key) && wsServer != null) {
                         wsServer.broadcast(encodeMeshUnload(1, res.dim, res.rx, res.tier, res.rz));
                     }
@@ -1077,7 +1105,8 @@ public final class DistantHorizonsLodEngine {
             LanWebSocketServer wsServer) {
         int maxDistSq = radius * radius + 2;
         int tileBlocks = 64 << (tier - 1);
-        int targetRes = resolveGridRes(tier, qualityLevel);
+        int innerTris = (tier >= 3 && qualityLevel <= 2) ? sumCachedInnerTierTris(dim, tier) : 0;
+        int targetRes = resolveAdaptiveGridRes(tier, qualityLevel, innerTris);
         for (int drx = -radius; drx <= radius; drx++) {
             for (int drz = -radius; drz <= radius; drz++) {
                 int d2 = drx * drx + drz * drz;
@@ -1095,6 +1124,7 @@ public final class DistantHorizonsLodEngine {
                     long fullCutSig = computeTileCutSignature(tier, rx, rz, tileBlocks, nearOcc, innerMinX, innerMaxX, innerMinZ, innerMaxZ);
                     emittedTileCutSig.put(key, fullCutSig);
                     emittedTileGridRes.remove(key);
+                    emittedTileTris.remove(key);
                     emptyRetryAfterMs.remove(key);
                     cachedTileFrames.remove(key);
                     emittedTileHashes.remove(key);
@@ -1254,8 +1284,12 @@ public final class DistantHorizonsLodEngine {
         }
         if (cachedTileFrames.isEmpty()) return;
         int maxTier = maxTierForRangeLevel(dhRangeLevel);
+        final int px = centerBlockX;
+        final int pz = centerBlockZ;
         List<Map.Entry<Long, int[]>> sorted = new ArrayList<>(emittedTileCoords.entrySet());
-        sorted.sort(Comparator.comparingInt(e -> e.getValue()[1])); // Tier 1 -> Tier 6
+        sorted.sort(Comparator
+                .comparingInt((Map.Entry<Long, int[]> e) -> e.getValue()[1]) // Tier 1 -> Tier 6
+                .thenComparingLong(e -> tileWorldDistSqToCenter(e.getValue(), px, pz))); // Closest to player/base first!
         int sentInBurst = 0;
         for (Map.Entry<Long, int[]> e : sorted) {
             if (!dhEnabled || shutdownFlag.get() || !wsServer.hasClients()) break;
@@ -1289,6 +1323,7 @@ public final class DistantHorizonsLodEngine {
         emittedTileCoords.clear();
         emittedTileHashes.clear();
         emittedTileGridRes.clear();
+        emittedTileTris.clear();
         emittedTileCutSig.clear();
         partialRetriedTiles.clear();
         emptyRetryAfterMs.clear();
@@ -1310,6 +1345,7 @@ public final class DistantHorizonsLodEngine {
         final boolean partialCoverage;
         final long cutSig;
         int gridRes = 0;
+        int triCount = 0;
 
         TileBuildResult(long key, int dim, int tier, int rx, int rz, byte[] frame, boolean fullyCulled, boolean cancelled, boolean partialCoverage, long cutSig) {
             this.key = key;
@@ -1491,8 +1527,8 @@ public final class DistantHorizonsLodEngine {
         // floating islands hollow while welding sealed subterranean caves cleanly so buried mountain caves cost 0 tris!
         grid.filterBuriedCaveGaps(dim, tier, cell, minHeight, minAirGap);
 
-        // Watertight round-to-nearest height quantization on far tiers (T4=2, T5=4, T6=8; skip water so sea level stays exact!)
-        if (tier >= 4) {
+        // Watertight round-to-nearest height quantization on far tiers (T3=2, T4=4, T5=4, T6=8; skip water so sea level stays exact!)
+        if (tier >= 3) {
             grid.quantizeFarTierHeights(dim, tier, minHeight, minAirGap);
         }
 
@@ -1515,7 +1551,9 @@ public final class DistantHorizonsLodEngine {
             return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true, false, false, cutSig);
         }
         byte[] frame = encodeDhLodCompactQuads(dim, tier, rx, rz, qb.rawBytes, qb.quadCount);
-        return new TileBuildResult(tileKey, dim, tier, rx, rz, frame, false, false, partialCoverage, cutSig);
+        TileBuildResult out = new TileBuildResult(tileKey, dim, tier, rx, rz, frame, false, false, partialCoverage, cutSig);
+        out.triCount = qb.quadCount * 2;
+        return out;
     }
 
     static final int MAX_BODIES = 3;
@@ -1991,8 +2029,8 @@ public final class DistantHorizonsLodEngine {
         }
 
         void quantizeFarTierHeights(int dim, int tier, int minHeight, int minAirGap) {
-            final int half = (tier == 4) ? 1 : ((tier == 5) ? 2 : 4);
-            final int yMask = (tier == 4) ? ~1 : ((tier == 5) ? ~3 : ~7);
+            final int half = (tier <= 3) ? 1 : ((tier <= 5) ? 2 : 4);
+            final int yMask = (tier <= 3) ? ~1 : ((tier <= 5) ? ~3 : ~7);
             final int voidThreshold = minHeight + Math.max(4, minAirGap);
             for (int i = 0; i < gridCells; i++) {
                 int bc = bodyCount[i] & 0xFF;
@@ -3154,11 +3192,11 @@ public final class DistantHorizonsLodEngine {
     }
 
     /**
-     * Per-tier grid resolution across all 4 DH LOD quality modes:
-     * - `0` Fast:           T1-2 = 64x64 (1/2 blk), T3-6 = 32x32 (8/16/32/64 blk)
-     * - `1` Ultra:          T1 = 64x64 (1 blk), T2-3 = 128x128 (1/2 blk), T4-6 = 64x64 (8/16/32 blk)
-     * - `2` Max (90fps):    T1 = 64x64 (1 blk), T2-6 = 128x128 (1/2/4/8/16 blk — capped T6 for M2 90 fps!)
-     * - `3` Extreme <=8x8:  Uncapped warning tier! T6 = 256x256 (8x8 blocks even at 9.2 km — heavy thermal/VRAM!)
+     * Smooth distance-progressive per-tier grid resolution so ALL ~8 km (Tiers 1..6) ALWAYS fit with zero dropped chunks:
+     * - `0` Fast:           T1-3 = 32x32 (2/4/8 blk), T4-6 = 16x16 (32/64/128 blk)
+     * - `1` Ultra (90fps):  T1 = 64x64 (1 blk), T2-4 = 32x32 (4/8/16 blk), T5-6 = 16x16 (64/128 blk)
+     * - `2` Max:            T1-3 = 64x64 (1/2/4 blk), T4-5 = 32x32 (16/32 blk), T6 = 16x16 (128 blk)
+     * - `3` Extreme <=8x8:  Uncapped warning tier! T1 = 64, T2-5 = 128, T6 = 256 (<= 8x8 blocks even at 9.2 km!)
      */
     private static int resolveGridRes(int tier, int qualityLevel) {
         if (qualityLevel >= 3) {
@@ -3167,15 +3205,62 @@ public final class DistantHorizonsLodEngine {
             return GRID_RES_HIGH;
         }
         if (qualityLevel == 2) {
-            if (tier >= 3) return GRID_RES_ULTRA;
-            return GRID_RES_HIGH;
+            if (tier <= 3) return GRID_RES_HIGH;
+            if (tier <= 5) return GRID_RES_FAST;
+            return GRID_RES_COARSE;
         }
         if (qualityLevel == 1) {
-            // Native 64x64 DH section resolution across all tiers (1/2/4/8/16/32 blk/cell):
-            // 4x fewer T2-3 triangles & 4x faster builds so the full 360-degree horizon stays locked 90 fps with ZERO eviction holes!
-            return GRID_RES_HIGH;
+            if (tier <= 1) return GRID_RES_HIGH;
+            if (tier <= 4) return GRID_RES_FAST;
+            return GRID_RES_COARSE;
         }
-        return (tier <= 1) ? GRID_RES_HIGH : GRID_RES_FAST;
+        return (tier <= 3) ? GRID_RES_FAST : GRID_RES_COARSE;
+    }
+
+    /**
+     * Smooth adaptive LOD step-down when dense biomes push inner-ring triangles above a preset's soft 90fps budget:
+     * instead of dropping chunks at a hard cap, outer rings (`tier >= 3`) step down one resolution notch (`64->32->16`)
+     * so 100% of the ~8 km horizon ALWAYS renders seamlessly.
+     */
+    private static int resolveAdaptiveGridRes(int tier, int qualityLevel, int accumulatedInnerTris) {
+        int base = resolveGridRes(tier, qualityLevel);
+        if (qualityLevel >= 3 || tier < 3) {
+            return base;
+        }
+        final int softBudget = (qualityLevel == 0) ? 750_000 : ((qualityLevel == 1) ? 1_350_000 : 2_400_000);
+        if (accumulatedInnerTris <= softBudget) {
+            return base;
+        }
+        if (base >= GRID_RES_HIGH) {
+            return (accumulatedInnerTris > softBudget * 2 && tier >= 4) ? GRID_RES_COARSE : GRID_RES_FAST;
+        }
+        if (base >= GRID_RES_FAST && tier >= 4) {
+            return GRID_RES_COARSE;
+        }
+        return base;
+    }
+
+    private int sumCachedInnerTierTris(int dim, int exclusiveUpperTier) {
+        int sum = 0;
+        for (Map.Entry<Long, int[]> e : emittedTileCoords.entrySet()) {
+            int[] c = e.getValue();
+            if (c[0] == dim && c[1] < exclusiveUpperTier) {
+                Integer t = emittedTileTris.get(e.getKey());
+                if (t != null) sum += t.intValue();
+            }
+        }
+        return sum;
+    }
+
+    /** World-space squared horizontal distance from a DH tile's center to `(px, pz)` for true radial nearest-first replay. */
+    static long tileWorldDistSqToCenter(int[] coords, int px, int pz) {
+        int tier = coords[1];
+        long tileBlocks = 64L << Math.max(0, tier - 1);
+        long cx = coords[2] * tileBlocks + (tileBlocks >> 1);
+        long cz = coords[3] * tileBlocks + (tileBlocks >> 1);
+        long dx = cx - px;
+        long dz = cz - pz;
+        return dx * dx + dz * dz;
     }
 
     /**
@@ -3917,6 +4002,10 @@ public final class DistantHorizonsLodEngine {
     // Package-private pure math test seams (keeps production private signatures intact)
     static int resolveGridResForTest(int tier, int qualityLevel) {
         return resolveGridRes(tier, qualityLevel);
+    }
+
+    static int resolveAdaptiveGridResForTest(int tier, int qualityLevel, int accumulatedInnerTris) {
+        return resolveAdaptiveGridRes(tier, qualityLevel, accumulatedInnerTris);
     }
 
     static int maxTierForRangeLevelForTest(int rangeLevel) {

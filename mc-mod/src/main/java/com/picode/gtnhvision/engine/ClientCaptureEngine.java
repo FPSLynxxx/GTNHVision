@@ -160,6 +160,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
     // Hot-reload ABI-safe cached reflection for new LanWebSocketServer methods in LaunchClassLoader
     private static volatile Method mWsGetConnGen;
     private static volatile Method mWsSendHelloToNewClients;
+    private static volatile Method mWsSetFocusSubchunk;
     private static volatile boolean wsReflectResolved = false;
 
     private static void ensureWsReflection(LanWebSocketServer ws) {
@@ -171,6 +172,20 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         try {
             mWsSendHelloToNewClients = ws.getClass().getMethod("sendHelloToNewClients", byte[].class, long.class);
         } catch (Throwable ignored) {}
+        try {
+            mWsSetFocusSubchunk = ws.getClass().getMethod("setFocusSubchunk", int.class, int.class, int.class);
+        } catch (Throwable ignored) {}
+    }
+
+    private void updateWsFocusSubchunk(LanWebSocketServer ws, int cx, int cy, int cz) {
+        if (ws == null) return;
+        ensureWsReflection(ws);
+        Method m = mWsSetFocusSubchunk;
+        if (m != null) {
+            try {
+                m.invoke(ws, cx, cy, cz);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private long getWsConnectionGeneration(LanWebSocketServer ws) {
@@ -408,6 +423,7 @@ public class ClientCaptureEngine implements IGtnhVisionEngine {
         int ax = basePinnedNow ? anchor.x : px;
         int ay = basePinnedNow ? anchor.y : py;
         int az = basePinnedNow ? anchor.z : pz;
+        updateWsFocusSubchunk(ws, ax >> 4, Math.max(0, Math.min(15, ay >> 4)), az >> 4);
 
         // 1. Live Player Beacon + Crosshair Target Block at 10 Hz (every 2 ticks) — encoded locally for 100% hot-reload safety
         if (newClientJoined || dimChanged || tickCounter % 2 == 0) {
