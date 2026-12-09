@@ -2008,7 +2008,7 @@ final class SceneManager: ObservableObject {
 
     /// Active Minecraft world focus coordinate used to prioritize nearest-first subchunk & DH bucket uploads.
     private func activeStreamFocusWorldPos() -> SIMD3<Float> {
-        if isBaseAnchorActive, let anchor = baseAnchorCoord {
+        if isBaseAnchorActiveForCurrentDim, let anchor = baseAnchorCoord {
             return SIMD3<Float>(Float(anchor.x), Float(anchor.y), Float(anchor.z))
         }
         if isImmersiveOpen && mixedSpaceScale >= Self.mixedTabletopScaleThreshold && simd_length_squared(latestHeadWorldPos) > 0.0001 {
