@@ -2904,6 +2904,8 @@ final class SceneManager: ObservableObject {
             let minY = effectiveMinSubchunkY
             entity.isEnabled = Int(key.cy) >= minY && Int(key.cy) <= maxSubchunkY
             entity.components.set(InputTargetComponent())
+            entity.components.set(Spatial3DDragTargetComponent())
+            entity.components.set(Spatial3DWorldTargetComponent())
             layerParent(for: key.layer).addChild(entity)
             entities[key] = entity
             targetEntity = entity

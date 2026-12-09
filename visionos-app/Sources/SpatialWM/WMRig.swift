@@ -3,6 +3,16 @@ import RealityKit
 import UIKit
 import simd
 
+/// Marker component for 3D entities that accept RealityKit 1-hand drag gestures
+/// (world chunks, immersive cage, 3D window grab/resize/orbit handles, front pill grab).
+/// Explicitly omitted from SwiftUI `ViewAttachmentEntity` so buttons like `X`, `-`, and `...`
+/// inside 3D attachments never compete with RealityKit gesture recognizers.
+struct Spatial3DDragTargetComponent: Component {}
+
+/// Marker component for 3D world entities that accept tap-to-inspect, 2-hand rotate, and 2-hand magnify
+/// (world chunks & immersive cage only — never 3D window handles or SwiftUI attachments).
+struct Spatial3DWorldTargetComponent: Component {}
+
 /// Clean RealityKit entity synchronizer for `WMStore` (Ground-Up Window Manager v2).
 ///
 /// Responsibilities:
@@ -19,6 +29,15 @@ final class WMRig {
     static let resizeBLPrefix = "WMResizeBL:"
     static let orbitGrabName = "WMOrbitGrab"
     static let escapePillAttachmentId = "WMImmersiveEscapePill"
+
+    private static var didRegisterGestureComponents = false
+
+    static func registerSpatialGestureComponents() {
+        guard !didRegisterGestureComponents else { return }
+        didRegisterGestureComponents = true
+        Spatial3DDragTargetComponent.registerComponent()
+        Spatial3DWorldTargetComponent.registerComponent()
+    }
 
     private static let statusBarTilt = simd_quatf(angle: 0.12, axis: SIMD3<Float>(1, 0, 0))
 
@@ -131,6 +150,7 @@ final class WMRig {
     }()
 
     init() {
+        Self.registerSpatialGestureComponents()
         workspaceRoot.name = "WMWorkspaceRoot"
         statusBarRoot.name = "WMStatusBarRoot"
 
@@ -762,6 +782,7 @@ final class WMRig {
             handle = ModelEntity(mesh: Self.grabMesh, materials: [grabMat])
             handle.name = Self.orbitGrabName
             handle.components.set(InputTargetComponent())
+            handle.components.set(Spatial3DDragTargetComponent())
             handle.components.set(HoverEffectComponent())
             var a11y = AccessibilityComponent()
             a11y.isAccessibilityElement = true
@@ -786,6 +807,7 @@ final class WMRig {
             grab = ModelEntity(mesh: Self.grabMesh, materials: [grabMat])
             grab.name = Self.grabPrefix + win.id
             grab.components.set(InputTargetComponent())
+            grab.components.set(Spatial3DDragTargetComponent())
             grab.components.set(HoverEffectComponent())
             var a11y = AccessibilityComponent()
             a11y.isAccessibilityElement = true
@@ -811,6 +833,7 @@ final class WMRig {
             rBR.name = Self.resizeBRPrefix + win.id
             rBR.orientation = simd_quatf(angle: .pi * 0.25, axis: SIMD3<Float>(0, 0, 1))
             rBR.components.set(InputTargetComponent())
+            rBR.components.set(Spatial3DDragTargetComponent())
             rBR.components.set(HoverEffectComponent())
             var a11yBR = AccessibilityComponent()
             a11yBR.isAccessibilityElement = true
@@ -831,6 +854,7 @@ final class WMRig {
             rBL.name = Self.resizeBLPrefix + win.id
             rBL.orientation = simd_quatf(angle: -.pi * 0.25, axis: SIMD3<Float>(0, 0, 1))
             rBL.components.set(InputTargetComponent())
+            rBL.components.set(Spatial3DDragTargetComponent())
             rBL.components.set(HoverEffectComponent())
             var a11yBL = AccessibilityComponent()
             a11yBL.isAccessibilityElement = true

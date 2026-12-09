@@ -135,6 +135,8 @@ struct ImmersiveWorldView: View {
                 ShapeResource.generateBox(width: span, height: thick, depth: span).offsetBy(translation: SIMD3<Float>(0,  d, 0))
             ]
             rs.gestureTarget.components.set(InputTargetComponent())
+            rs.gestureTarget.components.set(Spatial3DDragTargetComponent())
+            rs.gestureTarget.components.set(Spatial3DWorldTargetComponent())
             rs.gestureTarget.components.set(CollisionComponent(shapes: walls))
             content.add(rs.gestureTarget)
 
@@ -434,10 +436,10 @@ struct ImmersiveWorldView: View {
             }
             startHeadTrackingAndCenterWorkspace()
         }
-        // Quick gaze + pinch: VR Tap-to-Inspect any Minecraft block (strictly ignores Window Chrome & Front Pill!)
+        // Quick gaze + pinch: VR Tap-to-Inspect any Minecraft block (scoped strictly to 3D world chunks & cage so UI attachment buttons never compete!)
         .simultaneousGesture(
             SpatialTapGesture()
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))
                 .onEnded { value in
                     if isReservedChromeOrPill(value.entity) { return }
                     if value.entity.name == "ImmersiveGestureTarget" {
@@ -455,10 +457,10 @@ struct ImmersiveWorldView: View {
                     _ = wm.open(.waila)
                 }
         )
-        // 1-hand pinch & drag: Taskbar -> Window Bar -> Window Resize -> Front Pill -> World/Table Move (incremental deltas!)
+        // 1-hand pinch & drag: scoped to 3D handles, front pill grab & world chunks so SwiftUI attachment buttons (`X`, `-`, `...`) receive uncontested clicks
         .simultaneousGesture(
             DragGesture()
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DDragTargetComponent.self))
                 .onChanged { value in
                     if rs.activeWindowDragId == nil
                         && rs.activeWindowResizeId == nil
@@ -578,7 +580,7 @@ struct ImmersiveWorldView: View {
         // 2-hand magnify: incremental ratio scaling around front focal pivot (composes cleanly with simultaneous rotate!)
         .simultaneousGesture(
             MagnifyGesture()
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))
                 .onChanged { value in
                     if isReservedChromeOrPill(value.entity) { return }
                     if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace || rs.isDraggingFrontPill { return }
@@ -607,7 +609,7 @@ struct ImmersiveWorldView: View {
         // 2-hand rotate: incremental Y-axis rotation composing cleanly with simultaneous magnify!
         .simultaneousGesture(
             RotateGesture3D(constrainedToAxis: .y)
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))
                 .onChanged { value in
                     if isReservedChromeOrPill(value.entity) { return }
                     if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace || rs.isDraggingFrontPill { return }
@@ -707,6 +709,7 @@ struct ImmersiveWorldView: View {
             grab.name = Self.frontPillGrabName
             grab.position = SIMD3<Float>(0, 0.056, 0.0)
             grab.components.set(InputTargetComponent())
+            grab.components.set(Spatial3DDragTargetComponent())
             grab.components.set(HoverEffectComponent())
             grab.collision = CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.22, 0.026, 0.024))])
             rs.frontPillRoot.addChild(grab)

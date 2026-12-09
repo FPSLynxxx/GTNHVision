@@ -32,8 +32,11 @@ struct WMHigIconButton: View {
                 .foregroundStyle(foreground ?? (role == .destructive ? Color.red : Color.primary))
                 .frame(width: 44, height: 44)
                 .background(tint, in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .frame(width: 44, height: 44)
+        .fixedSize()
         .contentShape(Circle())
         .contentShape(.hoverEffect, Circle())
         .hoverEffect(.highlight)
@@ -92,17 +95,32 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
     }
 
     private var statusBarCapsule: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 12) {
             statusContent()
-            WMHigIconButton(
-                systemImage: "arrow.up.left.and.arrow.down.right",
-                label: "Restore from Status Bar",
-                tint: Color.accentColor.opacity(0.16),
-                foreground: Color.accentColor,
-                action: { (onRestoreFromStatusBar ?? onCyclePresentation)() }
-            )
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .clipped()
+
+            HStack(spacing: 12) {
+                WMHigIconButton(
+                    systemImage: "arrow.up.left.and.arrow.down.right",
+                    label: "Restore from Status Bar",
+                    tint: Color.accentColor.opacity(0.16),
+                    foreground: Color.accentColor,
+                    action: { (onRestoreFromStatusBar ?? onCyclePresentation)() }
+                )
+
+                WMHigIconButton(
+                    systemImage: "xmark",
+                    label: window.isPopOutInstance ? "Delete \(window.displayTitle)" : "Close \(window.displayTitle)",
+                    tint: Color.red.opacity(0.18),
+                    role: .destructive,
+                    action: onClose
+                )
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 16)
         .frame(width: window.displayBaseWidthPt, height: WMWindow.statusBarHeightPt, alignment: .leading)
         .glassBackgroundEffect(in: Capsule())
         .simultaneousGesture(TapGesture().onEnded { onFocus() })
@@ -129,32 +147,36 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
         .overlay {
             if let edge = snapHighlightEdge {
                 snapEdgeGlow(edge: edge)
+                    .allowsHitTesting(false)
             }
         }
         .clipShape(shape)
         .overlay {
             if let accentOutline {
                 shape.strokeBorder(accentOutline, lineWidth: 1.5)
+                    .allowsHitTesting(false)
             }
         }
         .glassBackgroundEffect(in: shape)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isEditingName)
     }
 
-    /// Calm, spacious `64 pt` title bar maintaining `≥60 pt` center-to-center spacing (`44 pt` targets + `16 pt` gaps).
+    /// Calm, spacious `64 pt` title bar maintaining `≥60 pt` center-to-center spacing (`44 pt` targets + `16 pt` gaps)
+    /// while guaranteeing the right-hand action cluster (`...`, `-`, `X`) is NEVER pushed off or clipped at any width.
     private var titleBar: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 10) {
             HStack(spacing: 10) {
                 Image(systemName: window.payload.isLockedWaila ? "lock.fill" : window.kind.systemImage)
                     .font(.headline.weight(.bold))
                     .foregroundStyle(window.payload.validationError != nil ? Color.red : Color.accentColor)
+                    .fixedSize()
                     .accessibilityHidden(true)
 
                 if isEditingName {
                     TextField("Window Name", text: $draftName)
                         .textFieldStyle(.roundedBorder)
                         .font(.body.weight(.medium))
-                        .frame(minWidth: 120, maxWidth: 200)
+                        .frame(minWidth: 80, maxWidth: .infinity)
                         .focused($nameFieldFocused)
                         .onAppear {
                             Task { @MainActor in nameFieldFocused = true }
@@ -163,7 +185,81 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                             onRename(draftName)
                             isEditingName = false
                         }
+                } else {
+                    HStack(spacing: 8) {
+                        Text(window.displayTitle)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .minimumScaleFactor(0.84)
+                            .layoutPriority(1)
 
+                        if isDockMaster && dockedChildCount > 0 {
+                            Label(
+                                "Master · +\(dockedChildCount)",
+                                systemImage: "crown.fill"
+                            )
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.yellow)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.yellow.opacity(0.18), in: Capsule())
+                            .help("Master window — dragging moves \(dockedChildCount) docked window\(dockedChildCount == 1 ? "" : "s") together")
+                            .accessibilityLabel("Master window with \(dockedChildCount) docked \(dockedChildCount == 1 ? "window" : "windows")")
+                        }
+
+                        if window.isPositionLocked {
+                            Label("Pinned", systemImage: "pin.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.orange)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        } else if isResizing {
+                            Label("Resizing", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        } else if let grp = lockGroup {
+                            Text(grp.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(grp.color.swiftUIColor)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        } else if window.payload.isLockedWaila {
+                            let isLive = window.payload.isLiveAutoUpdateEnabled
+                            Text(isLive ? "Live" : "Frozen")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isLive ? Color.green : Color.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial, in: Capsule())
+                        }
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .onTapGesture { onFocus() }
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            if isEditingName {
+                HStack(spacing: 12) {
                     WMHigIconButton(
                         systemImage: "checkmark",
                         label: "Save Window Name",
@@ -181,87 +277,34 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                     ) {
                         isEditingName = false
                     }
-                } else {
-                    HStack(spacing: 10) {
-                        Text(window.displayTitle)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.84)
-
-                        if isDockMaster && dockedChildCount > 0 {
-                            Label(
-                                "Master · +\(dockedChildCount)",
-                                systemImage: "crown.fill"
-                            )
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Color.yellow)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.yellow.opacity(0.18), in: Capsule())
-                            .help("Master window — dragging moves \(dockedChildCount) docked window\(dockedChildCount == 1 ? "" : "s") together")
-                            .accessibilityLabel("Master window with \(dockedChildCount) docked \(dockedChildCount == 1 ? "window" : "windows")")
-                        }
-
-                        if window.isPositionLocked {
-                            Label("Pinned", systemImage: "pin.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.orange)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.thinMaterial, in: Capsule())
-                        } else if isResizing {
-                            Label("Resizing", systemImage: "arrow.up.left.and.arrow.down.right")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.thinMaterial, in: Capsule())
-                        } else if let grp = lockGroup {
-                            Text(grp.name)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(grp.color.swiftUIColor)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.thinMaterial, in: Capsule())
-                        } else if window.payload.isLockedWaila {
-                            let isLive = window.payload.isLiveAutoUpdateEnabled
-                            Text(isLive ? "Live" : "Frozen")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(isLive ? Color.green : Color.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.thinMaterial, in: Capsule())
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture { onFocus() }
                 }
-            }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
+            } else {
+                // Spacious action cluster: `44 pt` targets with `16 pt` spacing = `60 pt` gaze centers, locked at `.layoutPriority(2)`!
+                HStack(spacing: 16) {
+                    moreActionsMenu
 
-            Spacer(minLength: 8)
+                    WMHigIconButton(
+                        systemImage: "minus",
+                        label: "Minimize \(window.displayTitle)",
+                        tint: Color.secondary.opacity(0.14),
+                        action: onMinimize
+                    )
 
-            if !isEditingName {
-                // Spacious action cluster: `44 pt` targets with `16 pt` spacing = `60 pt` gaze centers!
-                moreActionsMenu
-
-                WMHigIconButton(
-                    systemImage: "minus",
-                    label: "Minimize \(window.displayTitle)",
-                    tint: Color.secondary.opacity(0.14),
-                    action: onMinimize
-                )
-
-                WMHigIconButton(
-                    systemImage: "xmark",
-                    label: window.isPopOutInstance ? "Delete \(window.displayTitle)" : "Close \(window.displayTitle)",
-                    tint: Color.red.opacity(0.18),
-                    role: .destructive,
-                    action: onClose
-                )
+                    WMHigIconButton(
+                        systemImage: "xmark",
+                        label: window.isPopOutInstance ? "Delete \(window.displayTitle)" : "Close \(window.displayTitle)",
+                        tint: Color.red.opacity(0.18),
+                        role: .destructive,
+                        action: onClose
+                    )
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 16)
         .frame(width: window.baseSize.width, height: WMWindow.titleBarHeightPt)
     }
 
@@ -350,8 +393,11 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                 .foregroundStyle(.primary)
                 .frame(width: 44, height: 44)
                 .background(Color.secondary.opacity(0.14), in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .frame(width: 44, height: 44)
+        .fixedSize()
         .contentShape(Circle())
         .contentShape(.hoverEffect, Circle())
         .hoverEffect(.highlight)

@@ -208,4 +208,349 @@ public class DistantHorizonsMathTest {
         engine.replayCachedTilesToNewClients(null, 0L);
         engine.sendBlockAtlasToNewClients(null, 0L);
     }
+
+    @Test
+    public void testHighOverhangAndWideDarkCoreBfsPropagation() {
+        // 5x5 grid: outer ring is open valley ground at y=64; inner 3x3 is a tall overhang [112..120] (gap=48 > old 24 cap!)
+        // with completely dark underside (subSky=0 everywhere) to verify rim-seeded open-air BFS floods the entire core.
+        final int res = 5;
+        final int n = res * res;
+        int[] topY = new int[n];
+        int[] bottomY = new int[n];
+        int[] subTopY = new int[n];
+        byte[] subSky = new byte[n];
+        boolean[] valid = new boolean[n];
+        boolean[] water = new boolean[n];
+        boolean[] voidOh = new boolean[n];
+        boolean[] candSub = new boolean[n];
+        boolean[] subValid = new boolean[n];
+        boolean[] overhangGrid = new boolean[n];
+
+        for (int gz = 0; gz < res; gz++) {
+            for (int gx = 0; gx < res; gx++) {
+                int i = gz * res + gx;
+                valid[i] = true;
+                boolean inner = (gx >= 1 && gx <= 3 && gz >= 1 && gz <= 3);
+                if (inner) {
+                    topY[i] = 120;
+                    bottomY[i] = 112;
+                    subTopY[i] = 64;
+                    subSky[i] = 0; // pitch-black overhang core
+                    candSub[i] = true;
+                } else {
+                    topY[i] = 64;
+                    bottomY[i] = 0;
+                }
+            }
+        }
+
+        DistantHorizonsLodEngine.resolveExteriorOverhangs(
+                0, res, topY, bottomY, valid, water, voidOh, subTopY, subSky, candSub, subValid, overhangGrid);
+
+        for (int gz = 0; gz < res; gz++) {
+            for (int gx = 0; gx < res; gx++) {
+                int i = gz * res + gx;
+                boolean inner = (gx >= 1 && gx <= 3 && gz >= 1 && gz <= 3);
+                assertEquals("subValid mismatch at (" + gx + "," + gz + ")", inner, subValid[i]);
+                assertEquals("overhangGrid mismatch at (" + gx + "," + gz + ")", inner, overhangGrid[i]);
+                if (inner) {
+                    // Skirt must clamp strictly at overhang bottomY=112, NEVER extruding solid wall down to ground y=64!
+                    assertEquals(112, DistantHorizonsLodEngine.clampSkirtForOverhangForTest(
+                            i, 64, topY[i], 32, bottomY, overhangGrid));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testSealedSubterraneanCaveStaysCulledEvenUnderMountain() {
+        // 5x5 mountain (topY=98): inner 3x3 has a sealed subterranean cave [subTopY=20 .. bottomY=30] with subSky=0
+        final int res = 5;
+        final int n = res * res;
+        int[] topY = new int[n];
+        int[] bottomY = new int[n];
+        int[] subTopY = new int[n];
+        byte[] subSky = new byte[n];
+        boolean[] valid = new boolean[n];
+        boolean[] water = new boolean[n];
+        boolean[] voidOh = new boolean[n];
+        boolean[] candSub = new boolean[n];
+        boolean[] subValid = new boolean[n];
+        boolean[] overhangGrid = new boolean[n];
+
+        for (int gz = 0; gz < res; gz++) {
+            for (int gx = 0; gx < res; gx++) {
+                int i = gz * res + gx;
+                valid[i] = true;
+                topY[i] = 98;
+                boolean inner = (gx >= 1 && gx <= 3 && gz >= 1 && gz <= 3);
+                if (inner) {
+                    bottomY[i] = 30;
+                    subTopY[i] = 20;
+                    subSky[i] = 0;
+                    candSub[i] = true;
+                } else {
+                    bottomY[i] = 0;
+                }
+            }
+        }
+
+        DistantHorizonsLodEngine.resolveExteriorOverhangs(
+                0, res, topY, bottomY, valid, water, voidOh, subTopY, subSky, candSub, subValid, overhangGrid);
+
+        for (int i = 0; i < n; i++) {
+            assertFalse("Sealed underground cave must remain culled at idx=" + i, subValid[i]);
+            assertFalse("Mountain roof above sealed cave must not mark overhang at idx=" + i, overhangGrid[i]);
+        }
+    }
+
+    @Test
+    public void testVoidFloatingIslandCrossTileOverhangBordersAndTierMinAirGap() {
+        assertEquals(1, DistantHorizonsLodEngine.minAirGapForTier(1, 1));
+        assertEquals(2, DistantHorizonsLodEngine.minAirGapForTier(2, 2));
+        assertEquals(3, DistantHorizonsLodEngine.minAirGapForTier(3, 8));
+        assertEquals(6, DistantHorizonsLodEngine.minAirGapForTier(4, 16));
+        assertEquals(10, DistantHorizonsLodEngine.minAirGapForTier(6, 32));
+
+        // 2x2 tile: cell 0 = overhang over ground (104..96 over 64), cell 1 = floating void island (104..96 over void)
+        int[] topY = { 104, 104, 64, 64 };
+        int[] bottomY = { 96, 96, 0, 0 };
+        int[] subTopY = { 64, 0, 0, 0 };
+        byte[] subSky = { 12, 0, 0, 0 };
+        boolean[] valid = { true, true, true, true };
+        boolean[] water = { false, false, false, false };
+        boolean[] voidOh = { false, true, false, false };
+        boolean[] candSub = { true, false, false, false };
+        boolean[] subValid = new boolean[4];
+        boolean[] overhangGrid = new boolean[4];
+
+        DistantHorizonsLodEngine.resolveExteriorOverhangs(
+                0, 2, topY, bottomY, valid, water, voidOh, subTopY, subSky, candSub, subValid, overhangGrid);
+
+        assertTrue(subValid[0]);
+        assertTrue(overhangGrid[0]);
+        assertFalse(subValid[1]);
+        assertTrue("Floating void island must resolve as true 3D overhang", overhangGrid[1]);
+        assertEquals(96, DistantHorizonsLodEngine.clampSkirtForOverhangForTest(1, 56, 104, 48, bottomY, overhangGrid));
+
+        int[] landOhBorder = DistantHorizonsLodEngine.sampleTileBorderOverhangForTest(
+                2, topY, bottomY, subTopY, valid, subValid, overhangGrid, 0, 2);
+        assertEquals(64, landOhBorder[0]);  // floor = subTopY (64)
+        assertEquals(104, landOhBorder[1]); // top   = topY (104)
+        assertEquals(96, landOhBorder[2]);  // bot   = bottomY (96)
+
+        int[] voidOhBorder = DistantHorizonsLodEngine.sampleTileBorderOverhangForTest(
+                2, topY, bottomY, subTopY, valid, subValid, overhangGrid, 1, 2);
+        assertEquals(Integer.MIN_VALUE, voidOhBorder[0]); // void floor -> adjacent solid cliffs still drop full border skirt
+        assertEquals(104, voidOhBorder[1]);               // top = 104 -> adjacent overhang suppresses seam wall
+        assertEquals(96, voidOhBorder[2]);                // bot = 96
+    }
+
+    @Test
+    public void testMultiBodyLowSpruceTreeTrunkAndCanopyStayHollowWithBrownWoodTrunk() {
+        final int LEAF = 0x344A24;
+        final int WOOD = 0x7A5C3E;
+        final int GRASS = 0x4D633D;
+        final int STONE = 0x7E7E7E;
+
+        DistantHorizonsLodEngine.ColumnBodyGrid grid = new DistantHorizonsLodEngine.ColumnBodyGrid(3, true);
+        for (int gz = 0; gz < 3; gz++) {
+            for (int gx = 0; gx < 3; gx++) {
+                int idx = gz * 3 + gx;
+                if (gx == 1 && gz == 1) {
+                    // Tree trunk: Leaves [72..82] sitting directly on Wood [64..72] sitting on Stone [0..64]
+                    grid.populateColumnFromSlices(
+                            idx, 3,
+                            new int[] { 72, 64, 0 },
+                            new int[] { 82, 72, 64 },
+                            new int[] { LEAF, WOOD, STONE },
+                            new byte[] { 15, 15, 15 },
+                            new byte[] { 15, 0, 0 },
+                            new byte[] { 0, 0, 0 },
+                            new byte[] { 1, 2, 3 },
+                            new byte[] { 1, 2, 3 },
+                            new boolean[] { false, false, false },
+                            1, 0xFCFCFC);
+                } else if (gx == 1 && gz == 0) {
+                    // Low spruce canopy: Leaves [66..78], ONLY 2-block air gap [64..66] above Grass [63..64] + Stone [0..63]
+                    grid.populateColumnFromSlices(
+                            idx, 3,
+                            new int[] { 66, 63, 0 },
+                            new int[] { 78, 64, 63 },
+                            new int[] { LEAF, GRASS, STONE },
+                            new byte[] { 15, 15, 15 },
+                            new byte[] { 15, 11, 0 },
+                            new byte[] { 0, 0, 0 },
+                            new byte[] { 1, 4, 3 },
+                            new byte[] { 1, 4, 3 },
+                            new boolean[] { false, false, false },
+                            1, 0xFCFCFC);
+                } else {
+                    // Open grass plain [0..64]
+                    grid.populateColumnFromSlices(
+                            idx, 2,
+                            new int[] { 63, 0 },
+                            new int[] { 64, 63 },
+                            new int[] { GRASS, STONE },
+                            new byte[] { 15, 15 },
+                            new byte[] { 15, 0 },
+                            new byte[] { 0, 0 },
+                            new byte[] { 4, 3 },
+                            new byte[] { 4, 3 },
+                            new boolean[] { false, false },
+                            1, 0xFCFCFC);
+                }
+            }
+        }
+
+        grid.filterBuriedCaveGaps(0, 1, 0, 1);
+
+        // Low spruce canopy MUST remain 2 disjoint bodies (Leaves [66..78] + Ground [0..64]), NOT bridged to bottomY=0!
+        int canopyIdx = 1; // (gx=1, gz=0)
+        assertEquals(2, grid.bodyCount[canopyIdx]);
+        assertEquals(78, grid.bTopY[canopyIdx * DistantHorizonsLodEngine.MAX_BODIES]);
+        assertEquals(66, grid.bBotY[canopyIdx * DistantHorizonsLodEngine.MAX_BODIES]);
+        assertTrue(grid.bExteriorBottom[canopyIdx * DistantHorizonsLodEngine.MAX_BODIES]);
+        assertEquals(64, grid.bTopY[canopyIdx * DistantHorizonsLodEngine.MAX_BODIES + 1]);
+
+        DistantHorizonsLodEngine.CompactQuadBuilder qb = new DistantHorizonsLodEngine.CompactQuadBuilder(64);
+        DistantHorizonsLodEngine.meshColumnBodyGrid(grid, 1, 1, 0xFCFCFC, 0x0F, null, null, null, null, qb);
+
+        boolean sawCanopyUndersideAt66 = false;
+        boolean sawBrownWoodTrunkSide = false;
+        boolean sawLeafExtrusionBelow66 = false;
+        for (int q = 0; q < qb.quadCount; q++) {
+            int base = q * 48;
+            int flags = qb.rawBytes[base + 11] & 0x07;
+            int r = qb.rawBytes[base + 6] & 0xFF;
+            int g = qb.rawBytes[base + 7] & 0xFF;
+            int b = qb.rawBytes[base + 8] & 0xFF;
+            int rgb = (r << 16) | (g << 8) | b;
+            int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+            for (int v = 0; v < 4; v++) {
+                int vo = base + v * 12;
+                int y = (short) ((qb.rawBytes[vo + 2] & 0xFF) | ((qb.rawBytes[vo + 3] & 0xFF) << 8));
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+            if (flags == 1 && minY == 66 && maxY == 66) sawCanopyUndersideAt66 = true;
+            if (flags >= 2 && flags <= 5 && rgb == WOOD && minY == 64 && maxY == 72) sawBrownWoodTrunkSide = true;
+            if (flags >= 2 && flags <= 5 && rgb == LEAF && minY < 66) sawLeafExtrusionBelow66 = true;
+        }
+        assertTrue("Expected shaded -Y underside quad under low spruce canopy at y=66", sawCanopyUndersideAt66);
+        assertTrue("Expected brown wood trunk side quad [64..72] under tree canopy", sawBrownWoodTrunkSide);
+        assertFalse("Leaf canopy must NEVER extrude solid green wall below y=66 into the 2-block air gap!", sawLeafExtrusionBelow66);
+    }
+
+    @Test
+    public void testTreeOnCliffOverhangPreservesBothAirGapsAndMaterialStrata() {
+        final int LEAF = 0x344A24;
+        final int GRASS = 0x4D633D;
+        final int DIRT = 0x8A6346;
+        final int STONE = 0x7E7E7E;
+
+        DistantHorizonsLodEngine.ColumnBodyGrid grid = new DistantHorizonsLodEngine.ColumnBodyGrid(3, true);
+        for (int gz = 0; gz < 3; gz++) {
+            for (int gx = 0; gx < 3; gx++) {
+                int idx = gz * 3 + gx;
+                if (gx == 1 && gz == 1) {
+                    // 3 stacked bodies: Tree Canopy [98..104] -> Cliff Overhang (Grass 89..90, Dirt 85..89, Stone 78..85) -> Valley [0..64]
+                    grid.populateColumnFromSlices(
+                            idx, 5,
+                            new int[] { 98, 89, 85, 78, 0 },
+                            new int[] { 104, 90, 89, 85, 64 },
+                            new int[] { LEAF, GRASS, DIRT, STONE, GRASS },
+                            new byte[] { 15, 15, 15, 15, 15 },
+                            new byte[] { 15, 12, 0, 0, 10 },
+                            new byte[] { 0, 0, 0, 0, 0 },
+                            new byte[] { 1, 2, 3, 4, 2 },
+                            new byte[] { 1, 2, 3, 4, 2 },
+                            new boolean[] { false, false, false, false, false },
+                            2, 0xF8F8F8);
+                } else {
+                    grid.populateColumnFromSlices(
+                            idx, 1,
+                            new int[] { 0 },
+                            new int[] { 64 },
+                            new int[] { GRASS },
+                            new byte[] { 15 },
+                            new byte[] { 15 },
+                            new byte[] { 0 },
+                            new byte[] { 2 },
+                            new byte[] { 2 },
+                            new boolean[] { false },
+                            2, 0xF8F8F8);
+                }
+            }
+        }
+
+        grid.filterBuriedCaveGaps(0, 2, 0, 2);
+        int mid = 4; // (1,1)
+        assertEquals("Tree + cliff overhang + valley ground must stay 3 distinct bodies!", 3, grid.bodyCount[mid]);
+        assertTrue(grid.bExteriorBottom[mid * DistantHorizonsLodEngine.MAX_BODIES]);
+        assertTrue(grid.bExteriorBottom[mid * DistantHorizonsLodEngine.MAX_BODIES + 1]);
+
+        DistantHorizonsLodEngine.CompactQuadBuilder qb = new DistantHorizonsLodEngine.CompactQuadBuilder(64);
+        DistantHorizonsLodEngine.meshColumnBodyGrid(grid, 3, 2, 0xF8F8F8, 0x0C, null, null, null, null, qb);
+
+        boolean sawLeafUnderside98 = false;
+        boolean sawStoneUnderside78 = false;
+        boolean sawDirtStratum = false;
+        boolean sawStoneStratum = false;
+        boolean sawWallInAirGap = false;
+        for (int q = 0; q < qb.quadCount; q++) {
+            int base = q * 48;
+            int flags = qb.rawBytes[base + 11] & 0x07;
+            int r = qb.rawBytes[base + 6] & 0xFF;
+            int g = qb.rawBytes[base + 7] & 0xFF;
+            int b = qb.rawBytes[base + 8] & 0xFF;
+            int rgb = (r << 16) | (g << 8) | b;
+            int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+            for (int v = 0; v < 4; v++) {
+                int vo = base + v * 12;
+                int y = (short) ((qb.rawBytes[vo + 2] & 0xFF) | ((qb.rawBytes[vo + 3] & 0xFF) << 8));
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+            if (flags == 1 && minY == 98 && maxY == 98) sawLeafUnderside98 = true;
+            if (flags == 1 && minY == 78 && maxY == 78 && rgb == STONE) sawStoneUnderside78 = true;
+            if (flags >= 2 && flags <= 5) {
+                if (rgb == DIRT && minY == 85 && maxY == 89) sawDirtStratum = true;
+                if (rgb == STONE && minY == 78 && maxY == 85) sawStoneStratum = true;
+                // Must NEVER span the air gap [64..78] under the cliff overhang OR [90..98] under the tree!
+                if (minY < 78 && maxY > 64) sawWallInAirGap = true;
+                if (minY < 98 && maxY > 90) sawWallInAirGap = true;
+            }
+        }
+        assertTrue("Expected tree canopy -Y underside at y=98", sawLeafUnderside98);
+        assertTrue("Expected stone cliff overhang -Y underside at y=78", sawStoneUnderside78);
+        assertTrue("Expected brown dirt stratum [85..89] on cliff face", sawDirtStratum);
+        assertTrue("Expected grey stone stratum [78..85] on cliff face", sawStoneStratum);
+        assertFalse("Side wall must NEVER extrude across cliff overhang [64..78] or tree [90..98] air gap!", sawWallInAirGap);
+    }
+
+    @Test
+    public void testBoundedCaveFilterStopsDeepMountainSubterraneanFlood() {
+        // 40x1 strip: x=0 is open valley (y=64); x=1..39 is mountain (y=95) with dark cave [60..70] (sky=0)
+        // Bounded 24-block reach keeps the cliff tunnel entrance hollow (x=1..25) and welds deep buried cave (x=27..39)!
+        DistantHorizonsLodEngine.ColumnBodyGrid grid = new DistantHorizonsLodEngine.ColumnBodyGrid(40, false);
+        for (int gx = 0; gx < 40; gx++) {
+            if (gx == 0) {
+                grid.populateColumnFromSlices(
+                        gx, 1, new int[] { 0 }, new int[] { 64 }, new int[] { 0x4D633D },
+                        new byte[] { 15 }, new byte[] { 15 }, new byte[] { 0 }, new byte[] { 0 }, new byte[] { 0 },
+                        new boolean[] { false }, 1, 0xFCFCFC);
+            } else {
+                grid.populateColumnFromSlices(
+                        gx, 2, new int[] { 70, 0 }, new int[] { 95, 60 }, new int[] { 0x7E7E7E, 0x59595B },
+                        new byte[] { 15, 15 }, new byte[] { 15, 0 }, new byte[] { 0, 0 }, new byte[] { 0, 0 }, new byte[] { 0, 0 },
+                        new boolean[] { false, false }, 1, 0xFCFCFC);
+            }
+        }
+        grid.filterBuriedCaveGaps(0, 1, 0, 1);
+
+        assertEquals("Tunnel mouth at x=1 must stay hollow", 2, grid.bodyCount[1]);
+        assertEquals("Dark overhang 6 blocks inward must stay hollow", 2, grid.bodyCount[6]);
+        assertEquals("Deep subterranean cave > 10 blocks inside mountain must be welded solid", 1, grid.bodyCount[15]);
+    }
 }

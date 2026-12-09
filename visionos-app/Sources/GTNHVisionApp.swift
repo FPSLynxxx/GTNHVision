@@ -8,6 +8,7 @@ struct GTNHVisionApp: App {
     @State private var immersionStyle: ImmersionStyle = .progressive(0.0...1.0, initialAmount: 1.0)
 
     init() {
+        WMRig.registerSpatialGestureComponents()
         let b = BridgeClient()
         let w = WMStore()
         let d = CustomDashboardStore()

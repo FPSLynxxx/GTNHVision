@@ -179,7 +179,7 @@ All messages use a compact little-endian binary header: `[u8 msgType][u32 payloa
 
 ### Phase 3 — Distant Horizons (DH) Multi-Ring LOD Engine & 1:1 `ImmersiveSpace`
 - [x] Integrate safe in-process Distant Horizons API (`DhApi$Delayed` reflection + soft cache, zero-GL, off-tick background worker) into `mc-mod/` (`DistantHorizonsLodEngine.java`).
-- [x] Implement coarse regional DH LOD 2D greedy mesher + cliff skirts (`Tier 1–3`: `64×64`, `128×128`, `256×256`, untextured vertex-colored `Vertex28`) with **Near-Chunk Occupancy Bitmask** & inner-ring seam culling.
+- [x] Implement coarse regional DH LOD multi-body, stratified 3D voxel-column mesher (`Tier 1–6`: up to 3 stacked disjoint bodies per column, grass/dirt/stone cliff & leaf/wood trunk strata, `-Y` underside ceilings, exact 1D interval-subtracted sides, bounded 24-block open-air cave filter, multi-body cross-tile borders, and **Near-Chunk Occupancy Bitmask** Tier 1–2 seam culling).
 - [x] Add 1:1 `ImmersiveSpace` fly-through mode defaulting to Skybox (`.progressive`) with Passthrough toggle, topmost Companion compositing, and gaze-relative locomotion.
 - [x] Add progressive concentric DH LOD streaming (`0x03` / `0x04`), `StockDhLod` MaterialX radial horizon fog, and bounded LRU eviction (`≤ 140` tiles, `≤ 1.2 GB` RSS, **90 fps locked**).
 - [ ] **Done when:** Standing inside the base at 1:1 scale is verified live on Vision Pro rendering crisp near-field GTNH machines seamlessly transitioning into 64–128+ chunks of Distant Horizons terrain at 90 fps with zero Z-fighting.

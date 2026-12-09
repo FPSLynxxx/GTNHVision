@@ -1136,5 +1136,25 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
     expect(smSwift).toContain("maxActiveDhTriangles: Int = 1_600_000");
     expect(smSwift).toContain("func claimControlHubInstance(");
+
+    // 10. Regression guard: RealityView gestures MUST scope via marker components (NEVER .targetedToAnyEntity())
+    //     so SwiftUI Attachment buttons (especially close `X`) are never intercepted, and titleBar `X` never clips!
+    const dioramaSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "DioramaView.swift"), "utf8");
+    const immersiveSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "ImmersiveWorldView.swift"), "utf8");
+    const appSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "GTNHVisionApp.swift"), "utf8");
+    expect(dioramaSwift).not.toContain(".targetedToAnyEntity()");
+    expect(immersiveSwift).not.toContain(".targetedToAnyEntity()");
+    expect(dioramaSwift).toContain(".targetedToEntity(where: .has(Spatial3DDragTargetComponent.self))");
+    expect(dioramaSwift).toContain(".targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))");
+    expect(immersiveSwift).toContain(".targetedToEntity(where: .has(Spatial3DDragTargetComponent.self))");
+    expect(immersiveSwift).toContain(".targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))");
+    expect(rig).toContain("struct Spatial3DDragTargetComponent: Component");
+    expect(rig).toContain("struct Spatial3DWorldTargetComponent: Component");
+    expect(rig).toContain("static func registerSpatialGestureComponents()");
+    expect(appSwift).toContain("WMRig.registerSpatialGestureComponents()");
+    expect(smSwift).toContain("Spatial3DDragTargetComponent()");
+    expect(smSwift).toContain("Spatial3DWorldTargetComponent()");
+    expect(chrome).toContain(".allowsHitTesting(false)");
+    expect(chrome).toContain(".layoutPriority(2)");
   });
 });

@@ -267,10 +267,10 @@ struct DioramaView: View {
                 wm.onEnterImmersiveFromTabletop = nil
             }
         }
-        // Quick gaze + pinch: VR Tap-to-Inspect any block on the tabletop (respects Hands-Free View Lock!)
+        // Quick gaze + pinch: VR Tap-to-Inspect any block on the tabletop (scoped strictly to 3D world chunks so UI attachment buttons never compete!)
         .simultaneousGesture(
             SpatialTapGesture()
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))
                 .onEnded { value in
                     if WMRig.isChromeEntity(value.entity) { return }
                     if sceneManager.companionViewLocked { return }
@@ -282,10 +282,10 @@ struct DioramaView: View {
                     _ = wm.open(.waila)
                 }
         )
-        // 1-hand pinch & drag: intercepts SpatialWindow Grab/Resize & Taskbar Workspace handles first, otherwise pans diorama
+        // 1-hand pinch & drag: scoped to 3D handles & world chunks so SwiftUI attachment buttons (`X`, `-`, `...`) receive uncontested clicks
         .simultaneousGesture(
             DragGesture()
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DDragTargetComponent.self))
                 .onChanged { value in
                     let panTranslation: () -> SIMD3<Float> = {
                         if let parent = sceneManager.dioramaContainer.parent {
@@ -383,7 +383,7 @@ struct DioramaView: View {
         // 2-hand rotate: spin the tabletop hologram smoothly around Y (respects Hands-Free View Lock!)
         .simultaneousGesture(
             RotateGesture3D(constrainedToAxis: .y)
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))
                 .onChanged { value in
                     if WMRig.isChromeEntity(value.entity) { return }
                     if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace { return }
@@ -409,7 +409,7 @@ struct DioramaView: View {
         // 2-hand magnify: zoom in smoothly with incremental ratio (respects Hands-Free View Lock!)
         .simultaneousGesture(
             MagnifyGesture()
-                .targetedToAnyEntity()
+                .targetedToEntity(where: .has(Spatial3DWorldTargetComponent.self))
                 .onChanged { value in
                     if WMRig.isChromeEntity(value.entity) { return }
                     if rs.activeWindowDragId != nil || rs.activeWindowResizeId != nil || rs.isDraggingDockWorkspace { return }
@@ -462,6 +462,7 @@ struct DioramaView: View {
                                 (isFault ? Color.red : Color.orange).opacity(0.75),
                                 lineWidth: 1.6
                             )
+                            .allowsHitTesting(false)
                     )
                     .contentShape(.hoverEffect, Capsule())
                     .hoverEffect(.highlight)

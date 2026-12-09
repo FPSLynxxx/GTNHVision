@@ -613,4 +613,53 @@ final class SpatialWMTests: XCTestCase {
         store.close(.dashboards)
         XCTAssertEqual(store.undoLabel, undoBeforeNoOpClose, "Closing an already-closed singleton must not spam Undo")
     }
+
+    func testCloseButtonsAcrossSingletonsPopOutsStatusBarAndDockedClusters() {
+        let store = WMStore(ephemeral: true)
+        store.close(.tabletop)
+
+        // 1. Built-in singleton + pop-out + status-bar capsule close cleanly
+        let alerts = store.open(.alerts)
+        let env = store.open(.environment)
+        let pop = store.popOut(kind: .waila, title: "Pop WAILA", near: SIMD3<Float>(0.35, 0.05, 0))
+        store.setPresentation(id: env.id, mode: .statusBar)
+
+        XCTAssertTrue(store.visibleWindows.contains { $0.id == alerts.id })
+        XCTAssertTrue(store.visibleWindows.contains { $0.id == env.id && $0.presentation == .statusBar })
+        XCTAssertTrue(store.visibleWindows.contains { $0.id == pop.id })
+
+        store.close(id: env.id)
+        XCTAssertFalse(store.visibleWindows.contains { $0.id == env.id }, "Closing a Status Bar capsule must remove it from visibleWindows")
+        XCTAssertEqual(store.window(id: env.id)?.isOpen, false)
+
+        store.close(id: pop.id)
+        XCTAssertNil(store.window(id: pop.id), "Closing a pop-out instance must prune it")
+        XCTAssertTrue(store.undo(), "Undo must restore closed pop-out window")
+        XCTAssertNotNil(store.window(id: pop.id))
+
+        // 2. Closing a docked child clears Master status on parent; closing Master detaches remaining children
+        let root = store.popOut(kind: .dashboards, title: "Master Card", near: SIMD3<Float>(0, 0.08, 0))
+        let childA = store.popOut(kind: .custom("a"), title: "Child A", near: SIMD3<Float>(0.85, 0.08, 0))
+        let spacing = WMLayoutEngine.horizontalArcSpacing(
+            halfW1: root.widthMeters() * 0.5,
+            halfW2: childA.widthMeters() * 0.5,
+            radialOffset: 0
+        )
+        store.beginDrag(id: childA.id)
+        store.updateDrag(id: childA.id, deltaWorkspace: SIMD3<Float>(spacing - childA.position.x, 0, 0))
+        store.endDrag(id: childA.id)
+
+        XCTAssertTrue(store.isDockMaster(id: root.id))
+        store.close(id: childA.id)
+        XCTAssertNil(store.window(id: childA.id))
+        XCTAssertFalse(store.isDockMaster(id: root.id), "Closing the last snapped child must immediately clear Master status")
+
+        // Restore childA via Undo, then close Master and verify childA detaches without being orphaned
+        XCTAssertTrue(store.undo())
+        XCTAssertTrue(store.isDockMaster(id: root.id))
+        store.close(id: root.id)
+        XCTAssertNil(store.window(id: root.id))
+        XCTAssertNotNil(store.window(id: childA.id))
+        XCTAssertNil(store.window(id: childA.id)?.dock, "Closing a docked Master must cleanly detach its children")
+    }
 }

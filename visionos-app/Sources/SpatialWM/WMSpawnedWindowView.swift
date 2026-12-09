@@ -309,11 +309,12 @@ struct WMTabletopStageBarView: View {
                     }
                 }
             }
-
-            Spacer(minLength: 4)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .clipped()
 
             if !isEditingName {
-                Menu {
+                HStack(spacing: 10) {
+                    Menu {
                     Button {
                         draftName = window.customName ?? window.title
                         isEditingName = true
@@ -380,6 +381,9 @@ struct WMTabletopStageBarView: View {
                     tint: Color.secondary.opacity(0.16),
                     action: onMinimize
                 )
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
             }
         }
         .padding(.horizontal, 12)
@@ -388,6 +392,7 @@ struct WMTabletopStageBarView: View {
         .overlay {
             if let outlineColor {
                 shape.strokeBorder(outlineColor, lineWidth: 1.5)
+                    .allowsHitTesting(false)
             }
         }
         .glassBackgroundEffect(in: shape)

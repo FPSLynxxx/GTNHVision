@@ -30,6 +30,7 @@ struct InspectorCardView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.12), lineWidth: 1.0)
+                            .allowsHitTesting(false)
                     )
             } else {
                 Spacer(minLength: 0)
