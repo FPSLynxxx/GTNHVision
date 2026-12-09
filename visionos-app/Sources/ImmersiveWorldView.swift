@@ -340,10 +340,12 @@ struct ImmersiveWorldView: View {
                 let wasOpen = sceneManager.isCompanionWindowOpen
                 sceneManager.markControlHubOpenRequested()
                 if wasOpen {
-                    // Dismiss & reopen so ControlHub spawns cleanly right in front of your current gaze!
+                    // Release singleton claim BEFORE dismissing so the reopened ControlHub is never auto-dismissed
+                    // while the previous instance finishes its ~250ms visionOS close animation!
+                    sceneManager.prepareControlHubReopen()
                     dismissWindow(id: "ControlHub")
                     Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(150))
+                        try? await Task.sleep(for: .milliseconds(250))
                         openWindow(id: "ControlHub")
                     }
                 } else {

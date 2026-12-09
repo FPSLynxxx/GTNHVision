@@ -46,12 +46,15 @@ extension StockDhLodVertex {
     ]
 }
 
-/// Spatial quadrant key for Distant Horizons rings: ALL tiers 1-6 split into 4 quadrants centered on
-/// `worldOrigin` (~24 draw calls total) for 55-65% hardware frustum culling even on dense Tier 1!
+/// Spatial frustum bucket key for Distant Horizons rings:
+/// - Tiers 1-3 bucket into `2×2`-tile world-space cells (`~12` buckets/tier)
+/// - Tiers 4-5 bucket into `3×3`-tile cells, Tier 6 into `4×4`-tile cells (`~4-6` buckets/tier)
+/// Total ~40-50 draw calls gives RealityKit 4× tighter AABBs (~70-75% hardware frustum culling)
+/// and 4× smaller/faster incremental mesh rebuilds with zero origin-shift bucket churn!
 struct DhRingKey: Hashable {
     let tier: UInt8
-    let qx: Int8
-    let qz: Int8
+    let qx: Int32
+    let qz: Int32
 }
 
 enum TabletopFootprintPreset: String, CaseIterable, Identifiable {
@@ -177,6 +180,12 @@ final class SceneManager: ObservableObject {
         if primaryControlHubId == id {
             primaryControlHubId = nil
         }
+    }
+
+    /// Clears the singleton owner before an intentional dismiss+reopen (`Open Control Hub`) so the
+    /// newly spawned ControlHub is never rejected while the previous instance finishes animating out.
+    func prepareControlHubReopen() {
+        primaryControlHubId = nil
     }
     /// Prevents async `openWindow(id: "ControlHub")` races from spawning duplicate Control Hubs on launch.
     var isControlHubOpenRequested: Bool = false
@@ -665,8 +674,8 @@ final class SceneManager: ObservableObject {
     private let layerGtPipeRoot = Entity()
     private let layerAe2Root = Entity()
     /// Phase 3 Distant Horizons concentric LOD root (enabled ONLY in 1:1 `ImmersiveSpace`, disabled in Tabletop!).
-    /// Tier 1 merges into 1 ring (`0, 0`); Tiers 2-6 split into 4 quadrants around `worldOrigin` (~21 draw calls total)
-    /// for 55-65% hardware frustum culling & 4x smaller rebuild batches.
+    /// Tiers 1-3 bucket into `2×2`-tile spatial cells and Tiers 4-6 into `3×3`/`4×4` cells (~40-50 draw calls total)
+    /// for ~70-75% hardware frustum culling & 4× smaller incremental rebuild batches.
     private let dhLodRoot = Entity()
     private var dhRingEntities: [DhRingKey: ModelEntity] = [:]
     private var dhRingBuiltOrigin: [DhRingKey: SIMD3<Float>] = [:]
@@ -679,8 +688,8 @@ final class SceneManager: ObservableObject {
     private var dirtyDhBatchChanges: Int = 0
     private var runningDhTriangleTotal: Int = 0
     private let maxActiveDhTiles: Int = 256
-    /// Hard DH triangle cap (`1.6M` DH + `~0.4M` near = `≤ 2.0M` total for locked 90 Hz stereo & `≤ 1.2 GB` RSS).
-    private let maxActiveDhTriangles: Int = 1_600_000
+    /// Hard DH triangle cap (`950k` DH + `~270k` near = `~1.22M` total; ~72% frustum-culled -> locked 90 Hz stereo & `≤ 1.2 GB` RSS).
+    private let maxActiveDhTriangles: Int = 950_000
     /// Opt-in animated atlas frames (OFF by default: avoids 16 MB `LowLevelTexture.replace` stalls & keeps locked 90 fps!).
     @Published var animatedTexturesEnabled: Bool = false
     private var stockDhLodShader: ShaderGraphMaterial?
@@ -1574,8 +1583,11 @@ final class SceneManager: ObservableObject {
                 )
             }
         }
-        // S6: If DH tiles arrived before origin locked (or origin shifted), queue their quadrant rings cleanly now!
+        // S6: If DH tiles arrived before origin locked (or origin shifted), queue all active spatial buckets cleanly now!
         if (!wasLocked || originShifted) && !dhTileStore.isEmpty {
+            for rk in dhRingEntities.keys {
+                dirtyDhRings.insert(rk)
+            }
             for tileKey in dhTileStore.keys {
                 dirtyDhRings.insert(dhRingKey(for: tileKey))
             }
@@ -1987,20 +1999,32 @@ final class SceneManager: ObservableObject {
         clearDhLodTiles()
     }
 
+    private static func floorDiv(_ a: Int32, _ b: Int32) -> Int32 {
+        let q = a / b
+        let r = a % b
+        return (r != 0 && ((a < 0) != (b < 0))) ? (q - 1) : q
+    }
+
     private func dhRingKey(for key: DhLodKey) -> DhRingKey {
-        // Split ALL tiers 1..6 into 4 quadrants centered on `worldOrigin` so dense Tier 1 gets ~55-65% hardware frustum culling!
-        let blocks = Float(key.tileBlocks)
-        let centerX = (Float(key.rx) + 0.5) * blocks
-        let centerZ = (Float(key.rz) + 0.5) * blocks
+        // World-space spatial cell bucketing:
+        // - Tiers 1-3: `2×2`-tile cells (~128m / 256m / 512m) for ~70-75% M2 hardware frustum culling & 4× faster rebuilds
+        // - Tiers 4-5: `3×3`-tile cells; Tier 6: `4×4`-tile cells (keeps total DH draw calls ~40-50, well under 400 cap!)
+        let span: Int32
+        switch key.tier {
+        case 1, 2, 3: span = 2
+        case 4, 5: span = 3
+        default: span = 4
+        }
         return DhRingKey(
             tier: key.tier,
-            qx: centerX >= worldOrigin.x ? 1 : -1,
-            qz: centerZ >= worldOrigin.z ? 1 : -1
+            qx: Self.floorDiv(key.rx, span),
+            qz: Self.floorDiv(key.rz, span)
         )
     }
 
     private func dhMaterial(forTier tier: UInt8) -> RealityKit.Material {
-        if tier >= 4, let far = stockDhLodFarShader {
+        // Route Tiers 3-6 (448m - 8km, where block texels are sub-pixel) to fast untextured `StockDhLodFar` shader!
+        if tier >= 3, let far = stockDhLodFarShader {
             return far
         }
         return stockDhLodShader ?? dhFallbackMaterial
@@ -2148,7 +2172,7 @@ final class SceneManager: ObservableObject {
         if var dhl = stockDhLodShader {
             try? dhl.setParameter(name: "dhAtlasTex", value: .textureResource(tex))
             stockDhLodShader = dhl
-            for (ringKey, entity) in dhRingEntities where ringKey.tier < 4 {
+            for (ringKey, entity) in dhRingEntities where ringKey.tier < 3 {
                 entity.model?.materials = [dhl]
             }
         }
@@ -2502,18 +2526,17 @@ final class SceneManager: ObservableObject {
                 }
             }
 
-            // Coalesce dirty DH tiles per spatial quadrant ring — cap to 1 ring rebuild per drain tick
-            // (nearest tier first!) so `@MainActor` LowLevelMesh uploads never hitch stereo 90 fps!
+            // Coalesce dirty DH tiles per spatial bucket — drain up to 2 small buckets per tick
+            // (nearest tier first!) so finer 2×2 buckets stream quickly without hitching stereo 90 fps!
             let ringsToRebuild: [DhRingKey]
             if dhReady {
                 let sortedDirty = self.dirtyDhRings.sorted {
                     ($0.tier, $0.qx, $0.qz) < ($1.tier, $1.qx, $1.qz)
                 }
-                if let first = sortedDirty.first {
-                    ringsToRebuild = [first]
-                    self.dirtyDhRings.remove(first)
-                } else {
-                    ringsToRebuild = []
+                let batchSlice = Array(sortedDirty.prefix(2))
+                ringsToRebuild = batchSlice
+                for rk in batchSlice {
+                    self.dirtyDhRings.remove(rk)
                 }
                 if self.dirtyDhRings.isEmpty {
                     self.dirtyDhBatchChanges = 0

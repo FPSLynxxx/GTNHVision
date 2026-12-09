@@ -51,6 +51,10 @@ final class WMRig {
     private var resizeBLHandles: [String: ModelEntity] = [:]
     private var lastMasterStates: [String: Bool] = [:]
     private var orbitHandle: ModelEntity? = nil
+    private var escapePillEntity: Entity? = nil
+    private var escapePillBasePos: SIMD3<Float> = SIMD3<Float>(0, -0.48, 0.06)
+    private var escapePillTargetOcclusion: Float = 1.0
+    private var escapePillCurrentOcclusion: Float = 1.0
 
     var isOrbitingWorkspace: Bool = false {
         didSet {
@@ -295,14 +299,23 @@ final class WMRig {
     ) {
         syncOrbitHandle(at: orbitHandlePosition, hasVisibleWindows: !store.visibleWindows.isEmpty)
 
-        // Mount optional 1:1 Space Safety Escape Hatch pill below workspace when present
+        // Mount optional 1:1 Space Safety Escape Hatch pill below workspace when present.
+        // Never attach `.postPass` ModelSortGroup to a ViewAttachmentEntity: visual depth must match
+        // real hit-test depth; instead we pull it forward via anti-occlusion raycast in `stepAnimations`!
         if let escapeAtt = attachments.entity(for: Self.escapePillAttachmentId) {
             if escapeAtt.parent !== workspaceRoot {
                 workspaceRoot.addChild(escapeAtt)
             }
-            escapeAtt.position = orbitHandlePosition + SIMD3<Float>(0, -0.06, 0.02)
-            escapeAtt.orientation = simd_quatf(angle: -0.12, axis: SIMD3<Float>(1, 0, 0))
-            escapeAtt.components.set(ModelSortGroupComponent(group: uiChromeSortGroup, order: 240))
+            let basePos = orbitHandlePosition + SIMD3<Float>(0, -0.075, 0.04)
+            escapePillBasePos = basePos
+            if escapePillEntity !== escapeAtt {
+                escapePillEntity = escapeAtt
+                escapePillCurrentOcclusion = 1.0
+                escapePillTargetOcclusion = 1.0
+                escapeAtt.position = basePos
+                escapeAtt.scale = SIMD3<Float>(repeating: 1.12)
+            }
+            escapeAtt.orientation = simd_quatf(angle: -0.14, axis: SIMD3<Float>(1, 0, 0))
             escapeAtt.isEnabled = isImmersive
         }
 
@@ -665,15 +678,23 @@ final class WMRig {
                         continue
                     }
 
-                    // Probe center + left/right flank rays so wall corners beside the window center never clip edges
+                    // Probe center + left/right flanks + top-left/top-right title bar (`...`, `-`, `X`)
+                    // so terrain/machines poking into the top-right close cluster immediately pull the card forward!
                     let rawRight = node.convert(direction: SIMD3<Float>(1, 0, 0), to: nil)
                     let rightWorld = simd_length(rawRight) > 0.001 ? simd_normalize(rawRight) : SIMD3<Float>(1, 0, 0)
-                    let effW = Float(win.displayBaseWidthPt * store.effectiveScale(for: win)) / WMWindow.pointsPerMeter
-                    let probeOffset = min(0.18, effW * 0.34)
+                    let rawUp = node.convert(direction: SIMD3<Float>(0, 1, 0), to: nil)
+                    let upWorld = simd_length(rawUp) > 0.001 ? simd_normalize(rawUp) : SIMD3<Float>(0, 1, 0)
+                    let effScale = store.effectiveScale(for: win)
+                    let effW = Float(win.displayBaseWidthPt * effScale) / WMWindow.pointsPerMeter
+                    let effH = Float(win.totalBaseHeightPt * effScale) / WMWindow.pointsPerMeter
+                    let probeOffset = min(0.20, effW * 0.38)
+                    let topOffset = max(0.04, effH * 0.42)
                     let targets: [SIMD3<Float>] = [
                         nominalWorld,
                         nominalWorld + rightWorld * probeOffset,
-                        nominalWorld - rightWorld * probeOffset
+                        nominalWorld - rightWorld * probeOffset,
+                        nominalWorld + upWorld * topOffset + rightWorld * probeOffset,
+                        nominalWorld + upWorld * topOffset - rightWorld * probeOffset
                     ]
 
                     var minBlockingDist = fullDist
@@ -696,6 +717,44 @@ final class WMRig {
                         targetOcclusionFactor[win.id] = min(max(safeDist / fullDist, 0.20), 1.0)
                     } else {
                         targetOcclusionFactor[win.id] = 1.0
+                    }
+                }
+
+                // Also anti-occlude the 1:1 Safety Escape Pill (`Open Control Hub` / `Exit to Tabletop`)
+                // so nearby Minecraft blocks never steal eye-gaze pinches in front of the pill!
+                if let pill = escapePillEntity, pill.isEnabled, let parent = pill.parent {
+                    let nominalWorld = parent.convert(position: escapePillBasePos, to: nil)
+                    let fullDist = simd_length(nominalWorld - headPos)
+                    if fullDist > 0.36 {
+                        let rawRight = pill.convert(direction: SIMD3<Float>(1, 0, 0), to: nil)
+                        let rightWorld = simd_length(rawRight) > 0.001 ? simd_normalize(rawRight) : SIMD3<Float>(1, 0, 0)
+                        let pillTargets: [SIMD3<Float>] = [
+                            nominalWorld,
+                            nominalWorld + rightWorld * 0.14,
+                            nominalWorld - rightWorld * 0.14
+                        ]
+                        var minBlocking = fullDist
+                        for pt in pillTargets {
+                            if let hit = scene.raycast(
+                                from: headPos,
+                                to: pt,
+                                query: .nearest,
+                                mask: SceneManager.worldCollisionGroup,
+                                relativeTo: nil
+                            ).first {
+                                if hit.distance > 0.04 && hit.distance < minBlocking {
+                                    minBlocking = hit.distance
+                                }
+                            }
+                        }
+                        if minBlocking < fullDist - 0.04 {
+                            let safeDist = max(0.34, minBlocking - 0.08)
+                            escapePillTargetOcclusion = min(max(safeDist / fullDist, 0.20), 1.0)
+                        } else {
+                            escapePillTargetOcclusion = 1.0
+                        }
+                    } else {
+                        escapePillTargetOcclusion = 1.0
                     }
                 }
             }
@@ -731,6 +790,27 @@ final class WMRig {
                     node.scale = baseScale
                 }
             }
+
+            if let pill = escapePillEntity, pill.isEnabled, let parent = pill.parent {
+                let tgtF = escapePillTargetOcclusion
+                let prevF = escapePillCurrentOcclusion
+                let basePillScale = SIMD3<Float>(repeating: 1.12)
+                if !(prevF >= 0.999 && tgtF >= 0.999
+                     && simd_distance(pill.position, escapePillBasePos) < 0.0004
+                     && simd_distance(pill.scale, basePillScale) < 0.0004) {
+                    let curF = abs(tgtF - prevF) < 0.002 ? tgtF : (prevF + (tgtF - prevF) * occAlpha)
+                    escapePillCurrentOcclusion = curF
+                    if curF < 0.999 {
+                        let nominalWorld = parent.convert(position: escapePillBasePos, to: nil)
+                        let pulledWorld = headPos + (nominalWorld - headPos) * curF
+                        pill.position = parent.convert(position: pulledWorld, from: nil)
+                        pill.scale = basePillScale * curF
+                    } else {
+                        pill.position = escapePillBasePos
+                        pill.scale = basePillScale
+                    }
+                }
+            }
         }
     }
 
@@ -747,6 +827,9 @@ final class WMRig {
         initializedNodes.removeAll()
         orbitHandle?.removeFromParent()
         orbitHandle = nil
+        escapePillEntity = nil
+        escapePillCurrentOcclusion = 1.0
+        escapePillTargetOcclusion = 1.0
         tabletopOffsetCompensator.removeFromParent()
         tabletopStageHost.removeFromParent()
         snapSeamEntity.isEnabled = false

@@ -1044,12 +1044,14 @@ struct WMImmersiveEscapePillView: View {
                 wm.onSummonControlHub?()
             } label: {
                 Label("Open Control Hub", systemImage: "slider.horizontal.3")
-                    .font(.callout.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
+                    .font(.body.weight(.semibold))
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 48)
+                    .contentShape(Capsule())
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
             .contentShape(.hoverEffect, Capsule())
             .hoverEffect(.highlight)
 
@@ -1057,18 +1059,20 @@ struct WMImmersiveEscapePillView: View {
                 wm.onExitImmersiveToTabletop?()
             } label: {
                 Label("Exit to Tabletop", systemImage: "arrow.down.right.and.arrow.up.left")
-                    .font(.callout.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
+                    .font(.body.weight(.semibold))
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 48)
+                    .contentShape(Capsule())
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
             .disabled(sceneManager.isTransitioningSpace)
+            .contentShape(Capsule())
             .contentShape(.hoverEffect, Capsule())
             .hoverEffect(.highlight)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
         .glassBackgroundEffect(in: Capsule())
     }
 }

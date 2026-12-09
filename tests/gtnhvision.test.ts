@@ -1064,7 +1064,9 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     // 3. Explicit hoverEffect content shapes, tooltips, and accessibility labels
     expect(chrome).toContain(".contentShape(.hoverEffect, Circle())");
     expect(chrome).toContain(".accessibilityLabel(");
-    expect(chrome).toContain("frame(width: 44, height: 44)");
+    expect(chrome).toContain("var size: CGFloat = 44");
+    expect(chrome).toContain(".buttonStyle(.borderedProminent)");
+    expect(chrome).toContain(".buttonBorderShape(.circle)");
     expect(hub).toContain(".contentShape(.hoverEffect,");
     // 4. Accessibility Reduce Motion & RealityKit AccessibilityComponent
     expect(hub).toContain("accessibilityReduceMotion");
@@ -1134,7 +1136,9 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(hub).toContain("claimControlHubInstance(");
 
     const smSwift = readFileSync(join(REPO_ROOT, "visionos-app", "Sources", "SceneManager.swift"), "utf8");
-    expect(smSwift).toContain("maxActiveDhTriangles: Int = 1_600_000");
+    expect(smSwift).toContain("maxActiveDhTriangles: Int = 950_000");
+    expect(smSwift).toContain("private static func floorDiv(");
+    expect(smSwift).toContain("if tier >= 3, let far = stockDhLodFarShader");
     expect(smSwift).toContain("func claimControlHubInstance(");
 
     // 10. Regression guard: RealityView gestures MUST scope via marker components (NEVER .targetedToAnyEntity())
@@ -1156,5 +1160,11 @@ describe("Companion Mode, Window Manager Orbit/Tidy, Live WAILA & 90fps Regressi
     expect(smSwift).toContain("Spatial3DWorldTargetComponent()");
     expect(chrome).toContain(".allowsHitTesting(false)");
     expect(chrome).toContain(".layoutPriority(2)");
+    // 11. 1:1 Space escape pill (`Open Control Hub` / `Exit to Tabletop`) & title-bar anti-occlusion + reopen race fix
+    expect(smSwift).toContain("func prepareControlHubReopen()");
+    expect(immersiveSwift).toContain("sceneManager.prepareControlHubReopen()");
+    expect(rig).toContain("escapePillTargetOcclusion");
+    expect(rig).toContain("nominalWorld + upWorld * topOffset + rightWorld * probeOffset");
+    expect(rig).not.toContain("escapeAtt.components.set(ModelSortGroupComponent(");
   });
 });

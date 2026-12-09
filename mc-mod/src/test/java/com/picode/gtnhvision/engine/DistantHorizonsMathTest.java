@@ -553,4 +553,48 @@ public class DistantHorizonsMathTest {
         assertEquals("Dark overhang 6 blocks inward must stay hollow", 2, grid.bodyCount[6]);
         assertEquals("Deep subterranean cave > 10 blocks inside mountain must be welded solid", 1, grid.bodyCount[15]);
     }
+
+    @Test
+    public void testDistanceScaledOverhangComplexityAcrossTiers() {
+        // Tier 1 keeps full 3 bodies + 4 strata; Tier 2 caps at 2 bodies + 2 strata; Tiers 3-6 collapse to 1 body / 1 stratum
+        assertEquals(3, DistantHorizonsLodEngine.maxBodiesForTier(1));
+        assertEquals(2, DistantHorizonsLodEngine.maxBodiesForTier(2));
+        assertEquals(1, DistantHorizonsLodEngine.maxBodiesForTier(3));
+        assertEquals(1, DistantHorizonsLodEngine.maxBodiesForTier(6));
+
+        assertEquals(4, DistantHorizonsLodEngine.maxStrataForTier(1));
+        assertEquals(2, DistantHorizonsLodEngine.maxStrataForTier(2));
+        assertEquals(1, DistantHorizonsLodEngine.maxStrataForTier(3));
+
+        // Tier 2 keeps major >=4-block cliff overhang underside ceilings while skipping tiny 2-block leaf-bottom ceilings
+        DistantHorizonsLodEngine.ColumnBodyGrid t2 = new DistantHorizonsLodEngine.ColumnBodyGrid(
+                2, true, DistantHorizonsLodEngine.maxBodiesForTier(2), DistantHorizonsLodEngine.maxStrataForTier(2));
+        // Cell 0: tiny 2-block gap (bot=66, groundTop=64) -> body kept hollow, underside ceiling skipped on T2
+        t2.populateColumnFromSlices(
+                0, 2, new int[] { 66, 0 }, new int[] { 72, 64 }, new int[] { 0x3A6B29, 0x4D633D },
+                new byte[] { 15, 15 }, new byte[] { 15, 10 }, new byte[] { 0, 0 }, new byte[] { 0, 0 }, new byte[] { 0, 0 },
+                new boolean[] { false, false }, 2, 0xF8F8F8);
+        // Cell 1: major 8-block cliff gap (bot=76, groundTop=68) -> underside ceiling preserved on T2
+        t2.populateColumnFromSlices(
+                1, 2, new int[] { 76, 0 }, new int[] { 86, 68 }, new int[] { 0x7E7E7E, 0x4D633D },
+                new byte[] { 15, 15 }, new byte[] { 15, 10 }, new byte[] { 0, 0 }, new byte[] { 0, 0 }, new byte[] { 0, 0 },
+                new boolean[] { false, false }, 2, 0xF8F8F8);
+        t2.filterBuriedCaveGaps(0, 2, 2, 0, 2);
+
+        assertFalse("Tier 2 must skip tiny 2-block underside ceiling to save distant tris",
+                t2.bExteriorBottom[0 * DistantHorizonsLodEngine.MAX_BODIES]);
+        assertTrue("Tier 2 must preserve major >=4-block cliff overhang underside ceiling",
+                t2.bExteriorBottom[1 * DistantHorizonsLodEngine.MAX_BODIES]);
+
+        // Tier 3 collapses to single-body surface with zero strata / zero underside ceilings
+        DistantHorizonsLodEngine.ColumnBodyGrid t3 = new DistantHorizonsLodEngine.ColumnBodyGrid(
+                1, false, DistantHorizonsLodEngine.maxBodiesForTier(3), DistantHorizonsLodEngine.maxStrataForTier(3));
+        t3.populateColumnFromSlices(
+                0, 2, new int[] { 76, 0 }, new int[] { 86, 68 }, new int[] { 0x7E7E7E, 0x4D633D },
+                new byte[] { 15, 15 }, new byte[] { 15, 10 }, new byte[] { 0, 0 }, new byte[] { 0, 0 }, new byte[] { 0, 0 },
+                new boolean[] { false, false }, 3, 0xF0F0F0);
+        t3.filterBuriedCaveGaps(0, 3, 8, 0, 3);
+        assertEquals("Tier 3 must cap at 1 body", 1, t3.bodyCount[0]);
+        assertFalse("Tier 3 must not emit Overworld underside ceilings", t3.bExteriorBottom[0]);
+    }
 }

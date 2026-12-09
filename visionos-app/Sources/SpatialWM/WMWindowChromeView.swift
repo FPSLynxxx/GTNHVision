@@ -23,19 +23,21 @@ struct WMHigIconButton: View {
     var foreground: Color? = nil
     var role: ButtonRole? = nil
     var isDisabled: Bool = false
+    var size: CGFloat = 44
     let action: () -> Void
 
     var body: some View {
+        let inner = max(28, size - 12)
         Button(role: role, action: action) {
             Image(systemName: systemImage)
                 .font(.body.weight(.semibold))
                 .foregroundStyle(foreground ?? (role == .destructive ? Color.red : Color.primary))
-                .frame(width: 44, height: 44)
-                .background(tint, in: Circle())
+                .frame(width: inner, height: inner)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .frame(width: 44, height: 44)
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.circle)
+        .tint(tint == .clear ? Color.secondary.opacity(0.22) : tint)
         .fixedSize()
         .contentShape(Circle())
         .contentShape(.hoverEffect, Circle())
@@ -281,22 +283,24 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(2)
             } else {
-                // Spacious action cluster: `44 pt` targets with `16 pt` spacing = `60 pt` gaze centers, locked at `.layoutPriority(2)`!
-                HStack(spacing: 16) {
+                // Spacious action cluster: `48 pt` native bordered visionOS targets with `14 pt` gaps = `62 pt` gaze centers, locked at `.layoutPriority(2)`!
+                HStack(spacing: 14) {
                     moreActionsMenu
 
                     WMHigIconButton(
                         systemImage: "minus",
                         label: "Minimize \(window.displayTitle)",
-                        tint: Color.secondary.opacity(0.14),
+                        tint: Color.secondary.opacity(0.22),
+                        size: 48,
                         action: onMinimize
                     )
 
                     WMHigIconButton(
                         systemImage: "xmark",
                         label: window.isPopOutInstance ? "Delete \(window.displayTitle)" : "Close \(window.displayTitle)",
-                        tint: Color.red.opacity(0.18),
+                        tint: Color.red.opacity(0.32),
                         role: .destructive,
+                        size: 48,
                         action: onClose
                     )
                 }
@@ -391,12 +395,12 @@ struct WMWindowChromeView<Content: View, StatusContent: View>: View {
             Image(systemName: "ellipsis")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(.primary)
-                .frame(width: 44, height: 44)
-                .background(Color.secondary.opacity(0.14), in: Circle())
+                .frame(width: 36, height: 36)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .frame(width: 44, height: 44)
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.circle)
+        .tint(Color.secondary.opacity(0.22))
         .fixedSize()
         .contentShape(Circle())
         .contentShape(.hoverEffect, Circle())

@@ -637,6 +637,10 @@ final class SpatialWMTests: XCTestCase {
         XCTAssertTrue(store.undo(), "Undo must restore closed pop-out window")
         XCTAssertNotNil(store.window(id: pop.id))
 
+        // Clean slate before deterministic snap test so no other open card competes as a snap target
+        store.close(id: pop.id)
+        store.close(id: alerts.id)
+
         // 2. Closing a docked child clears Master status on parent; closing Master detaches remaining children
         let root = store.popOut(kind: .dashboards, title: "Master Card", near: SIMD3<Float>(0, 0.08, 0))
         let childA = store.popOut(kind: .custom("a"), title: "Child A", near: SIMD3<Float>(0.85, 0.08, 0))
@@ -646,9 +650,10 @@ final class SpatialWMTests: XCTestCase {
             radialOffset: 0
         )
         store.beginDrag(id: childA.id)
-        store.updateDrag(id: childA.id, deltaWorkspace: SIMD3<Float>(spacing - childA.position.x, 0, 0))
+        store.updateDrag(id: childA.id, deltaWorkspace: SIMD3<Float>(root.position.x + spacing - childA.position.x, root.position.y - childA.position.y, 0))
         store.endDrag(id: childA.id)
 
+        XCTAssertEqual(store.window(id: childA.id)?.dock?.parentId, root.id)
         XCTAssertTrue(store.isDockMaster(id: root.id))
         store.close(id: childA.id)
         XCTAssertNil(store.window(id: childA.id))
@@ -661,5 +666,14 @@ final class SpatialWMTests: XCTestCase {
         XCTAssertNil(store.window(id: root.id))
         XCTAssertNotNil(store.window(id: childA.id))
         XCTAssertNil(store.window(id: childA.id)?.dock, "Closing a docked Master must cleanly detach its children")
+
+        // 3. Reopening ControlHub from 1:1 Space escape pill releases prior singleton ownership so new instance is never self-dismissed
+        let sm = SceneManager()
+        let firstHub = UUID()
+        let reopenedHub = UUID()
+        XCTAssertTrue(sm.claimControlHubInstance(firstHub))
+        XCTAssertFalse(sm.claimControlHubInstance(reopenedHub), "Concurrent duplicate ControlHub must be rejected")
+        sm.prepareControlHubReopen()
+        XCTAssertTrue(sm.claimControlHubInstance(reopenedHub), "Intentional reopen must allow the new ControlHub to claim singleton ownership")
     }
 }

@@ -1365,16 +1365,16 @@ public final class DistantHorizonsLodEngine {
             return new TileBuildResult(tileKey, dim, tier, rx, rz, null, true, false, false, cutSig);
         }
 
-        // True Multi-Body, Stratified 3D Voxel Column Mesher across ALL tiers (T1-T6) & dimensions:
-        // - Up to 3 stacked disjoint bodies per column (e.g. tree canopy -> cliff overhang -> valley floor)
-        // - Up to 4 vertical material strata per body on T1-T3 (grass/dirt/stone cliffs & leaf/wood tree trunks!)
-        // - Exact 1D interval subtraction `[B.minY..B.maxY] \ union(neighborBodies)` guarantees hollow canopies & cliffs
-        // - Bounded horizontal open-air BFS (24-block reach past skylight/rim) culls buried mountain caves cleanly!
+        // Distance-scaled Multi-Body, Stratified 3D Voxel Column Mesher:
+        // - Tier 1 (64-192m): Full 3 stacked bodies + 4 material strata + all overhangs/tree trunks/cliffs
+        // - Tier 2 (192-448m): 2 stacked bodies + 2 material strata + major >=4-block overhangs (cuts micro-strips!)
+        // - Tiers 3-6 (448m-8km): Clean single-body surface + stronger color-merge greedy collapsing (zero sub-pixel overhangs!)
         final int minAirGap = minAirGapForTier(tier, cell);
-        final int maxBodiesForTile = (tier <= 2) ? MAX_BODIES : 2;
-        final int rgbMergeMask = (tier <= 1) ? 0xFCFCFC : ((tier <= 3) ? 0xF8F8F8 : 0xF0F0F0);
+        final int maxBodiesForTile = maxBodiesForTier(tier);
+        final int maxStrataForTile = maxStrataForTier(tier);
+        final int rgbMergeMask = (tier <= 1) ? 0xFCFCFC : ((tier == 2) ? 0xF8F8F8 : ((tier == 3) ? 0xF0F0F0 : 0xE0E0E0));
         final int skyMask = (tier <= 1) ? 0x0F : 0x0C;
-        final ColumnBodyGrid grid = new ColumnBodyGrid(gridRes, tier <= 3, maxBodiesForTile);
+        final ColumnBodyGrid grid = new ColumnBodyGrid(gridRes, tier <= 2, maxBodiesForTile, maxStrataForTile);
 
         int validCount = 0;
         int queriedCells = 0;
@@ -1493,7 +1493,7 @@ public final class DistantHorizonsLodEngine {
 
         // Watertight round-to-nearest height quantization on far tiers (T4=2, T5=4, T6=8; skip water so sea level stays exact!)
         if (tier >= 4) {
-            grid.quantizeFarTierHeights(tier, minHeight, minAirGap);
+            grid.quantizeFarTierHeights(dim, tier, minHeight, minAirGap);
         }
 
         boolean partialCoverage = (queriedCells >= 16) && (validCount * 100 < queriedCells * 85);
@@ -1521,17 +1521,30 @@ public final class DistantHorizonsLodEngine {
     static final int MAX_BODIES = 3;
     static final int MAX_STRATA = 4;
 
+    static int maxBodiesForTier(int tier) {
+        if (tier <= 1) return MAX_BODIES;
+        if (tier == 2) return 2;
+        return 1;
+    }
+
+    static int maxStrataForTier(int tier) {
+        if (tier <= 1) return MAX_STRATA;
+        if (tier == 2) return 2;
+        return 1;
+    }
+
     /**
      * Compact, allocation-free 3D multi-body + multi-strata voxel column grid for Distant Horizons LOD tiles.
-     * Each `(gx, gz)` column holds up to `MAX_BODIES` air-separated solid/water bodies sorted top-to-bottom,
-     * and each body on Tier 1..3 preserves up to `MAX_STRATA` vertical material strata (e.g., grass -> dirt -> stone,
-     * or leaves -> wood trunk) so overhangs stay 100% hollow AND cliffs/tree trunks keep true vertical material bands.
+     * Each `(gx, gz)` column holds up to `maxBodies` air-separated solid/water bodies sorted top-to-bottom,
+     * and each body on Tier 1..2 preserves up to `maxStrata` vertical material strata (e.g., grass -> dirt -> stone,
+     * or leaves -> wood trunk) so near/mid overhangs stay hollow while far tiers (T3-T6) collapse aggressively.
      */
     static final class ColumnBodyGrid {
         final int gridRes;
         final int gridCells;
         final boolean storeStrata;
         final int maxBodies;
+        final int maxStrata;
         final byte[] bodyCount;
         final int[] bTopY;
         final int[] bBotY;
@@ -1550,14 +1563,19 @@ public final class DistantHorizonsLodEngine {
         final byte[] sSideTex;
 
         ColumnBodyGrid(int gridRes, boolean storeStrata) {
-            this(gridRes, storeStrata, MAX_BODIES);
+            this(gridRes, storeStrata, MAX_BODIES, MAX_STRATA);
         }
 
         ColumnBodyGrid(int gridRes, boolean storeStrata, int maxBodies) {
+            this(gridRes, storeStrata, maxBodies, MAX_STRATA);
+        }
+
+        ColumnBodyGrid(int gridRes, boolean storeStrata, int maxBodies, int maxStrata) {
             this.gridRes = gridRes;
             this.gridCells = gridRes * gridRes;
             this.storeStrata = storeStrata;
             this.maxBodies = Math.max(1, Math.min(MAX_BODIES, maxBodies));
+            this.maxStrata = Math.max(1, Math.min(MAX_STRATA, maxStrata));
             int totalBodies = gridCells * MAX_BODIES;
             this.bodyCount = new byte[gridCells];
             this.bTopY = new int[totalBodies];
@@ -1772,7 +1790,7 @@ public final class DistantHorizonsLodEngine {
             if (cnt > 0) {
                 int last = baseSt + cnt - 1;
                 if ((sSideTex[last] == sideTex && roundRgbMask(sRgb[last], rgbMergeMask) == roundRgbMask(rgb, rgbMergeMask))
-                        || cnt >= MAX_STRATA) {
+                        || cnt >= maxStrata) {
                     if (botY < sBotY[last]) sBotY[last] = botY;
                     return;
                 }
@@ -1909,11 +1927,14 @@ public final class DistantHorizonsLodEngine {
                 }
                 int finalBc = write + 1;
                 bodyCount[i] = (byte) finalBc;
+                final int minCeilingGap = (tier <= 1) ? 1 : 4;
                 for (int k = 0; k < finalBc - 1; k++) {
-                    bExteriorBottom[baseB + k] = !bWater[baseB + k];
+                    int b = baseB + k;
+                    int below = baseB + k + 1;
+                    bExteriorBottom[b] = (tier <= 2) && !bWater[b] && (bBotY[b] - bTopY[below] >= minCeilingGap);
                 }
                 int lastB = baseB + finalBc - 1;
-                bExteriorBottom[lastB] = !bWater[lastB] && (bBotY[lastB] > voidThreshold);
+                bExteriorBottom[lastB] = (tier <= 2 || dim == 1) && !bWater[lastB] && (bBotY[lastB] > voidThreshold);
             }
         }
 
@@ -1966,6 +1987,10 @@ public final class DistantHorizonsLodEngine {
         }
 
         void quantizeFarTierHeights(int tier, int minHeight, int minAirGap) {
+            quantizeFarTierHeights(0, tier, minHeight, minAirGap);
+        }
+
+        void quantizeFarTierHeights(int dim, int tier, int minHeight, int minAirGap) {
             final int half = (tier == 4) ? 1 : ((tier == 5) ? 2 : 4);
             final int yMask = (tier == 4) ? ~1 : ((tier == 5) ? ~3 : ~7);
             final int voidThreshold = minHeight + Math.max(4, minAirGap);
@@ -1997,11 +2022,14 @@ public final class DistantHorizonsLodEngine {
                 }
                 int finalBc = write + 1;
                 bodyCount[i] = (byte) finalBc;
+                final int minCeilingGap = (tier <= 1) ? 1 : 4;
                 for (int k = 0; k < finalBc - 1; k++) {
-                    bExteriorBottom[baseB + k] = !bWater[baseB + k];
+                    int b = baseB + k;
+                    int below = baseB + k + 1;
+                    bExteriorBottom[b] = (tier <= 2) && !bWater[b] && (bBotY[b] - bTopY[below] >= minCeilingGap);
                 }
                 int lastB = baseB + finalBc - 1;
-                bExteriorBottom[lastB] = !bWater[lastB] && (bBotY[lastB] > voidThreshold);
+                bExteriorBottom[lastB] = (tier <= 2 || dim == 1) && !bWater[lastB] && (bBotY[lastB] > voidThreshold);
             }
         }
     }
